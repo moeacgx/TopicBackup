@@ -199,10 +199,31 @@ def recovery_completed_notice(
     clone_stats: dict,
     resumed_from: object,
     last_message_id: object,
+    range_text: object = "",
 ) -> BotNotification:
     total = int(clone_stats.get("total") or 0)
     cloned = int(clone_stats.get("cloned") or 0)
     skipped = int(clone_stats.get("skipped") or 0)
+    details: list[tuple[str, str]] = [
+        ("任务编号", f"#{_code(queue_id)}"),
+        (
+            "克隆统计",
+            _text(
+                f"已克隆 {cloned} / 共 {total} / 跳过 {skipped} / 断点续传自 #{resumed_from}"
+            ),
+        ),
+        ("最新断点", f"消息 #{_code(last_message_id)}"),
+    ]
+    if str(range_text or "").strip():
+        details.append(("消息范围", _text(range_text)))
+    details.extend(
+        [
+            ("任务组编号", _code(source_group_id)),
+            ("话题编号", _code(topic_id)),
+            ("旧频道编号", _code(old_channel_id)),
+            ("新频道编号", _code(new_channel_id)),
+        ]
+    )
     return render_notification(
         "✅ 频道恢复完成",
         [
@@ -226,20 +247,7 @@ def recovery_completed_notice(
             ),
             ("状态", "恢复完成"),
         ],
-        [
-            ("任务编号", f"#{_code(queue_id)}"),
-            (
-                "克隆统计",
-                _text(
-                    f"已克隆 {cloned} / 共 {total} / 跳过 {skipped} / 断点续传自 #{resumed_from}"
-                ),
-            ),
-            ("最新断点", f"消息 #{_code(last_message_id)}"),
-            ("任务组编号", _code(source_group_id)),
-            ("话题编号", _code(topic_id)),
-            ("旧频道编号", _code(old_channel_id)),
-            ("新频道编号", _code(new_channel_id)),
-        ],
+        details,
         "旧频道封禁记录与已完成的恢复任务已自动清理。",
     )
 
@@ -261,11 +269,14 @@ def recovery_stopped_notice(
     new_channel_title: object = None,
     new_channel_id: object = None,
     new_channel_username: object = None,
+    range_text: object = "",
 ) -> BotNotification:
     details = [
         ("任务编号", f"#{_code(queue_id)}"),
         ("断点位置", f"消息 #{_code(checkpoint)}"),
     ]
+    if str(range_text or "").strip():
+        details.append(("消息范围", _text(range_text)))
     if reason:
         details.append(("停止原因", _text(_truncate(reason))))
     details.extend(
@@ -331,8 +342,11 @@ def recovery_failed_notice(
     new_channel_title: object = None,
     new_channel_id: object = None,
     new_channel_username: object = None,
+    range_text: object = "",
 ) -> BotNotification:
     details = [("任务编号", f"#{_code(queue_id)}")]
+    if str(range_text or "").strip():
+        details.append(("消息范围", _text(range_text)))
     if retry_count is not None and max_retry is not None:
         details.append(("重试情况", _text(f"已尝试 {retry_count} / {max_retry} 次")))
     details.extend(

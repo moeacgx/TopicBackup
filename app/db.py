@@ -94,6 +94,9 @@ class Database:
                     status TEXT NOT NULL,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     last_cloned_message_id INTEGER NOT NULL DEFAULT 0,
+                    range_mode TEXT NOT NULL DEFAULT 'auto',
+                    range_start INTEGER NOT NULL DEFAULT 0,
+                    range_end INTEGER,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -111,6 +114,24 @@ class Database:
                 "recovery_queue",
                 "last_cloned_message_id",
                 "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_mode",
+                "TEXT NOT NULL DEFAULT 'auto'",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_start",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_end",
+                "INTEGER",
             )
             # 清理历史重复活跃任务，避免后续唯一索引创建失败。
             await conn.execute(
@@ -834,6 +855,10 @@ class Database:
         topic_id: int,
         old_channel_chat_id: int,
         reason: str,
+        *,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
     ) -> tuple[int, bool]:
         now = self._now()
         async with self._write_lock:
@@ -859,11 +884,22 @@ class Database:
                         """
                         INSERT INTO recovery_queue(
                             source_group_id, topic_id, old_channel_chat_id, reason,
-                            status, retry_count, last_cloned_message_id, created_at, updated_at
+                            status, retry_count, last_cloned_message_id,
+                            range_mode, range_start, range_end, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                        VALUES (?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
                         """,
-                        (source_group_id, topic_id, old_channel_chat_id, reason, now, now),
+                        (
+                            source_group_id,
+                            topic_id,
+                            old_channel_chat_id,
+                            reason,
+                            range_mode,
+                            range_start,
+                            range_end,
+                            now,
+                            now,
+                        ),
                     )
                     queue_id = int(cur.lastrowid)
                     await cur.close()
@@ -908,6 +944,10 @@ class Database:
         topic_id: int,
         channel_chat_id: int,
         reason: str = "手动触发恢复任务",
+        *,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
     ) -> int:
         now = self._now()
         async with self._write_lock:
@@ -933,11 +973,23 @@ class Database:
                         """
                         INSERT INTO recovery_queue(
                             source_group_id, topic_id, old_channel_chat_id, new_channel_chat_id, reason,
-                            status, retry_count, last_cloned_message_id, created_at, updated_at
+                            status, retry_count, last_cloned_message_id,
+                            range_mode, range_start, range_end, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
                         """,
-                        (source_group_id, topic_id, channel_chat_id, channel_chat_id, reason, now, now),
+                        (
+                            source_group_id,
+                            topic_id,
+                            channel_chat_id,
+                            channel_chat_id,
+                            reason,
+                            range_mode,
+                            range_start,
+                            range_end,
+                            now,
+                            now,
+                        ),
                     )
                     queue_id = int(cur.lastrowid)
                     await cur.close()
@@ -980,6 +1032,22 @@ class Database:
             ORDER BY q.id DESC
             LIMIT 500
             """
+        )
+
+    async def get_active_recovery_task(
+        self,
+        source_group_id: int,
+        topic_id: int,
+    ) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            """
+            SELECT * FROM recovery_queue
+            WHERE source_group_id=? AND topic_id=?
+              AND status IN ('pending','running','stopping','waiting_standby')
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (source_group_id, topic_id),
         )
 
     async def get_recovery_by_id(self, queue_id: int) -> dict[str, Any] | None:

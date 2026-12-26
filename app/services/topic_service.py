@@ -228,6 +228,76 @@ class TopicService:
         await self.db.upsert_topics(source_group_id, list(topic_map.values()))
         return await self.db.list_topics(source_group_id)
 
+    @staticmethod
+    def _extract_message_topic_id(message: Any) -> int | None:
+        reply_to = getattr(message, "reply_to", None)
+        if not reply_to:
+            return None
+        topic_id = getattr(reply_to, "reply_to_top_id", None)
+        if topic_id:
+            return int(topic_id)
+        if getattr(reply_to, "forum_topic", False):
+            fallback = getattr(reply_to, "reply_to_msg_id", None)
+            if fallback:
+                return int(fallback)
+        return None
+
+    async def get_topic_latest_message_id(
+        self,
+        source_group_id: int,
+        topic_id: int,
+    ) -> int:
+        """获取话题当前最新消息 ID，用于固定回补范围的结束边界。"""
+        source_group = await self.db.get_source_group_by_id(source_group_id)
+        if not source_group:
+            raise ValueError("任务组不存在")
+        topic = await self.db.get_topic(source_group_id, topic_id)
+        if not topic:
+            raise ValueError("话题不存在")
+        source_chat_id = int(source_group["chat_id"])
+
+        get_topics_by_id_cls = getattr(functions.messages, "GetForumTopicsByIDRequest", None)
+        use_messages_namespace = True
+        if get_topics_by_id_cls is None:
+            get_topics_by_id_cls = getattr(functions.channels, "GetForumTopicsByIDRequest", None)
+            use_messages_namespace = False
+        if get_topics_by_id_cls is not None:
+            try:
+                topic_items = await self._get_topics_by_ids_resilient(
+                    request_cls=get_topics_by_id_cls,
+                    use_messages_namespace=use_messages_namespace,
+                    source_chat_id=source_chat_id,
+                    topic_ids=[int(topic_id)],
+                )
+                for item in topic_items:
+                    if int(getattr(item, "id", 0)) != int(topic_id):
+                        continue
+                    top_message = int(getattr(item, "top_message", 0) or 0)
+                    if top_message > 0:
+                        return top_message
+            except Exception as exc:
+                self.logger.warning(
+                    "按话题信息读取最新消息失败，改用历史扫描: source_group_id=%s topic_id=%s err=%s",
+                    source_group_id,
+                    topic_id,
+                    exc,
+                )
+
+        scanned = 0
+        async for message in self.telegram.user_client.iter_messages(
+            source_chat_id,
+            limit=2000,
+        ):
+            scanned += 1
+            message_id = int(getattr(message, "id", 0) or 0)
+            if message_id <= 0:
+                continue
+            if message_id == int(topic_id) or self._extract_message_topic_id(message) == int(topic_id):
+                return message_id
+        raise RuntimeError(
+            f"无法获取话题最新消息 ID（已扫描 {scanned} 条消息），请确认用户账号已登录且可访问该话题"
+        )
+
     async def list_source_groups(self) -> list[dict[str, Any]]:
         return await self.db.list_source_groups()
 

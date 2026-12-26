@@ -1,5 +1,6 @@
 import logging
 import time
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -7,6 +8,7 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.deps import get_state, require_panel_auth
+from app.services.recovery_ranges import validate_backfill_range
 from app.services.telegram_links import extract_public_username
 
 router = APIRouter(prefix="/api/queue", tags=["queue"], dependencies=[Depends(require_panel_auth)])
@@ -29,10 +31,100 @@ class ManualRecoveryRequest(BaseModel):
     run_now: bool = True
 
 
+class BackfillRecoveryRequest(BaseModel):
+    source_group_id: int
+    topic_id: int
+    mode: str
+    start_message_id: Any = 0
+    end_message_id: Any = None
+
+
 @router.get("/recovery")
 async def list_recovery_queue(request: Request):
     state = get_state(request)
     return await state.db.list_recovery_queue()
+
+
+@router.get("/recovery/topic-latest")
+async def get_topic_latest_message_id(
+    request: Request,
+    source_group_id: int,
+    topic_id: int,
+):
+    state = get_state(request)
+    try:
+        latest_message_id = await state.topic_service.get_topic_latest_message_id(
+            source_group_id=source_group_id,
+            topic_id=topic_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return {"ok": True, "latest_message_id": latest_message_id}
+
+
+@router.post("/recovery/backfill")
+async def create_backfill_recovery(payload: BackfillRecoveryRequest, request: Request):
+    state = get_state(request)
+    topic = await state.db.get_topic(payload.source_group_id, payload.topic_id)
+    if not topic:
+        raise HTTPException(status_code=404, detail="话题不存在")
+    binding = await state.db.get_binding(payload.source_group_id, payload.topic_id)
+    if (
+        not binding
+        or int(binding.get("active", 0)) != 1
+        or not binding.get("channel_chat_id")
+    ):
+        raise HTTPException(status_code=400, detail="该话题尚未绑定目标频道，请先绑定频道")
+
+    existing = await state.db.get_active_recovery_task(payload.source_group_id, payload.topic_id)
+    if existing:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该话题已有恢复任务（#{existing['id']}），请先在恢复队列继续或删除原任务",
+        )
+
+    try:
+        latest_message_id = await state.topic_service.get_topic_latest_message_id(
+            source_group_id=payload.source_group_id,
+            topic_id=payload.topic_id,
+        )
+        mode, start_message_id, end_message_id = validate_backfill_range(
+            payload.mode,
+            payload.start_message_id,
+            payload.end_message_id,
+            latest_message_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=f"获取话题最新消息失败：{exc}") from exc
+
+    reason_map = {
+        "all": "手动回补历史消息（全部历史）",
+        "range": "手动回补历史消息（指定区间）",
+        "from_to_latest": "手动回补历史消息（从指定 ID 到最新）",
+    }
+    queue_id = await state.db.enqueue_manual_recovery(
+        source_group_id=payload.source_group_id,
+        topic_id=payload.topic_id,
+        channel_chat_id=int(binding["channel_chat_id"]),
+        reason=reason_map.get(mode, "手动回补历史消息"),
+        range_mode=mode,
+        range_start=start_message_id,
+        range_end=end_message_id,
+    )
+    queue_item = await state.db.get_recovery_by_id(queue_id)
+    return {
+        "ok": True,
+        "queue_id": queue_id,
+        "mode": mode,
+        "start_message_id": start_message_id,
+        "end_message_id": end_message_id,
+        "latest_message_id": latest_message_id,
+        "queue": queue_item,
+    }
 
 
 @router.post("/recovery/run-once")

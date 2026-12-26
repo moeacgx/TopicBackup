@@ -1,10 +1,11 @@
+import asyncio
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 from telethon.tl.types import DocumentAttributeVideo, InputFile, InputMediaUploadedDocument, InputMediaUploadedPhoto
 
-from app.services.clone_service import CloneService
+from app.services.clone_service import CloneService, DynamicConcurrencyLimiter
 
 
 class DummyDB:
@@ -52,8 +53,15 @@ class DummyBotClient:
         return InputFile(self._file_id, 1, Path(str(file)).name, "0" * 32)
 
 
-class DummyUserClient:
-    def __init__(self, *, history_messages=None, group_messages=None):
+class DummyUserClient(DummyBotClient):
+    def __init__(
+        self,
+        *,
+        history_messages=None,
+        group_messages=None,
+        fail_direct_file=None,
+    ):
+        super().__init__(fail_direct_file=fail_direct_file)
         self.history_messages = list(history_messages or [])
         self.group_messages = list(group_messages or [])
         self.download_calls = []
@@ -72,11 +80,22 @@ class DummyUserClient:
         media_path.write_bytes(f"data-{int(message.id)}".encode("utf-8"))
         return str(media_path)
 
-    async def iter_messages(self, _source_chat_id, reverse=False, min_id=0, **_kwargs):
+    async def iter_messages(
+        self,
+        _source_chat_id,
+        reverse=False,
+        min_id=0,
+        max_id=0,
+        **_kwargs,
+    ):
         messages = self.history_messages if reverse else self.group_messages
         for message in messages:
-            if int(getattr(message, "id", 0) or 0) > int(min_id or 0):
-                yield message
+            message_id = int(getattr(message, "id", 0) or 0)
+            if message_id <= int(min_id or 0):
+                continue
+            if int(max_id or 0) and message_id >= int(max_id):
+                continue
+            yield message
 
 
 def build_message(
@@ -112,8 +131,8 @@ def build_message(
 @pytest.mark.asyncio
 async def test_text_message_keeps_formatting_entities():
     db = DummyDB(md5_enabled=True)
-    bot = DummyBotClient()
-    tg = SimpleNamespace(bot_client=bot, user_client=DummyUserClient())
+    bot = DummyUserClient()
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
     service = CloneService(tg, db)
     entities = [SimpleNamespace(type="bold")]
     message = build_message(1, text="hello", entities=entities)
@@ -130,9 +149,8 @@ async def test_text_message_keeps_formatting_entities():
 async def test_media_with_toggle_off_prefers_direct_send_without_download():
     raw_media = object()
     db = DummyDB(md5_enabled=False)
-    bot = DummyBotClient()
-    user = DummyUserClient()
-    tg = SimpleNamespace(bot_client=bot, user_client=user)
+    bot = DummyUserClient()
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
     service = CloneService(tg, db)
     message = build_message(2, text="caption", entities=[SimpleNamespace()], media=raw_media)
 
@@ -141,7 +159,7 @@ async def test_media_with_toggle_off_prefers_direct_send_without_download():
     assert ok is True
     assert len(bot.send_file_calls) == 1
     assert bot.send_file_calls[0]["file"] is raw_media
-    assert user.download_calls == []
+    assert bot.download_calls == []
 
 
 @pytest.mark.asyncio
@@ -150,16 +168,15 @@ async def test_media_direct_send_failure_falls_back_to_download_upload_and_keeps
     document = SimpleNamespace(mime_type="video/mp4", attributes=[video_attr])
     media = SimpleNamespace(document=document)
     db = DummyDB(md5_enabled=False)
-    bot = DummyBotClient(fail_direct_file=media)
-    user = DummyUserClient()
-    tg = SimpleNamespace(bot_client=bot, user_client=user)
+    bot = DummyUserClient(fail_direct_file=media)
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
     service = CloneService(tg, db)
     message = build_message(3, text="video-caption", entities=[SimpleNamespace()], media=media, video=True)
 
     ok = await service.clone_message_no_reference(message, -100123)
 
     assert ok is True
-    assert len(user.download_calls) >= 1
+    assert len(bot.download_calls) >= 1
     assert len(bot.send_file_calls) == 2
     uploaded_media = bot.send_file_calls[-1]["file"]
     assert isinstance(uploaded_media, InputMediaUploadedDocument)
@@ -171,9 +188,8 @@ async def test_media_direct_send_failure_falls_back_to_download_upload_and_keeps
 @pytest.mark.asyncio
 async def test_media_with_toggle_on_uses_download_and_md5_mutation(monkeypatch, tmp_path: Path):
     db = DummyDB(md5_enabled=True)
-    bot = DummyBotClient()
-    user = DummyUserClient()
-    tg = SimpleNamespace(bot_client=bot, user_client=user)
+    bot = DummyUserClient()
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
     service = CloneService(tg, db)
     media = SimpleNamespace(photo=object())
     message = build_message(4, text="image-caption", entities=[SimpleNamespace()], media=media, photo=True)
@@ -191,7 +207,7 @@ async def test_media_with_toggle_on_uses_download_and_md5_mutation(monkeypatch, 
 
     assert ok is True
     assert bot.forward_calls == []
-    assert len(user.download_calls) >= 1
+    assert len(bot.download_calls) >= 1
     assert len(mutate_calls) == 1
     assert isinstance(bot.send_file_calls[0]["file"], InputMediaUploadedPhoto)
 
@@ -203,9 +219,11 @@ async def test_clone_topic_history_preserves_album_order_and_text_after_album(mo
     album_1 = build_message(101, text="相册第一条", entities=[SimpleNamespace()], grouped_id=7, media=SimpleNamespace(photo=object()), photo=True, reply_to=reply_to)
     album_2 = build_message(102, text="", entities=[], grouped_id=7, media=SimpleNamespace(photo=object()), photo=True, reply_to=reply_to)
     text_message = build_message(103, text="普通文本", entities=[SimpleNamespace()], reply_to=reply_to)
-    user = DummyUserClient(history_messages=[album_1, album_2, text_message], group_messages=[album_1, album_2])
-    bot = DummyBotClient()
-    tg = SimpleNamespace(bot_client=bot, user_client=user)
+    bot = DummyUserClient(
+        history_messages=[album_1, album_2, text_message],
+        group_messages=[album_1, album_2],
+    )
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
     service = CloneService(tg, db)
     progress_updates = []
 
@@ -233,3 +251,84 @@ async def test_clone_topic_history_preserves_album_order_and_text_after_album(mo
 
 async def _collect_progress(container: list[int], checkpoint: int) -> None:
     container.append(checkpoint)
+
+
+@pytest.mark.asyncio
+async def test_clone_topic_history_includes_end_and_clips_album_members():
+    db = DummyDB(md5_enabled=True, concurrency=2)
+    reply_to = SimpleNamespace(reply_to_top_id=100, forum_topic=False)
+    album_1 = build_message(101, text="相册一", entities=[], grouped_id=7, media=SimpleNamespace(photo=object()), photo=True, reply_to=reply_to)
+    album_2 = build_message(102, text="", entities=[], grouped_id=7, media=SimpleNamespace(photo=object()), photo=True, reply_to=reply_to)
+    album_3 = build_message(103, text="相册三", entities=[], grouped_id=7, media=SimpleNamespace(photo=object()), photo=True, reply_to=reply_to)
+    text_103 = build_message(103, text="边界内单条", entities=[SimpleNamespace()], reply_to=reply_to)
+    text_104 = build_message(104, text="范围之外", entities=[SimpleNamespace()], reply_to=reply_to)
+    bot = DummyUserClient(
+        history_messages=[album_1, album_2, album_3, text_104],
+        group_messages=[album_1, album_2, album_3],
+    )
+    tg = SimpleNamespace(bot_client=bot, user_client=bot)
+    service = CloneService(tg, db)
+    progress_updates = []
+
+    result = await service.clone_topic_history(
+        source_chat_id=-100001,
+        topic_id=100,
+        target_channel=-100777,
+        start_message_id=101,
+        end_message_id=103,
+        progress_hook=lambda checkpoint: _collect_progress(progress_updates, checkpoint),
+    )
+
+    assert result["cloned"] == 2
+    assert result["last_cloned_message_id"] == 103
+    assert len(bot.send_file_calls) == 1
+    album_call = bot.send_file_calls[0]
+    assert isinstance(album_call["file"], list)
+    assert len(album_call["file"]) == 2
+    assert bot.send_message_calls == []
+    assert progress_updates[-1] == 103
+
+    # 指定起止相同（单条消息）时只回补该条。
+    bot_single = DummyUserClient(
+        history_messages=[album_1, album_2, text_103],
+        group_messages=[],
+    )
+    tg_single = SimpleNamespace(
+        bot_client=bot_single,
+        user_client=bot_single,
+    )
+    service_single = CloneService(tg_single, db)
+    single_result = await service_single.clone_topic_history(
+        source_chat_id=-100001,
+        topic_id=100,
+        target_channel=-100777,
+        start_message_id=102,
+        end_message_id=103,
+    )
+    assert single_result["cloned"] == 1
+    assert single_result["last_cloned_message_id"] == 103
+    assert len(bot_single.send_message_calls) == 1
+    assert bot_single.send_message_calls[0]["message"] == "边界内单条"
+
+
+@pytest.mark.asyncio
+async def test_dynamic_concurrency_limiter_applies_new_limit():
+    limiter = DynamicConcurrencyLimiter(1)
+    await limiter.acquire()
+    waiter = asyncio.create_task(limiter.acquire(1))
+    await asyncio.sleep(0.01)
+    assert not waiter.done()
+    await limiter.release()
+    await asyncio.wait_for(waiter, timeout=1)
+    assert limiter._active == 1
+    await limiter.release()
+    assert limiter._active == 0
+
+    # 提高上限后立即允许新的并发进入。
+    await limiter.acquire()
+    second = asyncio.create_task(limiter.acquire(2))
+    await asyncio.wait_for(second, timeout=1)
+    assert limiter._active == 2
+    await limiter.release()
+    await limiter.release()
+    assert limiter._active == 0
