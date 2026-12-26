@@ -39,33 +39,44 @@ def _parse_env_positive_int(name: str, default: int, minimum: int, maximum: int)
     return max(minimum, min(value, maximum))
 
 
-async def _disconnect_upload_sender(sender: Any) -> None:
-    """不依赖 1.0.7 的 UploadSender.disconnect，保证 previous 失败时仍断开原始连接。"""
-    previous = getattr(sender, "previous", None)
-    if previous is not None:
-        try:
-            await previous
-        except BaseException as exc:  # noqa: BLE001
-            logger.warning("等待 FastTelethon 上传请求结束时出错: %s", exc)
-
-    raw_sender = getattr(sender, "sender", None)
-    try:
-        if raw_sender is not None:
-            await raw_sender.disconnect()
-        elif hasattr(sender, "disconnect"):
-            await sender.disconnect()
-    except BaseException as exc:  # noqa: BLE001
-        logger.warning("断开 FastTelethon 上传连接失败: %s", exc)
-
-
-async def _release_uploader(uploader: Any, extra_senders: list[Any] | tuple[Any, ...] = ()) -> None:
-    senders: list[Any] = []
-    if uploader is not None:
-        senders.extend(getattr(uploader, "senders", None) or [])
-        uploader.senders = None
-    senders.extend(extra_senders)
+async def _wait_upload_senders_finished(senders: list[Any]) -> None:
+    """成功上传时等待各 sender 最后一个分片请求，失败则向上传播。"""
     for sender in senders:
-        await _disconnect_upload_sender(sender)
+        previous = getattr(sender, "previous", None)
+        if previous is not None:
+            await previous
+
+
+async def _cancel_upload_tasks(senders: list[Any]) -> None:
+    """异常或取消时取消并收齐所有仍挂着的上传子任务。"""
+    tasks: list[asyncio.Task[Any]] = []
+    for sender in senders:
+        previous = getattr(sender, "previous", None)
+        if previous is None:
+            continue
+        tasks.append(previous)
+        if not previous.done():
+            previous.cancel()
+    if tasks:
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+
+async def _disconnect_upload_senders(senders: list[Any]) -> None:
+    """断开每个已创建的底层连接；清理失败只记录，取消在全部尝试后继续抛出。"""
+    cancelled: asyncio.CancelledError | None = None
+    for sender in senders:
+        raw_sender = getattr(sender, "sender", None)
+        if raw_sender is None:
+            continue
+        try:
+            await raw_sender.disconnect()
+        except asyncio.CancelledError as exc:
+            if cancelled is None:
+                cancelled = exc
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("断开 FastTelethon 上传连接失败: %s", exc)
+    if cancelled is not None:
+        raise cancelled
 
 
 async def _init_upload_senders(
@@ -91,7 +102,10 @@ async def _init_upload_senders(
             )
             senders.append(sender)
     except BaseException:
-        await _release_uploader(None, senders)
+        try:
+            await _disconnect_upload_senders(senders)
+        except BaseException:
+            pass
         raise
 
     uploader.senders = senders
@@ -186,34 +200,41 @@ async def fast_upload_file(
             connection_count=connection_count,
         )
 
-        uploaded = 0
-        md5 = hashlib.md5()
-        with path.open("rb") as handle:
-            while True:
-                chunk = handle.read(part_size_bytes)
-                if not chunk:
-                    break
-                await uploader.upload(chunk)
-                uploaded += len(chunk)
-                if not is_large:
-                    md5.update(chunk)
-                if progress_callback is not None:
-                    try:
-                        progress_callback(uploaded, file_size)
-                    except Exception:  # noqa: BLE001
-                        pass
+        try:
+            uploaded = 0
+            md5 = hashlib.md5()
+            with path.open("rb") as handle:
+                while True:
+                    chunk = handle.read(part_size_bytes)
+                    if not chunk:
+                        break
+                    await uploader.upload(chunk)
+                    uploaded += len(chunk)
+                    if not is_large:
+                        md5.update(chunk)
+                    if progress_callback is not None:
+                        try:
+                            progress_callback(uploaded, file_size)
+                        except Exception:  # noqa: BLE001
+                            pass
 
-        await _release_uploader(uploader)
+            await _wait_upload_senders_finished(uploader.senders or [])
+        except BaseException:
+            await _cancel_upload_tasks(uploader.senders or [])
+            try:
+                await _disconnect_upload_senders(uploader.senders or [])
+            except asyncio.CancelledError:
+                pass
+            raise
+        else:
+            await _disconnect_upload_senders(uploader.senders or [])
+
         if is_large:
             return InputFileBig(file_id, part_count, path.name)
         return InputFile(file_id, part_count, path.name, md5.hexdigest())
     except asyncio.CancelledError:
-        if uploader is not None:
-            await _release_uploader(uploader)
         raise
     except Exception as exc:  # noqa: BLE001
-        if uploader is not None:
-            await _release_uploader(uploader)
         if not _warned_failed:
             _warned_failed = True
             logger.warning("FastTelethon 上传失败，已自动降级到 Telethon 原生方式: %s", exc)
