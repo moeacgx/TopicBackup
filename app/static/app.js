@@ -94,6 +94,10 @@ async function api(path, options = {}) {
   }
 
   if (!response.ok) {
+    if (response.status === 401 && !String(path).startsWith("/api/panel-auth/")) {
+      window.location.href = "/login";
+      throw new Error("后台会话已过期，请重新登录");
+    }
     const detail = data.detail || (text ? text.slice(0, 300) : `请求失败（HTTP ${response.status}）`);
     throw new Error(detail);
   }
@@ -532,20 +536,29 @@ function renderUpdateProgress(progress) {
   }
 }
 
-async function waitForRestartAndReload(maxWaitMs = 90000) {
+function normalizeVersionText(value) {
+  return String(value || "").trim().replace(/^v/i, "");
+}
+
+async function waitForRestartAndReload(expectedVersion, maxWaitMs = 90000) {
   const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
   await sleep(3500);
   const startedAt = Date.now();
+  const expected = normalizeVersionText(expectedVersion);
   while (Date.now() - startedAt < maxWaitMs) {
     try {
-      const response = await fetch("/api/panel-auth/status", {
+      const response = await fetch("/api/update/status", {
         credentials: "same-origin",
         cache: "no-store",
       });
       if (response.ok) {
-        showToast("应用已重启，正在刷新页面", "success", "更新完成");
-        setTimeout(() => window.location.reload(), 800);
-        return;
+        const status = await response.json();
+        const current = normalizeVersionText(status.current_version);
+        if (!expected || current === expected) {
+          showToast("应用已重启并运行目标版本，正在刷新页面", "success", "更新完成");
+          setTimeout(() => window.location.reload(), 800);
+          return;
+        }
       }
     } catch (error) {
       // 服务重启期间连接失败属于预期情况，继续等待。
@@ -786,7 +799,6 @@ async function refreshTopics() {
     api(`/api/bindings?source_group_id=${currentSourceId}`),
   ]);
   updateOverviewCount("overview-topic-count", topics.length);
-  updateOverviewCount("overview-binding-count", bindings.length);
 
   if (topics.length === 0) {
     const tr = document.createElement("tr");
@@ -1285,14 +1297,28 @@ async function runQueueAction(item, action, button) {
 
   try {
     setButtonBusy(button, true, "处理中...");
-    await api(path, options);
+    const result = await api(path, options);
     await refreshQueue();
     await refreshBindings();
     await refreshStandby();
     if (currentSourceId) {
       await refreshTopics();
     }
-    showToast(successMessage, "success");
+    const outcome = result && result.outcome ? String(result.outcome) : "";
+    if (outcome) {
+      const toastTypeMap = {
+        done: "success",
+        stopped: "warning",
+        failed_retry: "error",
+        failed_final: "error",
+        waiting_standby: "warning",
+        none: "warning",
+        not_run: "info",
+      };
+      showToast(result.message || successMessage, toastTypeMap[outcome] || "success");
+    } else {
+      showToast((result && result.message) || successMessage, "success");
+    }
   } catch (error) {
     showError(error, "恢复任务操作失败");
   } finally {
@@ -1320,10 +1346,11 @@ async function refreshQueue() {
 
     const status = String(item.status || "");
     const meta = QUEUE_STATUS_META[status] || { label: status || "未知状态", tone: "muted" };
-    const canContinue = ["failed", "running", "pending", "stopped", "waiting_standby"].includes(status);
+    const canContinue = ["failed", "pending", "stopped", "waiting_standby"].includes(status);
     const canRun = ["pending", "waiting_standby"].includes(status);
     const canStop = ["running", "pending", "stopping", "waiting_standby"].includes(status);
     const canDelete = !["running", "stopping"].includes(status);
+    const canRestart = !["done", "running", "stopping"].includes(status);
 
     const newChannelText = item.new_channel_chat_id
       ? `${item.new_channel_title || "未知频道"}（${item.new_channel_chat_id}）`
@@ -1355,7 +1382,7 @@ async function refreshQueue() {
     const buttonDefs = [
       { action: "run", label: "执行该任务", className: "", disabled: !canRun },
       { action: "continue", label: "继续（断点）", className: "btn-secondary btn-sm", disabled: !canContinue },
-      { action: "restart", label: "重跑（从头）", className: "btn-secondary btn-sm", disabled: status === "done" },
+      { action: "restart", label: "重跑（从头）", className: "btn-secondary btn-sm", disabled: !canRestart },
       { action: "stop", label: "停止", className: "btn-secondary btn-sm", disabled: !canStop },
       { action: "delete", label: "删除", className: "btn-danger btn-sm", disabled: !canDelete },
     ];
@@ -1563,8 +1590,15 @@ function wireActions() {
       });
       if (result.ok) {
         showToast("手机号登录成功", "success");
+        document.getElementById("password").value = "";
       } else if (result.error) {
         showToast(result.error, result.need_password ? "warning" : "error");
+        if (result.need_password) {
+          const passwordInput = document.getElementById("password");
+          if (passwordInput) {
+            passwordInput.focus();
+          }
+        }
       } else {
         showToast("登录未完成，请检查验证码或账号状态", "warning");
       }
@@ -1753,7 +1787,7 @@ function wireActions() {
         showToast("更新包已部署，应用即将重启", "success", "更新完成");
         stopPolling();
         stopPolling = () => {};
-        await waitForRestartAndReload();
+        await waitForRestartAndReload(result.latest_tag);
       } else {
         await refreshUpdateStatus();
         showToast(result.message || "当前已是最新版本", "info");
@@ -1819,7 +1853,7 @@ function wireActions() {
       showToast(`已回退到 ${rolledBackTo}，应用即将重启`, "success", "回退完成");
       stopPolling();
       stopPolling = () => {};
-      await waitForRestartAndReload();
+      await waitForRestartAndReload(rolledBackTo);
     } catch (error) {
       showError(error, "回退失败");
       try {
@@ -2066,13 +2100,28 @@ function wireActions() {
         await refreshTopics();
       }
 
-      if (result.processed) {
-        setRecoveryActionStatus("恢复任务执行完成，已处理 1 个任务。", "ok");
-        showToast("已处理 1 个恢复任务", "success");
-      } else {
-        setRecoveryActionStatus("恢复任务执行完成：当前无可处理任务。", "ok");
-        showToast("当前没有可处理的恢复任务", "info");
-      }
+      const outcome = String(result.outcome || "");
+      const outcomeTextMap = {
+        done: "恢复任务已完成。",
+        stopped: "恢复任务已停止。",
+        failed_retry: "恢复任务失败，将自动重试。",
+        failed_final: "恢复任务失败，已达最大重试次数。",
+        waiting_standby: "没有可用备用频道，任务等待中。",
+        none: "当前没有可处理的恢复任务。",
+      };
+      const outcomeTypeMap = {
+        done: "success",
+        stopped: "warning",
+        failed_retry: "error",
+        failed_final: "error",
+        waiting_standby: "warning",
+        none: "info",
+      };
+      const messageText = result.message || outcomeTextMap[outcome] || "恢复任务操作完成。";
+      const toastType = outcomeTypeMap[outcome] || (result.processed ? "success" : "info");
+      const statusLevel = outcome === "failed_retry" || outcome === "failed_final" ? "error" : "ok";
+      setRecoveryActionStatus(messageText, statusLevel);
+      showToast(messageText, toastType);
     } catch (error) {
       setRecoveryActionStatus(`执行恢复任务失败：${error.message}`, "error");
       showError(error, "执行恢复任务失败");

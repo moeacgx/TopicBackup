@@ -1,5 +1,6 @@
 import asyncio
 import logging
+from dataclasses import dataclass
 
 from app.config import Settings
 from app.db import Database
@@ -16,6 +17,14 @@ from app.services.telegram_manager import TelegramManager
 logger = logging.getLogger(__name__)
 
 
+@dataclass(slots=True)
+class RecoveryRunResult:
+    processed: bool
+    outcome: str
+    queue_id: int | None = None
+    message: str = ""
+
+
 class RecoveryWorker:
     def __init__(
         self,
@@ -24,12 +33,14 @@ class RecoveryWorker:
         clone_service: CloneService,
         channel_service: ChannelService,
         settings: Settings,
+        operation_guard: asyncio.Lock | None = None,
     ):
         self.db = db
         self.telegram = telegram
         self.clone_service = clone_service
         self.channel_service = channel_service
         self.settings = settings
+        self._operation_guard = operation_guard or asyncio.Lock()
         # 单实例内全局串行锁：确保恢复任务严格按队列一个一个执行。
         self._run_lock = asyncio.Lock()
 
@@ -49,13 +60,21 @@ class RecoveryWorker:
             return str(channel_chat_id), username
 
     async def run_once(self, queue_id: int | None = None) -> bool:
+        result = await self.run_once_detailed(queue_id)
+        return result.processed
+
+    async def run_once_detailed(self, queue_id: int | None = None) -> RecoveryRunResult:
+        async with self._operation_guard:
+            return await self._run_once_with_lock(queue_id)
+
+    async def _run_once_with_lock(self, queue_id: int | None = None) -> RecoveryRunResult:
         async with self._run_lock:
             if queue_id is None:
                 job = await self.db.claim_next_recovery()
             else:
                 job = await self.db.claim_recovery_by_id(queue_id)
             if not job:
-                return False
+                return RecoveryRunResult(False, "none", queue_id, "没有可处理的恢复任务")
 
             queue_id = int(job["id"])
             source_group: dict | None = None
@@ -170,7 +189,7 @@ class RecoveryWorker:
                     channel_chat_id=old_channel_id,
                 )
                 await self.db.delete_recovery_task(queue_id)
-                return True
+                return RecoveryRunResult(True, "done", queue_id, "恢复任务已完成")
 
             except Exception as exc:
                 error_text = str(exc)
@@ -197,7 +216,7 @@ class RecoveryWorker:
                             reason=error_text,
                         )
                     )
-                    return True
+                    return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
 
                 if "没有可用备用频道" in error_text:
                     await self.db.mark_recovery_waiting_standby(
@@ -210,7 +229,12 @@ class RecoveryWorker:
                         job["source_group_id"],
                         job["topic_id"],
                     )
-                    return False
+                    return RecoveryRunResult(
+                        False,
+                        "waiting_standby",
+                        queue_id,
+                        "没有可用备用频道，任务进入等待状态",
+                    )
 
                 logger.exception("恢复任务失败(queue_id=%s): %s", queue_id, exc)
                 source_title = str((source_group or {}).get("title") or job["source_group_id"])
@@ -223,6 +247,7 @@ class RecoveryWorker:
                 )
                 attempt = int(job.get("retry_count", 0)) + 1
                 max_retry = int(self.settings.recovery_max_retry)
+                is_final_failure = attempt >= max_retry
                 if attempt < max_retry:
                     logger.warning(
                         "恢复任务失败，将自动重试(queue_id=%s, attempt=%s/%s): %s",
@@ -246,4 +271,10 @@ class RecoveryWorker:
                             max_retry=max_retry,
                         )
                     )
-                return True
+                outcome = "failed_final" if is_final_failure else "failed_retry"
+                message = (
+                    f"恢复任务失败，已达最大重试次数（{attempt}/{max_retry}）"
+                    if is_final_failure
+                    else f"恢复任务失败，将自动重试（{attempt}/{max_retry}）"
+                )
+                return RecoveryRunResult(True, outcome, queue_id, message)

@@ -60,9 +60,23 @@ async def lifespan(app: FastAPI):
     )
     listener_service = ListenerService(db, telegram, clone_service)
     monitor_service = MonitorService(db, telegram, channel_service, settings_obj.monitor_interval_seconds)
-    recovery_worker = RecoveryWorker(db, telegram, clone_service, channel_service, settings_obj)
+    operation_guard = asyncio.Lock()
+    recovery_worker = RecoveryWorker(
+        db,
+        telegram,
+        clone_service,
+        channel_service,
+        settings_obj,
+        operation_guard=operation_guard,
+    )
     restart_service = AppRestartService()
-    update_service = UpdateService(db, settings_obj, telegram, restart_service)
+    update_service = UpdateService(
+        db,
+        settings_obj,
+        telegram,
+        restart_service,
+        operation_guard=operation_guard,
+    )
     panel_auth_service = PanelAuthService(settings_obj)
     bot_admin_service = BotAdminService(
         db=db,
@@ -147,8 +161,8 @@ async def lifespan(app: FastAPI):
                 if not (await telegram.is_bot_authorized()) or not (await telegram.is_user_authorized()):
                     await asyncio.sleep(2)
                     continue
-                processed = await recovery_worker.run_once()
-                if not processed:
+                result = await recovery_worker.run_once_detailed()
+                if not result.processed:
                     await asyncio.sleep(2)
             except Exception as exc:
                 logger.exception("recovery_loop 异常: %s", exc)

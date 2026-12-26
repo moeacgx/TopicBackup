@@ -42,6 +42,7 @@ class GitHubReleaseInfo:
 
 
 class UpdateService:
+    IMAGE_ROLLBACK_MARKER = ".image_version"
     KEY_LAST_RELEASE_TAG = "update.last_release_tag"
     KEY_LAST_CHECK_AT = "update.last_check_at"
     KEY_LAST_ERROR = "update.last_error"
@@ -57,11 +58,13 @@ class UpdateService:
         settings: Settings,
         telegram: TelegramManager,
         restart_service: AppRestartService | None = None,
+        operation_guard: asyncio.Lock | None = None,
     ):
         self.db = db
         self.settings = settings
         self.telegram = telegram
         self.restart_service = restart_service or AppRestartService()
+        self._operation_guard = operation_guard or asyncio.Lock()
         self._status_cache: dict[str, object] | None = None
         self._status_cache_at = 0.0
         self._status_lock = asyncio.Lock()
@@ -286,7 +289,12 @@ class UpdateService:
     def _can_rollback(self) -> bool:
         try:
             _work_root, _workspace_dir, _current_dir, backup_dir = self._resolve_work_paths()
-            return backup_dir.is_dir() and (backup_dir / self._executable_name()).exists()
+            if not backup_dir.is_dir():
+                return False
+            return (
+                (backup_dir / self._executable_name()).is_file()
+                or (backup_dir / self.IMAGE_ROLLBACK_MARKER).is_file()
+            )
         except Exception:
             return False
 
@@ -319,12 +327,11 @@ class UpdateService:
 
     @staticmethod
     def _promote_current_directory(source_dir: Path, current_dir: Path, backup_dir: Path) -> None:
-        if backup_dir.exists():
-            shutil.rmtree(backup_dir, ignore_errors=True)
-
         moved_current = False
         try:
             if current_dir.exists():
+                if backup_dir.exists():
+                    shutil.rmtree(backup_dir, ignore_errors=True)
                 current_dir.rename(backup_dir)
                 moved_current = True
             source_dir.rename(current_dir)
@@ -333,8 +340,8 @@ class UpdateService:
                 backup_dir.rename(current_dir)
             raise
 
-    @staticmethod
-    def _restore_previous_directory(current_dir: Path, backup_dir: Path, workspace_dir: Path) -> None:
+    @classmethod
+    def _restore_previous_directory(cls, current_dir: Path, backup_dir: Path, workspace_dir: Path) -> None:
         workspace_dir.mkdir(parents=True, exist_ok=True)
         failed_dir = workspace_dir / f"failed-{int(time.time())}"
         moved_current = False
@@ -342,13 +349,52 @@ class UpdateService:
             if current_dir.exists():
                 current_dir.rename(failed_dir)
                 moved_current = True
-            backup_dir.rename(current_dir)
+            if (backup_dir / cls.IMAGE_ROLLBACK_MARKER).is_file():
+                # 首次更新前运行的是镜像内置版本：回退时移除 current，由入口脚本重新启动镜像版本。
+                shutil.rmtree(backup_dir, ignore_errors=True)
+            else:
+                backup_dir.rename(current_dir)
         except Exception:
             if moved_current and failed_dir.exists() and not current_dir.exists():
                 failed_dir.rename(current_dir)
             raise
         if failed_dir.exists():
             shutil.rmtree(failed_dir, ignore_errors=True)
+
+    def _validate_update_executable(self, promote_source: Path) -> Path:
+        executable_name = self._executable_name()
+        executable_path = promote_source / executable_name
+        if not executable_path.exists() or executable_path.is_symlink():
+            raise RuntimeError(f"更新包结构无效：缺少普通可执行文件 {executable_name}")
+        try:
+            file_stat = executable_path.stat()
+        except OSError as exc:
+            raise RuntimeError(f"更新包可执行文件无法读取：{exc}") from exc
+        if not stat.S_ISREG(file_stat.st_mode):
+            raise RuntimeError(f"更新包结构无效：{executable_name} 不是普通文件")
+        if file_stat.st_size <= 0:
+            raise RuntimeError(f"更新包结构无效：{executable_name} 为空文件")
+        for required_dir in ("app/static", "app/templates"):
+            if not (promote_source / required_dir).is_dir():
+                raise RuntimeError(f"更新包结构无效：缺少运行目录 {required_dir}")
+        try:
+            with executable_path.open("rb") as file_obj:
+                header = file_obj.read(64)
+        except OSError as exc:
+            raise RuntimeError(f"更新包可执行文件无法读取：{exc}") from exc
+        if header.startswith(b"#!"):
+            return executable_path
+        if not header.startswith(b"\x7fELF"):
+            raise RuntimeError("更新包可执行文件格式无效：不是 ELF 可执行文件")
+        if len(header) < 20:
+            raise RuntimeError("更新包可执行文件格式无效：ELF 头不完整")
+        arch_label, _machine = self._resolve_asset_arch()
+        expected_machine = {"linux-x64": 0x3E, "linux-arm64": 0xB7}.get(arch_label or "")
+        if expected_machine:
+            actual_machine = int.from_bytes(header[18:20], "little")
+            if actual_machine != expected_machine:
+                raise RuntimeError(f"更新包可执行文件架构不匹配：期望 {arch_label}")
+        return executable_path
 
     def _apply_release_sync(
         self,
@@ -388,13 +434,14 @@ class UpdateService:
                 raise RuntimeError(f"更新包不是有效的 zip 文件：{exc}") from exc
 
             promote_source = self._unwrap_stage_dir(stage_dir)
-            executable_name = self._executable_name()
-            executable_path = promote_source / executable_name
-            if not executable_path.exists():
-                raise RuntimeError(f"更新包结构无效：缺少可执行文件 {executable_name}")
-
+            executable_path = self._validate_update_executable(promote_source)
             executable_path.chmod(executable_path.stat().st_mode | stat.S_IEXEC)
             (promote_source / "VERSION").write_text(f"{latest_tag}\n", encoding="utf-8")
+            if not current_dir.exists() and not backup_dir.exists():
+                backup_dir.mkdir(parents=True, exist_ok=True)
+                image_version = (self.settings.app_version or "dev").strip() or "dev"
+                (backup_dir / self.IMAGE_ROLLBACK_MARKER).write_text(image_version, encoding="utf-8")
+                (backup_dir / "VERSION").write_text(f"{image_version}\n", encoding="utf-8")
             if stage_callback:
                 stage_callback("installing", expected_size, expected_size)
             self._promote_current_directory(promote_source, current_dir, backup_dir)
@@ -519,7 +566,7 @@ class UpdateService:
         if send_notify and has_update and self.settings.update_notify_enabled:
             last_notified_tag = await self.db.get_setting(self.KEY_LAST_NOTIFIED_TAG)
             if last_notified_tag != release.tag_name:
-                await self.telegram.send_notification(
+                sent = await self.telegram.send_notification(
                     update_available_notice(
                         current_version=current_version,
                         latest_tag=release.tag_name,
@@ -528,9 +575,12 @@ class UpdateService:
                         notes=release.body,
                     )
                 )
-                await self.db.set_setting(self.KEY_LAST_NOTIFIED_TAG, release.tag_name)
-                await self.db.set_setting(self.KEY_LAST_NOTIFIED_AT, now)
-                notified = True
+                if sent is False:
+                    logger.warning("新版本通知发送失败，不记录已通知状态，等待下次重试")
+                else:
+                    await self.db.set_setting(self.KEY_LAST_NOTIFIED_TAG, release.tag_name)
+                    await self.db.set_setting(self.KEY_LAST_NOTIFIED_AT, now)
+                    notified = True
 
         await self.db.set_setting(self.KEY_LAST_RELEASE_TAG, release.tag_name)
         await self.db.set_setting(self.KEY_LAST_ERROR, "")
@@ -624,13 +674,30 @@ class UpdateService:
         if self._apply_lock.locked():
             raise RuntimeError("已有更新任务正在执行，请稍后再试")
         async with self._apply_lock:
-            return await self._confirm_and_trigger_update_locked()
+            await self._acquire_operation_guard("更新")
+            release_guard = True
+            try:
+                result = await self._confirm_and_trigger_update_locked()
+                if result.get("triggered"):
+                    release_guard = False
+                return result
+            finally:
+                if release_guard:
+                    self._operation_guard.release()
+
+    async def _acquire_operation_guard(self, action: str) -> None:
+        if self._operation_guard.locked():
+            raise RuntimeError(f"当前有恢复任务正在执行，请等待完成后再{action}")
+        await self._operation_guard.acquire()
+        try:
+            running_jobs = await self.db.count_running_recovery_jobs()
+            if running_jobs > 0:
+                raise RuntimeError(f"当前有 {running_jobs} 个恢复任务正在执行，请等待完成后再{action}")
+        except Exception:
+            self._operation_guard.release()
+            raise
 
     async def _confirm_and_trigger_update_locked(self) -> dict[str, object]:
-        running_jobs = await self.db.count_running_recovery_jobs()
-        if running_jobs > 0:
-            raise RuntimeError(f"当前有 {running_jobs} 个恢复任务正在执行，请等待完成后再更新")
-
         status = await self._load_status(force_refresh=True, send_notify=False)
         if not bool(status.get("ok")):
             raise RuntimeError(str(status.get("error") or "更新检查失败"))
@@ -710,16 +777,27 @@ class UpdateService:
         if self._apply_lock.locked():
             raise RuntimeError("已有更新任务正在执行，请稍后再试")
         async with self._apply_lock:
-            return await self._rollback_and_restart_locked()
+            await self._acquire_operation_guard("回退")
+            release_guard = True
+            try:
+                result = await self._rollback_and_restart_locked()
+                if result.get("triggered"):
+                    release_guard = False
+                return result
+            finally:
+                if release_guard:
+                    self._operation_guard.release()
 
     async def _rollback_and_restart_locked(self) -> dict[str, object]:
-        running_jobs = await self.db.count_running_recovery_jobs()
-        if running_jobs > 0:
-            raise RuntimeError(f"当前有 {running_jobs} 个恢复任务正在执行，请等待完成后再回退")
+        if not self.settings.self_update_enabled:
+            raise RuntimeError("自动更新功能未启用，无法回退")
+        if self.settings.self_update_docker_only and not self._is_running_in_docker():
+            raise RuntimeError("当前仅支持 Docker 容器内执行自更新回退")
 
         _work_root, workspace_dir, current_dir, backup_dir = self._resolve_work_paths()
         executable_name = self._executable_name()
-        if not backup_dir.is_dir() or not (backup_dir / executable_name).exists():
+        is_image_backup = (backup_dir / self.IMAGE_ROLLBACK_MARKER).is_file()
+        if not backup_dir.is_dir() or not (is_image_backup or (backup_dir / executable_name).is_file()):
             raise RuntimeError("没有可回退的上一版本")
         rollback_version = self._read_version_file(backup_dir) or "上一版本"
 
