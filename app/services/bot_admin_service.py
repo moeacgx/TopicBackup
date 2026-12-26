@@ -584,7 +584,10 @@ class BotAdminService:
             owner = self._login_owner(user_id)
             try:
                 await self.telegram.claim_login_flow(owner)
+                if await self.telegram.is_user_authorized():
+                    raise RuntimeError("当前已登录 Telegram 用户账号，请先退出登录后再切换账号")
             except Exception as exc:
+                await self.telegram.release_login_flow(owner)
                 await self._edit_or_send(
                     chat_id,
                     message_id,
@@ -614,12 +617,7 @@ class BotAdminService:
             return
 
         if data == "login:qr_refresh":
-            await self._start_qr_login(
-                user_id,
-                chat_id,
-                show_progress=False,
-                delete_message_id=message_id,
-            )
+            await self._handle_qr_refresh_callback(user_id, chat_id, message_id)
             return
 
         if data == "login:qr_check":
@@ -731,6 +729,8 @@ class BotAdminService:
 
     async def _finish_login_success(self, user_id: int, chat_id: int) -> None:
         state = self._states.get(user_id)
+        if state is None:
+            return
         qr_message_id = state.qr_message_id if state else None
         await self._reset_login_state(user_id)
         if qr_message_id:
@@ -771,7 +771,7 @@ class BotAdminService:
         try:
             await self.telegram.send_phone_code(phone, login_owner=self._login_owner(user_id))
         except Exception as exc:
-            if "已有其他登录流程" in str(exc):
+            if "已有其他登录流程" in str(exc) or "当前已登录" in str(exc):
                 await self._reset_login_state(user_id)
                 await self._send_text(
                     chat_id,
@@ -835,7 +835,13 @@ class BotAdminService:
             return
 
         error = str(result.get("error") or "验证码校验失败")
-        if result.get("relogin_required") or "过期" in error or "失效" in error:
+        if (
+            result.get("relogin_required")
+            or "过期" in error
+            or "失效" in error
+            or "当前已登录" in error
+            or "已有其他登录流程" in error
+        ):
             await self._reset_login_state(user_id)
             await self._send_text(
                 chat_id,
@@ -937,6 +943,52 @@ class BotAdminService:
             name=f"bot-qr-{user_id}",
         )
 
+    async def _handle_qr_refresh_callback(
+        self,
+        user_id: int,
+        chat_id: int,
+        message_id: int,
+    ) -> None:
+        state = self._states.get(user_id)
+        if state is not None and state.stage == STAGE_AWAITING_QR_TWO_FACTOR:
+            await self._send_text(
+                chat_id,
+                messages.login_two_factor_prompt_text(from_qr=True),
+                messages.login_cancel_keyboard(),
+            )
+            return
+        if state is not None and state.stage == STAGE_AWAITING_QR and state.qr_session_id:
+            try:
+                result = await self.telegram.check_qr_login(state.qr_session_id, timeout_seconds=0)
+            except Exception as exc:
+                logger.warning("检查当前二维码状态失败: %s", exc)
+                result = {}
+            if self._states.get(user_id) is not state or state.stage != STAGE_AWAITING_QR:
+                return
+            status = str(result.get("status") or "")
+            if status == "authorized":
+                await self._finish_login_success(user_id, chat_id)
+                return
+            if status == "need_password":
+                state.stage = STAGE_AWAITING_QR_TWO_FACTOR
+                state.expires_at = time.monotonic() + self._login_timeout_seconds
+                qr_message_id = state.qr_message_id
+                state.qr_message_id = None
+                if qr_message_id:
+                    await self._delete_message(state.chat_id, qr_message_id)
+                await self._send_text(
+                    chat_id,
+                    messages.login_two_factor_prompt_text(from_qr=True),
+                    messages.login_cancel_keyboard(),
+                )
+                return
+        await self._start_qr_login(
+            user_id,
+            chat_id,
+            show_progress=False,
+            delete_message_id=message_id,
+        )
+
     async def _create_and_send_qr(
         self,
         state: LoginFlowState,
@@ -988,6 +1040,8 @@ class BotAdminService:
                     await asyncio.sleep(2)
                     continue
                 if self._states.get(user_id) is not state or state.qr_session_id != session_id:
+                    return
+                if state.stage != STAGE_AWAITING_QR:
                     return
                 status = str(result.get("status") or "")
                 if status == "authorized":

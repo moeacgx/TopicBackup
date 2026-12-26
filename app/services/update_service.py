@@ -374,8 +374,11 @@ class UpdateService:
             raise RuntimeError(f"更新包结构无效：{executable_name} 不是普通文件")
         if file_stat.st_size <= 0:
             raise RuntimeError(f"更新包结构无效：{executable_name} 为空文件")
+        # PyInstaller 6+ onedir 默认将资源放在 _internal，旧版本/扁平布局则直接放在根目录。
+        internal_dir = promote_source / "_internal"
+        runtime_root = internal_dir if internal_dir.is_dir() else promote_source
         for required_dir in ("app/static", "app/templates"):
-            if not (promote_source / required_dir).is_dir():
+            if not (runtime_root / required_dir).is_dir():
                 raise RuntimeError(f"更新包结构无效：缺少运行目录 {required_dir}")
         try:
             with executable_path.open("rb") as file_obj:
