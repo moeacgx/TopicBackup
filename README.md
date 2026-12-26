@@ -77,14 +77,18 @@ docker compose --profile local up --build app-local
 管理台“更新中心”现在采用和 `Telegram-Panel` 类似的更新机制：
 
 1. 点击“检查更新”，读取 GitHub 最新 Release。
-2. 点击“下载更新并重启”，下载匹配架构的更新包到 `/app/data/self_update/current`。
-3. 应用请求退出后，容器按 `restart: unless-stopped` 自动拉起；入口脚本会优先从持久目录启动更新后的程序。
+2. 面板会显示当前版本与最新版本的对比、发布时间和更新日志。
+3. 点击“下载更新并重启”，下载匹配架构的更新包，并显示下载百分比、已下载大小和当前阶段（下载、解压校验、部署、重启）。
+4. 部署前会把原版本目录保留为 `/app/data/self_update/previous`，新版本切换到 `/app/data/self_update/current`。
+5. 应用请求退出后，容器按 `restart: unless-stopped` 自动拉起；入口脚本会优先从持久目录启动更新后的程序。
 
 说明：
 - 当前默认只支持 **Docker 容器内** 自更新。
 - 当前 Release 更新包默认提供 `linux-x64`。
 - 若仓库是私有仓库，可配置 `UPDATE_GITHUB_TOKEN`。
 - 面板内自更新不依赖 `watchtower`，也不要求手工 `docker compose pull`。
+- 下载、校验或解压失败时不会替换当前版本，面板会显示失败原因。
+- 更新成功后，面板“更新中心”会出现“回退到上一版本”按钮，可一键切回 `previous` 中保留的旧版本并重启。
 
 ### 首次部署 / 手动回滚
 
@@ -92,6 +96,15 @@ docker compose --profile local up --build app-local
 
 ```bash
 docker compose pull app
+docker compose up -d app
+```
+
+如果面板已无法打开，也可以在宿主机停止容器后手动交换持久目录中的版本目录：
+
+```bash
+cd ./data/self_update
+mv current current.failed
+mv previous current
 docker compose up -d app
 ```
 
@@ -115,6 +128,14 @@ UPDATE_CHECK_INTERVAL_SECONDS=600
 UPDATE_HTTP_TIMEOUT_SECONDS=15
 UPDATE_NOTIFY_ENABLED=true
 ```
+
+`UPDATE_REPO` 指定更新来源的 GitHub 仓库，格式为 `owner/repo`，默认值是 `moeacgx/TopicBackup`。如果你部署的是自己的 Fork，把 `.env` 中的该项改成你的仓库即可，例如：
+
+```text
+UPDATE_REPO=your-name/TopicBackup
+```
+
+旧配置项 `UPDATE_REPOSITORY` 仍会作为兼容回退读取，但新部署建议只使用 `UPDATE_REPO`。
 
 版本号不再放在 `.env`；开发态默认读取仓库根目录的 `VERSION`，正式镜像和自更新包会在构建/发布时写入各自的 `VERSION` 文件。
 

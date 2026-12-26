@@ -42,6 +42,21 @@ function formatDateTime(value) {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
+function formatBytes(value) {
+  const bytes = Number(value || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB"];
+  let size = bytes;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
 function statusChip(label, tone = "muted") {
   return `<span class="status-chip is-${escapeHtml(tone)}">${escapeHtml(label)}</span>`;
 }
@@ -445,10 +460,111 @@ function renderUpdateStatus(status) {
     }
   }
 
+  const applyErrorEl = document.getElementById("update-apply-error");
+  if (applyErrorEl) {
+    const applyError = String(status.last_apply_error || "").trim();
+    if (applyError) {
+      applyErrorEl.textContent = `上次更新失败：${applyError}`;
+      applyErrorEl.classList.remove("is-hidden");
+    } else {
+      applyErrorEl.textContent = "";
+      applyErrorEl.classList.add("is-hidden");
+    }
+  }
+
+  renderUpdateProgress(status.progress);
+
   const confirmBtn = document.getElementById("confirm-update-btn");
   if (confirmBtn && confirmBtn.dataset.busy !== "1") {
-    confirmBtn.disabled = !status.can_apply || updateBusy;
+    confirmBtn.disabled = !status.can_apply || updateBusy || !!status.restart_requested;
   }
+  const rollbackBtn = document.getElementById("rollback-update-btn");
+  if (rollbackBtn && rollbackBtn.dataset.busy !== "1") {
+    rollbackBtn.disabled = !status.can_rollback || updateBusy || !!status.restart_requested;
+    rollbackBtn.textContent =
+      status.can_rollback && status.rollback_version
+        ? `回退到 ${status.rollback_version}`
+        : "回退到上一版本";
+  }
+}
+
+function renderUpdateProgress(progress) {
+  const box = document.getElementById("update-progress");
+  if (!box || !progress) {
+    return;
+  }
+  const stage = String(progress.stage || "idle");
+  const active = !!progress.active;
+  const visible = active || stage === "failed" || stage === "restarting";
+  box.classList.toggle("is-hidden", !visible);
+  box.classList.toggle("is-error", stage === "failed");
+  if (!visible) {
+    return;
+  }
+
+  const stageLabels = {
+    idle: "暂无更新任务",
+    preparing: "准备更新",
+    downloading: "下载更新包",
+    extracting: "解压并校验",
+    installing: "部署新版本",
+    rollback: "回退上一版本",
+    restarting: "重启应用",
+    failed: "更新失败",
+  };
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress.percent || 0))));
+  setText("update-progress-stage", stageLabels[stage] || "更新状态");
+  const downloaded = Number(progress.downloaded_bytes || 0);
+  const total = Number(progress.total_bytes || 0);
+  const percentText =
+    stage === "downloading" && total > 0
+      ? `${percent}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
+      : `${percent}%`;
+  setText("update-progress-percent", percentText);
+  const fill = document.getElementById("update-progress-fill");
+  if (fill) {
+    fill.style.width = `${percent}%`;
+  }
+  const detail = String(progress.message || "").trim();
+  const detailEl = document.getElementById("update-progress-detail");
+  if (detailEl) {
+    detailEl.textContent = detail || "正在处理，请稍候...";
+  }
+}
+
+async function waitForRestartAndReload(maxWaitMs = 90000) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  await sleep(3500);
+  const startedAt = Date.now();
+  while (Date.now() - startedAt < maxWaitMs) {
+    try {
+      const response = await fetch("/api/panel-auth/status", {
+        credentials: "same-origin",
+        cache: "no-store",
+      });
+      if (response.ok) {
+        showToast("应用已重启，正在刷新页面", "success", "更新完成");
+        setTimeout(() => window.location.reload(), 800);
+        return;
+      }
+    } catch (error) {
+      // 服务重启期间连接失败属于预期情况，继续等待。
+    }
+    await sleep(2000);
+  }
+  showToast("应用重启时间较长，请稍后手动刷新页面", "warning");
+}
+
+function startUpdateProgressPolling() {
+  const timer = setInterval(async () => {
+    try {
+      const progress = await api("/api/update/progress");
+      renderUpdateProgress(progress);
+    } catch (error) {
+      // 应用重启期间接口不可用属于预期情况。
+    }
+  }, 600);
+  return () => clearInterval(timer);
 }
 
 async function refreshUpdateStatus() {
@@ -1598,6 +1714,9 @@ function wireActions() {
 
   document.getElementById("confirm-update-btn").addEventListener("click", async (event) => {
     const button = event.currentTarget;
+    if (updateBusy) {
+      return;
+    }
     const confirmed = await askConfirm(
       "下载更新并重启",
       "确认下载更新包并重启应用吗？",
@@ -1608,21 +1727,115 @@ function wireActions() {
     if (!confirmed) {
       return;
     }
+    let stopPolling = () => {};
     try {
       updateBusy = true;
       setButtonBusy(button, true, "正在更新...");
+      renderUpdateProgress({
+        active: true,
+        stage: "preparing",
+        message: "正在准备下载更新包...",
+        downloaded_bytes: 0,
+        total_bytes: 0,
+        percent: 0,
+      });
+      stopPolling = startUpdateProgressPolling();
       const result = await api("/api/update/confirm", { method: "POST" });
-      await refreshUpdateStatus();
       if (result.triggered) {
-        showToast("更新包已部署，应用即将重启，请稍后刷新页面", "success", "更新完成");
+        renderUpdateProgress({
+          active: true,
+          stage: "restarting",
+          message: "更新已部署，正在重启应用...",
+          downloaded_bytes: 100,
+          total_bytes: 100,
+          percent: 100,
+        });
+        showToast("更新包已部署，应用即将重启", "success", "更新完成");
+        stopPolling();
+        stopPolling = () => {};
+        await waitForRestartAndReload();
       } else {
+        await refreshUpdateStatus();
         showToast(result.message || "当前已是最新版本", "info");
       }
     } catch (error) {
       showError(error, "更新失败");
+      try {
+        await refreshUpdateStatus();
+      } catch (refreshError) {
+        // 忽略状态刷新失败，保留原始错误提示。
+      }
     } finally {
+      stopPolling();
       updateBusy = false;
       setButtonBusy(button, false);
+      try {
+        await refreshUpdateStatus();
+      } catch (error) {
+        // 重启期间允许状态接口暂时失败。
+      }
+    }
+  });
+
+  document.getElementById("rollback-update-btn").addEventListener("click", async (event) => {
+    const button = event.currentTarget;
+    if (updateBusy) {
+      return;
+    }
+    const rollbackTarget = (button.textContent || "").replace(/^回退到\s*/, "") || "上一版本";
+    const confirmed = await askConfirm(
+      "回退到上一版本",
+      `确认回退到“${rollbackTarget}”并重启应用吗？`,
+      ["当前版本会被替换为上一次更新前保留的备份版本。"],
+      "确认回退",
+      "danger"
+    );
+    if (!confirmed) {
+      return;
+    }
+    let stopPolling = () => {};
+    try {
+      updateBusy = true;
+      setButtonBusy(button, true, "正在回退...");
+      renderUpdateProgress({
+        active: true,
+        stage: "rollback",
+        message: `正在回退到 ${rollbackTarget}...`,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+        percent: 100,
+      });
+      stopPolling = startUpdateProgressPolling();
+      const result = await api("/api/update/rollback", { method: "POST" });
+      const rolledBackTo = result.rolled_back_to || rollbackTarget;
+      renderUpdateProgress({
+        active: true,
+        stage: "restarting",
+        message: `已回退到 ${rolledBackTo}，正在重启应用...`,
+        downloaded_bytes: 100,
+        total_bytes: 100,
+        percent: 100,
+      });
+      showToast(`已回退到 ${rolledBackTo}，应用即将重启`, "success", "回退完成");
+      stopPolling();
+      stopPolling = () => {};
+      await waitForRestartAndReload();
+    } catch (error) {
+      showError(error, "回退失败");
+      try {
+        await refreshUpdateStatus();
+      } catch (refreshError) {
+        // 忽略状态刷新失败，保留原始错误提示。
+      }
+    } finally {
+      stopPolling();
+      updateBusy = false;
+      setButtonBusy(button, false);
+      try {
+        await refreshUpdateStatus();
+      } catch (error) {
+        // 重启期间允许状态接口暂时失败。
+      }
     }
   });
 

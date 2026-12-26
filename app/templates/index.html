@@ -289,6 +289,7 @@
             </div>
           </div>
           <p class="update-message" id="update-message" role="status" aria-live="polite">正在读取更新状态...</p>
+          <p class="update-message is-error is-hidden" id="update-apply-error" role="alert"></p>
           <dl class="meta-list update-meta">
             <div>
               <dt>更新仓库</dt>
@@ -307,9 +308,20 @@
             <summary>更新日志</summary>
             <pre id="update-notes" class="update-notes">暂无更新日志</pre>
           </details>
+          <div class="update-progress is-hidden" id="update-progress" role="status" aria-live="polite">
+            <div class="update-progress-head">
+              <span id="update-progress-stage">准备更新</span>
+              <span id="update-progress-percent">0%</span>
+            </div>
+            <div class="update-progress-bar">
+              <div class="update-progress-fill" id="update-progress-fill"></div>
+            </div>
+            <p class="update-progress-detail" id="update-progress-detail"></p>
+          </div>
           <div class="row update-actions">
             <button id="check-update-btn" type="button" class="btn-secondary">检查更新</button>
             <button id="confirm-update-btn" type="button">下载更新并重启</button>
+            <button id="rollback-update-btn" type="button" class="btn-danger" disabled>回退到上一版本</button>
           </div>
         </div>
       </section>

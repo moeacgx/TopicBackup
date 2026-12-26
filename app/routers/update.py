@@ -14,11 +14,26 @@ async def update_status(request: Request):
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
 
+@router.get("/progress")
+async def update_progress(request: Request):
+    state = get_state(request)
+    return {"ok": True, **state.update_service.get_progress()}
+
+
 @router.post("/check")
 async def check_update(request: Request):
     state = get_state(request)
     try:
         return await state.update_service.check_and_notify()
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/rollback")
+async def rollback_update(request: Request):
+    state = get_state(request)
+    try:
+        return await state.update_service.rollback_and_restart()
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

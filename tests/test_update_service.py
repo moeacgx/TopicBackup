@@ -136,7 +136,7 @@ async def test_confirm_and_trigger_update_downloads_package_and_cleans_temp_file
     monkeypatch.setattr(
         service,
         "_download_asset_sync",
-        lambda _url, destination, _timeout: shutil.copyfile(asset_zip, destination),
+        lambda _url, destination, _timeout, **_kwargs: shutil.copyfile(asset_zip, destination),
     )
 
     result = await service.confirm_and_trigger_update()
@@ -168,3 +168,69 @@ async def test_confirm_and_trigger_update_returns_without_restart_when_latest(tm
     assert result["ok"] is True
     assert result["triggered"] is False
     assert restart_service.restart_requested is False
+
+
+@pytest.mark.asyncio
+async def test_confirm_failure_records_error_and_keeps_current_version(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+):
+    settings = build_settings(tmp_path)
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    restart_service = DummyRestartService()
+    service = UpdateService(db, settings, DummyTelegram(), restart_service)
+
+    current_dir = Path(settings.self_update_work_dir) / "current"
+    current_dir.mkdir(parents=True)
+    (current_dir / "topicbackup").write_text("old", encoding="utf-8")
+    (current_dir / "VERSION").write_text("v1.0.0\n", encoding="utf-8")
+
+    monkeypatch.setattr(service, "_fetch_latest_release_sync", lambda *_args: build_release())
+    monkeypatch.setattr(service, "_is_running_in_docker", lambda: True)
+
+    def fail_download(*_args, **_kwargs):
+        raise RuntimeError("下载更新包失败：网络中断")
+
+    monkeypatch.setattr(service, "_download_asset_sync", fail_download)
+
+    with pytest.raises(RuntimeError, match="网络中断"):
+        await service.confirm_and_trigger_update()
+
+    assert (current_dir / "VERSION").read_text(encoding="utf-8").strip() == "v1.0.0"
+    assert restart_service.restart_requested is False
+    status = await service.get_status()
+    assert "网络中断" in str(status["last_apply_error"])
+    assert status["progress"]["stage"] == "failed"
+
+
+@pytest.mark.asyncio
+async def test_rollback_restores_previous_version(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    settings = build_settings(tmp_path)
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    restart_service = DummyRestartService()
+    service = UpdateService(db, settings, DummyTelegram(), restart_service)
+
+    work_root = Path(settings.self_update_work_dir)
+    current_dir = work_root / "current"
+    backup_dir = work_root / "previous"
+    current_dir.mkdir(parents=True)
+    backup_dir.mkdir(parents=True)
+    (current_dir / "topicbackup").write_text("new", encoding="utf-8")
+    (current_dir / "VERSION").write_text("v1.2.0\n", encoding="utf-8")
+    (backup_dir / "topicbackup").write_text("old", encoding="utf-8")
+    (backup_dir / "VERSION").write_text("v1.1.0\n", encoding="utf-8")
+
+    monkeypatch.setattr(service, "_fetch_latest_release_sync", lambda *_args: build_release(tag_name="v1.2.0"))
+    monkeypatch.setattr(service, "_is_running_in_docker", lambda: True)
+
+    result = await service.rollback_and_restart()
+
+    assert result["ok"] is True
+    assert result["triggered"] is True
+    assert result["rolled_back_to"] == "v1.1.0"
+    assert (current_dir / "VERSION").read_text(encoding="utf-8").strip() == "v1.1.0"
+    assert (current_dir / "topicbackup").read_text(encoding="utf-8") == "old"
+    assert not backup_dir.exists()
+    assert restart_service.restart_requested is True
