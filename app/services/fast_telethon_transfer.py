@@ -102,10 +102,7 @@ async def _init_upload_senders(
             )
             senders.append(sender)
     except BaseException:
-        try:
-            await _disconnect_upload_senders(senders)
-        except BaseException:
-            pass
+        await _disconnect_upload_senders(senders)
         raise
 
     uploader.senders = senders
@@ -153,6 +150,30 @@ async def fast_upload_file(
         part_size = DEFAULT_PART_SIZE
 
     try:
+        file_size = path.stat().st_size
+    except OSError:
+        return await client.upload_file(str(path))
+    if file_size <= 0:
+        return await client.upload_file(str(path))
+
+    part_count_estimate = max(1, (file_size + part_size - 1) // part_size)
+    size_connections = max(
+        1,
+        (file_size + CONNECTION_SIZE_STEP_BYTES - 1) // CONNECTION_SIZE_STEP_BYTES,
+    )
+    connection_count = max(
+        1,
+        min(
+            requested_connections,
+            size_connections,
+            part_count_estimate,
+            MAX_CONNECTIONS,
+        ),
+    )
+    if connection_count <= 1:
+        return await client.upload_file(str(path))
+
+    try:
         import FastTelethonhelper  # type: ignore  # noqa: F401
         from FastTelethonhelper.FastTelethon import ParallelTransferrer  # type: ignore
     except Exception:  # noqa: BLE001
@@ -169,27 +190,6 @@ async def fast_upload_file(
 
     uploader = None
     try:
-        file_size = path.stat().st_size
-        if file_size <= 0:
-            return await client.upload_file(str(path))
-
-        part_count_estimate = max(1, (file_size + part_size - 1) // part_size)
-        size_connections = max(
-            1,
-            (file_size + CONNECTION_SIZE_STEP_BYTES - 1) // CONNECTION_SIZE_STEP_BYTES,
-        )
-        connection_count = max(
-            1,
-            min(
-                requested_connections,
-                size_connections,
-                part_count_estimate,
-                MAX_CONNECTIONS,
-            ),
-        )
-        if connection_count <= 1:
-            return await client.upload_file(str(path))
-
         file_id = helpers.generate_random_long()
         uploader = ParallelTransferrer(client)
         part_size_bytes, part_count, is_large = await _init_upload_senders(
@@ -221,12 +221,8 @@ async def fast_upload_file(
             await _wait_upload_senders_finished(uploader.senders or [])
         except BaseException:
             await _cancel_upload_tasks(uploader.senders or [])
-            try:
-                await _disconnect_upload_senders(uploader.senders or [])
-            except asyncio.CancelledError:
-                pass
             raise
-        else:
+        finally:
             await _disconnect_upload_senders(uploader.senders or [])
 
         if is_large:
