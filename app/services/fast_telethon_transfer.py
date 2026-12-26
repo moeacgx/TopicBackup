@@ -18,6 +18,7 @@ MIN_PART_SIZE = 32 * 1024
 DEFAULT_PART_SIZE = 512 * 1024
 MAX_PART_SIZE = 2 * 1024 * 1024
 CONNECTION_SIZE_STEP_BYTES = 8 * 1024 * 1024
+LARGE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024
 
 
 def _parse_env_positive_int(name: str, default: int, minimum: int, maximum: int) -> int:
@@ -33,13 +34,64 @@ def _parse_env_positive_int(name: str, default: int, minimum: int, maximum: int)
     return max(minimum, min(value, maximum))
 
 
-async def _release_uploader(uploader: Any) -> None:
-    if getattr(uploader, "senders", None) is None:
-        return
+async def _disconnect_upload_sender(sender: Any) -> None:
+    """不依赖 1.0.7 的 UploadSender.disconnect，保证 previous 失败时仍断开原始连接。"""
+    previous = getattr(sender, "previous", None)
+    if previous is not None:
+        try:
+            await previous
+        except BaseException as exc:  # noqa: BLE001
+            logger.warning("等待 FastTelethon 上传请求结束时出错: %s", exc)
+
+    raw_sender = getattr(sender, "sender", None)
     try:
-        await uploader.finish_upload()
+        if raw_sender is not None:
+            await raw_sender.disconnect()
+        elif hasattr(sender, "disconnect"):
+            await sender.disconnect()
     except BaseException as exc:  # noqa: BLE001
-        logger.warning("释放 FastTelethon 上传连接失败: %s", exc)
+        logger.warning("断开 FastTelethon 上传连接失败: %s", exc)
+
+
+async def _release_uploader(uploader: Any, extra_senders: list[Any] | tuple[Any, ...] = ()) -> None:
+    senders: list[Any] = []
+    if uploader is not None:
+        senders.extend(getattr(uploader, "senders", None) or [])
+        uploader.senders = None
+    senders.extend(extra_senders)
+    for sender in senders:
+        await _disconnect_upload_sender(sender)
+
+
+async def _init_upload_senders(
+    uploader: Any,
+    *,
+    file_id: int,
+    file_size: int,
+    part_size: int,
+    connection_count: int,
+) -> tuple[int, int, bool]:
+    """1.0.7 的 _init_upload 在 gather 失败时不会暴露已创建 sender，这里逐个创建并保留以便回收。"""
+    part_count = max(1, (file_size + part_size - 1) // part_size)
+    is_large = file_size > LARGE_FILE_THRESHOLD_BYTES
+    senders: list[Any] = []
+    try:
+        for index in range(connection_count):
+            sender = await uploader._create_upload_sender(
+                file_id,
+                part_count,
+                is_large,
+                index,
+                connection_count,
+            )
+            senders.append(sender)
+    except BaseException:
+        await _release_uploader(None, senders)
+        raise
+
+    uploader.senders = senders
+    uploader.upload_ticker = 0
+    return part_size, part_count, is_large
 
 
 async def fast_upload_file(
@@ -118,14 +170,13 @@ async def fast_upload_file(
 
         file_id = helpers.generate_random_long()
         uploader = ParallelTransferrer(client)
-        part_size_bytes, part_count, is_large = await uploader.init_upload(
-            file_id,
-            file_size,
-            part_size_kb=max(1, part_size // 1024),
+        part_size_bytes, part_count, is_large = await _init_upload_senders(
+            uploader,
+            file_id=file_id,
+            file_size=file_size,
+            part_size=part_size,
             connection_count=connection_count,
         )
-        part_size_bytes = int(part_size_bytes or part_size)
-        part_count = int(part_count)
 
         uploaded = 0
         md5 = hashlib.md5()
@@ -144,8 +195,7 @@ async def fast_upload_file(
                     except Exception:  # noqa: BLE001
                         pass
 
-        await uploader.finish_upload()
-
+        await _release_uploader(uploader)
         if is_large:
             return InputFileBig(file_id, part_count, path.name)
         return InputFile(file_id, part_count, path.name, md5.hexdigest())

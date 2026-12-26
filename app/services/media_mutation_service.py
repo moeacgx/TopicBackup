@@ -16,6 +16,8 @@ logger = logging.getLogger(__name__)
 
 # 限制单张图片解码内存，超过阈值时保留原文件。
 MAX_IMAGE_PIXELS = 16_000_000
+# WebP 等格式会在 Image.open 阶段读取整个文件，先按文件字节数拦截。
+MAX_IMAGE_FILE_BYTES = 16 * 1024 * 1024
 FFMPEG_TIMEOUT_SECONDS = 60
 FFMPEG_STDERR_SNIPPET_BYTES = 300
 GIF_HEADER_SIZE = 13
@@ -109,13 +111,11 @@ class MediaMutationService:
                 with output_path.open("wb") as dst:
                     # 注释扩展块属于 GIF89a，必要时把 GIF87a 头部升级为兼容的 GIF89a。
                     dst.write(b"GIF89a" + header[6:])
-                    remaining = gct_size
-                    while remaining > 0:
-                        chunk = src.read(min(GIF_COPY_CHUNK_SIZE, remaining))
-                        if not chunk:
+                    if gct_size > 0:
+                        gct_data = src.read(gct_size)
+                        if len(gct_data) != gct_size:
                             raise RuntimeError("GIF 全局颜色表不完整")
-                        dst.write(chunk)
-                        remaining -= len(chunk)
+                        dst.write(gct_data)
 
                     # Comment Extension 位于全局颜色表之后，原样流式复制剩余帧。
                     dst.write(b"\x21\xfe" + bytes((len(token_bytes),)) + token_bytes + b"\x00")
@@ -137,6 +137,17 @@ class MediaMutationService:
             return self._mutate_gif(source_path=source_path, work_dir=work_dir)
 
         if Image is None:
+            return None
+        try:
+            source_size = source_path.stat().st_size
+        except OSError:
+            return None
+        if source_size > MAX_IMAGE_FILE_BYTES:
+            logger.info(
+                "图片文件超过 MD5 改写字节上限，保留原文件: path=%s size=%s",
+                source_path,
+                source_size,
+            )
             return None
 
         token = self._build_mutation_token(source_path)
