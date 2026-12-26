@@ -6,22 +6,33 @@ async function api(path, options = {}) {
   });
 
   const text = await response.text();
-  const data = text ? JSON.parse(text) : {};
+  let data = {};
+  if (text) {
+    try {
+      data = JSON.parse(text);
+    } catch (error) {
+      if (response.ok) {
+        throw new Error("接口返回格式异常，请稍后重试");
+      }
+      data = { detail: text.slice(0, 160) };
+    }
+  }
 
   if (!response.ok) {
-    const detail = data.detail || JSON.stringify(data);
+    const detail = data.detail || data.error || `请求失败（HTTP ${response.status}）`;
     throw new Error(detail);
   }
   return data;
 }
 
-function setStatus(text, isError = false) {
+function setStatus(text, tone = "info") {
   const el = document.getElementById("login-status");
   if (!el) {
     return;
   }
   el.textContent = text;
-  el.style.color = isError ? "#b42318" : "#526079";
+  el.classList.remove("is-info", "is-ok", "is-error");
+  el.classList.add(`is-${tone}`);
 }
 
 async function checkAuthorized() {
@@ -45,23 +56,27 @@ function wireLoginForm() {
     event.preventDefault();
     const password = input.value.trim();
     if (!password) {
-      setStatus("请输入后台密码", true);
+      setStatus("请输入后台密码", "error");
+      input.focus();
       return;
     }
 
     try {
       btn.disabled = true;
-      setStatus("正在验证...");
+      btn.textContent = "正在验证...";
+      setStatus("正在验证后台密码...", "info");
       await api("/api/panel-auth/login", {
         method: "POST",
         body: JSON.stringify({ password }),
       });
-      setStatus("验证通过，正在进入后台...");
+      setStatus("验证通过，正在进入后台...", "ok");
       window.location.href = "/";
     } catch (error) {
-      setStatus(error.message || "验证失败", true);
+      setStatus(error.message || "验证失败，请重试", "error");
+      input.focus();
     } finally {
       btn.disabled = false;
+      btn.textContent = "进入后台";
     }
   });
 }
@@ -74,6 +89,6 @@ function wireLoginForm() {
     }
     wireLoginForm();
   } catch (error) {
-    setStatus(error.message || "初始化失败", true);
+    setStatus(error.message || "初始化失败，请刷新页面重试", "error");
   }
 })();

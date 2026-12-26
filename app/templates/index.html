@@ -15,40 +15,45 @@
         <p class="brand-sub">多任务组 / 备用池 / 恢复队列</p>
       </div>
 
-      <nav class="side-nav" id="side-nav">
-        <button data-target="section-overview" class="nav-item active">系统概览</button>
-        <button data-target="section-auth" class="nav-item">登录状态</button>
-        <button data-target="section-source-groups" class="nav-item">任务组</button>
-        <button data-target="section-topics-bindings" class="nav-item">话题与绑定</button>
-        <button data-target="section-standby" class="nav-item">备用池</button>
-        <button data-target="section-recovery" class="nav-item">封禁与恢复</button>
-        <button data-target="section-settings" class="nav-item">系统设置</button>
-        <button data-target="section-update" class="nav-item">更新中心</button>
+      <nav class="side-nav" id="side-nav" aria-label="后台导航">
+        <button type="button" data-target="section-overview" class="nav-item active">系统概览</button>
+        <button type="button" data-target="section-auth" class="nav-item">登录状态</button>
+        <button type="button" data-target="section-source-groups" class="nav-item">任务组</button>
+        <button type="button" data-target="section-topics-bindings" class="nav-item">话题与绑定</button>
+        <button type="button" data-target="section-standby" class="nav-item">备用池</button>
+        <button type="button" data-target="section-recovery" class="nav-item">封禁与恢复</button>
+        <button type="button" data-target="section-settings" class="nav-item">系统设置</button>
+        <button type="button" data-target="section-update" class="nav-item">更新中心</button>
       </nav>
 
       <div class="sidebar-footer">
-        <button id="panel-logout-btn" class="outline-btn">退出后台</button>
+        <button id="panel-logout-btn" class="outline-btn" type="button">退出后台</button>
       </div>
     </aside>
 
     <main class="content-wrap" id="main-content">
       <header class="topbar">
-        <div>
+        <div class="topbar-main">
+          <p class="topbar-kicker">Telegram 多群话题自动克隆管理台</p>
           <h2>{{ app_name }}</h2>
           <p>无引用克隆 / 备用频道池 / 封禁恢复队列</p>
         </div>
         <div class="topbar-meta">
+          <span class="pill pill-version" id="app-version">版本加载中</span>
           <span class="pill" id="panel-auth-badge">会话有效</span>
           <label class="polling-toggle">
             <input id="auto-polling-toggle" type="checkbox" checked />
-            静默轮询(10秒)
+            自动轮询（10 秒）
           </label>
         </div>
       </header>
 
       <section class="section" id="section-overview">
         <div class="section-title-row">
-          <h3>系统概览</h3>
+          <div>
+            <h3>系统概览</h3>
+            <p class="section-desc">查看任务组、话题绑定与恢复队列的整体状态。</p>
+          </div>
         </div>
         <div class="overview-grid">
           <article class="overview-card">
@@ -80,58 +85,91 @@
 
       <section class="section" id="section-auth">
         <div class="section-title-row">
-          <h3>Telegram 登录状态</h3>
+          <div>
+            <h3>Telegram 登录状态</h3>
+            <p class="section-desc">查看用户账号与 Bot 账号的授权情况，或使用手机号、二维码重新登录。</p>
+          </div>
         </div>
         <div class="panel-card">
-          <pre id="auth-status">加载中...</pre>
-          <div class="row">
-            <input id="phone" placeholder="手机号(例如 +8613800000000)" />
-            <button id="send-code-btn">发送验证码</button>
+          <div id="auth-status" class="auth-status-grid" aria-live="polite">
+            <p class="empty-state">正在加载登录状态...</p>
           </div>
-          <div class="row">
-            <input id="code" placeholder="验证码" />
-            <input id="password" placeholder="二步验证密码(可选)" />
-            <button id="login-btn">手机号登录</button>
+
+          <div class="form-subsection">
+            <h4>手机号登录</h4>
+            <div class="form-grid">
+              <div class="field">
+                <label for="phone">手机号</label>
+                <input id="phone" type="tel" inputmode="tel" autocomplete="tel" placeholder="例如 +8613800000000" />
+              </div>
+              <div class="field field-action">
+                <label class="field-label-spacer" aria-hidden="true">&nbsp;</label>
+                <button id="send-code-btn" type="button">发送验证码</button>
+              </div>
+              <div class="field">
+                <label for="code">验证码</label>
+                <input id="code" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码" />
+              </div>
+              <div class="field">
+                <label for="password">二步验证密码</label>
+                <input id="password" type="password" autocomplete="current-password" placeholder="未开启可留空" />
+              </div>
+              <div class="field field-action">
+                <label class="field-label-spacer" aria-hidden="true">&nbsp;</label>
+                <button id="login-btn" type="button">手机号登录</button>
+              </div>
+            </div>
           </div>
-          <div class="row">
-            <button id="create-qr-btn">生成扫码登录二维码</button>
-            <button id="poll-qr-btn">检查扫码状态(可选)</button>
-            <button id="qr-password-login-btn">扫码后提交二级密码</button>
+
+          <div class="form-subsection">
+            <h4>扫码登录</h4>
+            <div class="row">
+              <button id="create-qr-btn" type="button">生成扫码登录二维码</button>
+              <button id="poll-qr-btn" type="button" class="btn-secondary">检查扫码状态</button>
+              <button id="qr-password-login-btn" type="button" class="btn-secondary">扫码后提交二级密码</button>
+            </div>
+            <div class="qr-wrap">
+              <img id="qr-image" alt="登录二维码" />
+            </div>
+            <p id="qr-status" class="hint" role="status" aria-live="polite"></p>
           </div>
-          <div class="qr-wrap">
-            <img id="qr-image" alt="二维码" />
-          </div>
-          <p id="qr-status" class="hint"></p>
         </div>
       </section>
 
       <section class="section" id="section-source-groups">
         <div class="section-title-row">
-          <h3>超级群任务组</h3>
+          <div>
+            <h3>超级群任务组</h3>
+            <p class="section-desc">添加来源超级群，并管理每个任务组的启用状态、话题同步与媒体 MD5 策略。</p>
+          </div>
         </div>
         <div class="panel-card">
           <div class="row">
-            <input id="source-chat-ref" placeholder="输入超级群ID/@username/t.me链接" />
-            <button id="add-source-btn">添加任务组</button>
+            <input id="source-chat-ref" placeholder="输入超级群 ID、@username 或 t.me 链接" />
+            <button id="add-source-btn" type="button">添加任务组</button>
           </div>
-          <ul id="source-group-list"></ul>
+          <p class="hint">支持 -100 开头的超级群 ID、@用户名或 t.me 链接。</p>
+          <ul id="source-group-list" class="entity-list"></ul>
         </div>
       </section>
 
       <section class="section" id="section-topics-bindings">
         <div class="section-title-row">
-          <h3>话题工作列表与绑定</h3>
-          <p>当前任务组ID: <span id="current-source-id">未选择</span></p>
+          <div>
+            <h3>话题工作列表与绑定</h3>
+            <p class="section-desc">同步当前任务组的话题，为每个话题绑定目标频道、配置头像并控制是否参与克隆。</p>
+          </div>
+          <p class="section-meta">当前任务组：<span id="current-source-id">未选择</span></p>
         </div>
         <div class="panel-card">
           <div class="row">
-            <button id="sync-topics-btn">同步当前任务组话题</button>
+            <button id="sync-topics-btn" type="button">同步当前任务组话题</button>
           </div>
           <div class="table-scroll">
             <table>
               <thead>
                 <tr>
-                  <th>topic_id</th>
+                  <th>话题 ID</th>
                   <th>标题</th>
                   <th>启用</th>
                   <th>绑定频道</th>
@@ -145,63 +183,72 @@
 
         <div class="panel-card is-hidden">
           <h4>绑定列表</h4>
-          <ul id="binding-list"></ul>
+          <ul id="binding-list" class="entity-list"></ul>
         </div>
       </section>
 
       <section class="section" id="section-standby">
         <div class="section-title-row">
-          <h3>备用频道池</h3>
+          <div>
+            <h3>备用频道池</h3>
+            <p class="section-desc">管理 Bot 可用的备用频道，原频道失效时恢复任务会按顺序自动取用。</p>
+          </div>
         </div>
         <div class="panel-card">
           <div class="row">
-            <button id="refresh-standby-btn">刷新备用频道池</button>
-            <button id="delete-selected-standby-btn">删除选中</button>
-            <button id="clear-standby-btn">清空备用池</button>
+            <button id="refresh-standby-btn" type="button" class="btn-secondary">刷新备用频道池</button>
+            <button id="delete-selected-standby-btn" type="button" class="btn-danger">删除选中</button>
+            <button id="clear-standby-btn" type="button" class="btn-danger">清空备用池</button>
           </div>
-          <p class="hint">已选中: <span id="standby-selected-count">0</span></p>
+          <p class="hint">已选中：<span id="standby-selected-count">0</span> 个频道</p>
           <div class="row">
             <textarea
               id="standby-batch-input"
               rows="6"
-              placeholder="批量添加备用频道：一行一个\n支持 -100xxxx / @username / t.me 链接 / 频道消息URL"
+              placeholder="批量添加备用频道，一行一个。&#10;支持 -100xxxx / @username / t.me 链接 / 频道消息 URL"
             ></textarea>
           </div>
           <div class="row">
-            <button id="add-standby-batch-btn">批量添加备用频道</button>
+            <button id="add-standby-batch-btn" type="button">批量添加备用频道</button>
           </div>
-          <ul id="standby-list"></ul>
+          <ul id="standby-list" class="entity-list"></ul>
         </div>
       </section>
 
       <section class="section" id="section-recovery">
         <div class="section-title-row">
-          <h3>封禁与恢复</h3>
+          <div>
+            <h3>封禁与恢复</h3>
+            <p class="section-desc">查看失效频道记录与恢复任务，手动巡检、执行、继续或停止恢复流程。</p>
+          </div>
         </div>
         <div class="panel-card">
           <div class="row">
-            <button id="clear-banned-btn">清空封禁列表</button>
+            <button id="clear-banned-btn" type="button" class="btn-danger">清空封禁列表</button>
           </div>
-          <ul id="banned-list"></ul>
+          <ul id="banned-list" class="entity-list"></ul>
         </div>
 
         <div class="panel-card">
           <h4>恢复队列</h4>
           <div class="row">
-            <button id="run-monitor-btn">手动巡检一次</button>
-            <button id="run-recovery-btn">手动执行一个恢复任务</button>
-            <button id="reset-running-queue-btn">重置运行中任务</button>
-            <button id="clear-recovery-queue-btn">清空任务</button>
+            <button id="run-monitor-btn" type="button">手动巡检一次</button>
+            <button id="run-recovery-btn" type="button" class="btn-secondary">手动执行一个恢复任务</button>
+            <button id="reset-running-queue-btn" type="button" class="btn-secondary">重置运行中任务</button>
+            <button id="clear-recovery-queue-btn" type="button" class="btn-danger">清空任务</button>
           </div>
-          <p class="hint action-status" id="recovery-action-status">操作状态：就绪</p>
-          <p class="hint">任务支持继续执行(断点) / 重新执行(从头)</p>
-          <ul id="queue-list"></ul>
+          <p class="hint action-status" id="recovery-action-status" role="status" aria-live="polite">操作状态：就绪</p>
+          <p class="hint">任务支持继续执行（从断点续传）或重新执行（从头开始）。</p>
+          <ul id="queue-list" class="entity-list"></ul>
         </div>
       </section>
 
       <section class="section" id="section-settings">
         <div class="section-title-row">
-          <h3>系统设置</h3>
+          <div>
+            <h3>系统设置</h3>
+            <p class="section-desc">运行时克隆参数，保存后立即生效，无需重启服务。</p>
+          </div>
         </div>
         <div class="panel-card">
           <div class="row settings-row">
@@ -217,31 +264,82 @@
           <p class="hint">按组并发下载：单个媒体算一组，相册算一组；上传仍按原顺序串行提交。</p>
           <p class="hint">下载临时目录：<span id="download-temp-dir">加载中...</span></p>
           <div class="row">
-            <button id="save-clone-settings-btn">保存设置</button>
+            <button id="save-clone-settings-btn" type="button">保存设置</button>
           </div>
         </div>
       </section>
 
       <section class="section" id="section-update">
         <div class="section-title-row">
-          <h3>系统更新</h3>
-        </div>
-        <div class="panel-card">
-          <div class="row">
-            <button id="check-update-btn">检查更新</button>
-            <button id="confirm-update-btn">下载更新并重启</button>
+          <div>
+            <h3>版本更新</h3>
+            <p class="section-desc">从 GitHub Release 检查并部署新版本，下载或部署失败时保留旧版本可回退。</p>
           </div>
-          <div id="update-summary">
-            <p>当前版本：<span id="update-current">-</span></p>
-            <p>最新版本：<span id="update-latest">-</span></p>
-            <p>状态提示：<span id="update-message">-</span></p>
-            <p>更新包：<span id="update-asset">-</span></p>
-            <p>发布时间：<span id="update-published">-</span></p>
+          <span class="status-chip is-muted" id="update-status-chip">检测中</span>
+        </div>
+        <div class="panel-card update-card">
+          <div class="update-version-grid">
+            <div class="version-box">
+              <span class="version-label">当前版本</span>
+              <strong id="update-current">-</strong>
+            </div>
+            <div class="version-box">
+              <span class="version-label">最新版本</span>
+              <strong id="update-latest">-</strong>
+            </div>
+          </div>
+          <p class="update-message" id="update-message" role="status" aria-live="polite">正在读取更新状态...</p>
+          <dl class="meta-list update-meta">
+            <div>
+              <dt>更新仓库</dt>
+              <dd id="update-repository">-</dd>
+            </div>
+            <div>
+              <dt>更新包</dt>
+              <dd id="update-asset">-</dd>
+            </div>
+            <div>
+              <dt>发布时间</dt>
+              <dd id="update-published">-</dd>
+            </div>
+          </dl>
+          <details class="update-notes-wrap">
+            <summary>更新日志</summary>
+            <pre id="update-notes" class="update-notes">暂无更新日志</pre>
+          </details>
+          <div class="row update-actions">
+            <button id="check-update-btn" type="button" class="btn-secondary">检查更新</button>
+            <button id="confirm-update-btn" type="button">下载更新并重启</button>
           </div>
         </div>
       </section>
     </main>
   </div>
+
+  <div
+    class="modal-backdrop is-hidden"
+    id="app-modal"
+    role="dialog"
+    aria-modal="true"
+    aria-labelledby="app-modal-title"
+    aria-describedby="app-modal-body"
+  >
+    <div class="modal-card" role="document">
+      <div class="modal-header">
+        <div>
+          <p class="modal-kicker" id="app-modal-kicker">操作确认</p>
+          <h3 id="app-modal-title">请确认</h3>
+        </div>
+        <button type="button" class="modal-close" id="app-modal-close" aria-label="关闭弹窗">×</button>
+      </div>
+      <div class="modal-body" id="app-modal-body"></div>
+      <div class="modal-footer">
+        <button type="button" class="btn-secondary" id="app-modal-cancel">取消</button>
+        <button type="button" id="app-modal-confirm">确定</button>
+      </div>
+    </div>
+  </div>
+  <div id="toast-container" class="toast-container" aria-live="polite" aria-atomic="false"></div>
 
   <script src="/static/app.js?v={{ asset_version }}"></script>
 </body>
