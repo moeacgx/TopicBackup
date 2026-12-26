@@ -128,6 +128,15 @@ def _topic_link(
     return build_topic_link(source_chat_id, topic_id, topic_title, source_username)
 
 
+def _has_channel_id(value: object) -> bool:
+    if value in (None, ""):
+        return False
+    try:
+        return int(value) != 0
+    except (TypeError, ValueError):
+        return bool(str(value).strip())
+
+
 def channel_invalid_notice(
     *,
     trigger: str,
@@ -246,6 +255,12 @@ def recovery_stopped_notice(
     topic_id: object,
     checkpoint: object,
     reason: object = "",
+    old_channel_title: object = None,
+    old_channel_id: object = None,
+    old_channel_username: object = None,
+    new_channel_title: object = None,
+    new_channel_id: object = None,
+    new_channel_username: object = None,
 ) -> BotNotification:
     details = [
         ("任务编号", f"#{_code(queue_id)}"),
@@ -259,21 +274,40 @@ def recovery_stopped_notice(
             ("话题编号", _code(topic_id)),
         ]
     )
+    if _has_channel_id(old_channel_id):
+        details.append(("旧频道编号", _code(old_channel_id)))
+    if _has_channel_id(new_channel_id):
+        details.append(("新频道编号", _code(new_channel_id)))
+    main_fields: list[tuple[str, str]] = [
+        ("任务组", _text(source_title)),
+        (
+            "话题",
+            _topic_link(
+                source_chat_id=source_chat_id,
+                source_username=source_username,
+                topic_id=topic_id,
+                topic_title=topic_title,
+            ),
+        ),
+    ]
+    if _has_channel_id(old_channel_id):
+        main_fields.append(
+            (
+                "旧频道",
+                build_channel_link(old_channel_id, old_channel_title, old_channel_username),
+            )
+        )
+    if _has_channel_id(new_channel_id):
+        main_fields.append(
+            (
+                "新频道",
+                build_channel_link(new_channel_id, new_channel_title, new_channel_username),
+            )
+        )
+    main_fields.append(("状态", "已停止"))
     return render_notification(
         "⏹️ 恢复任务已停止",
-        [
-            ("任务组", _text(source_title)),
-            (
-                "话题",
-                _topic_link(
-                    source_chat_id=source_chat_id,
-                    source_username=source_username,
-                    topic_id=topic_id,
-                    topic_title=topic_title,
-                ),
-            ),
-            ("状态", "已停止"),
-        ],
+        main_fields,
         details,
         "已保留断点，可在管理台继续执行或从头重跑。",
     )
@@ -291,6 +325,12 @@ def recovery_failed_notice(
     error_text: object,
     retry_count: object = None,
     max_retry: object = None,
+    old_channel_title: object = None,
+    old_channel_id: object = None,
+    old_channel_username: object = None,
+    new_channel_title: object = None,
+    new_channel_id: object = None,
+    new_channel_username: object = None,
 ) -> BotNotification:
     details = [("任务编号", f"#{_code(queue_id)}")]
     if retry_count is not None and max_retry is not None:
@@ -302,21 +342,40 @@ def recovery_failed_notice(
             ("话题编号", _code(topic_id)),
         ]
     )
+    if _has_channel_id(old_channel_id):
+        details.append(("旧频道编号", _code(old_channel_id)))
+    if _has_channel_id(new_channel_id):
+        details.append(("新频道编号", _code(new_channel_id)))
+    main_fields: list[tuple[str, str]] = [
+        ("任务组", _text(source_title)),
+        (
+            "话题",
+            _topic_link(
+                source_chat_id=source_chat_id,
+                source_username=source_username,
+                topic_id=topic_id,
+                topic_title=topic_title,
+            ),
+        ),
+    ]
+    if _has_channel_id(old_channel_id):
+        main_fields.append(
+            (
+                "旧频道",
+                build_channel_link(old_channel_id, old_channel_title, old_channel_username),
+            )
+        )
+    if _has_channel_id(new_channel_id):
+        main_fields.append(
+            (
+                "新频道",
+                build_channel_link(new_channel_id, new_channel_title, new_channel_username),
+            )
+        )
+    main_fields.append(("状态", "恢复失败"))
     return render_notification(
         "❌ 恢复任务失败",
-        [
-            ("任务组", _text(source_title)),
-            (
-                "话题",
-                _topic_link(
-                    source_chat_id=source_chat_id,
-                    source_username=source_username,
-                    topic_id=topic_id,
-                    topic_title=topic_title,
-                ),
-            ),
-            ("状态", "恢复失败"),
-        ],
+        main_fields,
         details,
         "可在管理台查看失败原因，修正后继续执行或从头重跑。",
     )

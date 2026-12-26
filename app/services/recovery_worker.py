@@ -198,6 +198,12 @@ class RecoveryWorker:
                     last_id = int((row or {}).get("last_cloned_message_id") or 0)
                     source_title = str((source_group or {}).get("title") or job["source_group_id"])
                     topic_title = str((topic or {}).get("title") or job["topic_id"])
+                    old_channel_id = int(job["old_channel_chat_id"])
+                    old_channel_title = (row or {}).get("old_channel_title") or str(old_channel_id)
+                    old_channel_username = (row or {}).get("old_channel_username")
+                    new_channel_id = (row or {}).get("new_channel_chat_id")
+                    new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
+                    new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
                     await self.db.mark_recovery_stopped(
                         queue_id=queue_id,
                         summary=error_text or "任务已手动停止",
@@ -214,6 +220,12 @@ class RecoveryWorker:
                             topic_id=job["topic_id"],
                             checkpoint=last_id,
                             reason=error_text,
+                            old_channel_title=old_channel_title,
+                            old_channel_id=old_channel_id,
+                            old_channel_username=old_channel_username,
+                            new_channel_title=new_channel_title,
+                            new_channel_id=new_channel_id,
+                            new_channel_username=new_channel_username,
                         )
                     )
                     return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
@@ -257,6 +269,13 @@ class RecoveryWorker:
                         error_text,
                     )
                 else:
+                    row = await self.db.get_recovery_by_id(queue_id)
+                    old_channel_id = int(job["old_channel_chat_id"])
+                    old_channel_title = (row or {}).get("old_channel_title") or str(old_channel_id)
+                    old_channel_username = (row or {}).get("old_channel_username")
+                    new_channel_id = (row or {}).get("new_channel_chat_id")
+                    new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
+                    new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
                     await self.telegram.send_notification(
                         recovery_failed_notice(
                             queue_id=queue_id,
@@ -269,6 +288,12 @@ class RecoveryWorker:
                             error_text=error_text,
                             retry_count=attempt,
                             max_retry=max_retry,
+                            old_channel_title=old_channel_title,
+                            old_channel_id=old_channel_id,
+                            old_channel_username=old_channel_username,
+                            new_channel_title=new_channel_title,
+                            new_channel_id=new_channel_id,
+                            new_channel_username=new_channel_username,
                         )
                     )
                 outcome = "failed_final" if is_final_failure else "failed_retry"
