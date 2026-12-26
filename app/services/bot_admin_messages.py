@@ -43,7 +43,20 @@ def _back_main_row() -> list[tuple[str, str]]:
 def no_permission_text() -> str:
     return format_message(
         "⛔ 无权使用",
-        [("说明", html_text("仅已配置的管理员可以使用此 Bot 管理功能。"))],
+        [("说明", html_text("仅 Bot 管理员可以使用此 Bot 管理功能。"))],
+    )
+
+
+def admin_revoked_text() -> str:
+    return format_message(
+        "⚠️ 管理员权限已移除",
+        [
+            (
+                "说明",
+                html_text("你的 Bot 管理员权限已被移除，正在进行的登录或扫码流程已取消。"),
+            ),
+        ],
+        "如需重新使用，请让管理员在 Web 面板“系统设置 → Bot 管理员”中重新添加。",
     )
 
 
@@ -81,7 +94,7 @@ def help_text() -> str:
             ("/update", html_text("打开更新中心")),
             ("/cancel", html_text("取消当前登录流程")),
         ],
-        "仅配置在 ADMIN_IDS 中的管理员可以使用本 Bot。",
+        "仅 Bot 管理员可以使用本 Bot；可在环境变量 ADMIN_IDS 或后台面板“系统设置 → Bot 管理员”中配置。",
     )
 
 

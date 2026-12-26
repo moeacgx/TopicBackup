@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.db import Database
 from app.routers import auth, bindings, channels, dashboard, panel_auth, queue, settings, source_groups, topics, update
 from app.services.app_restart_service import AppRestartService
+from app.services.bot_admin_registry import BotAdminRegistry
 from app.services.bot_admin_service import BotAdminService
 from app.services.panel_auth_service import PanelAuthService
 from app.services.channel_service import ChannelService
@@ -78,6 +79,7 @@ async def lifespan(app: FastAPI):
         operation_guard=operation_guard,
     )
     panel_auth_service = PanelAuthService(settings_obj)
+    bot_admin_registry = BotAdminRegistry(db, settings_obj)
     bot_admin_service = BotAdminService(
         db=db,
         settings=settings_obj,
@@ -86,6 +88,7 @@ async def lifespan(app: FastAPI):
         clone_settings_service=clone_settings_service,
         recovery_worker=recovery_worker,
         update_service=update_service,
+        admin_registry=bot_admin_registry,
     )
 
     app_root = _resolve_app_root()
@@ -105,6 +108,7 @@ async def lifespan(app: FastAPI):
     app.state.app_restart_service = restart_service
     app.state.update_service = update_service
     app.state.panel_auth = panel_auth_service
+    app.state.bot_admin_registry = bot_admin_registry
     app.state.bot_admin_service = bot_admin_service
     app.state.templates = templates
     app.state.asset_version = str(int(time.time()))

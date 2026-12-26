@@ -3,9 +3,11 @@ let currentQrSessionId = null;
 let autoRefreshTimer = null;
 let refreshBusy = false;
 let updateBusy = false;
+let botAdminCount = 0;
 const selectedStandbyIds = new Set();
 const AUTO_REFRESH_KEY = "auto_refresh_enabled";
 const POLL_INTERVAL_MS = 10000;
+const MAX_TELEGRAM_USER_ID = 4503599627370495n;
 
 const QUEUE_STATUS_META = {
   pending: { label: "待执行", tone: "info" },
@@ -600,6 +602,174 @@ async function refreshCloneSettings() {
   if (tempDirEl) {
     const raw = (settings.download_temp_dir || "").trim();
     tempDirEl.textContent = raw || "系统默认临时目录";
+  }
+}
+
+function normalizeBotAdminUserId(raw) {
+  const text = String(raw ?? "").trim();
+  if (!/^[1-9]\d{0,15}$/.test(text)) {
+    return {
+      ok: false,
+      message: "Telegram 用户 ID 必须是正整数，不能包含符号、小数点、科学计数法或其他字符",
+    };
+  }
+  if (BigInt(text) > MAX_TELEGRAM_USER_ID) {
+    return {
+      ok: false,
+      message: "Telegram 用户 ID 不能超过 4503599627370495",
+    };
+  }
+  return { ok: true, userId: BigInt(text).toString() };
+}
+
+function renderBotAdmins(payload) {
+  const admins = Array.isArray(payload && payload.admins) ? payload.admins : [];
+  const parsedCount = Number(payload && payload.count);
+  botAdminCount = Number.isFinite(parsedCount) ? parsedCount : admins.length;
+  setText("bot-admin-count", String(botAdminCount));
+
+  const container = document.getElementById("bot-admin-list");
+  if (!container) {
+    return;
+  }
+  container.innerHTML = "";
+  if (admins.length === 0) {
+    renderEmptyState(container, "暂无 Bot 管理员，可在环境变量 ADMIN_IDS 中配置或在上方添加。");
+    return;
+  }
+
+  for (const item of admins) {
+    const userId = String(item && item.user_id ? item.user_id : "");
+    const fromEnv = !!(item && (item.from_env || item.source === "env"));
+    const sourceLabel = fromEnv ? "环境变量" : "面板添加";
+    const sourceTone = fromEnv ? "info" : "ok";
+
+    const li = document.createElement("li");
+    li.className = "entity-card";
+
+    const main = document.createElement("div");
+    main.className = "entity-main";
+    const heading = document.createElement("div");
+    heading.className = "entity-heading";
+    const title = document.createElement("strong");
+    title.className = "entity-title";
+    title.textContent = userId;
+    heading.appendChild(title);
+    heading.insertAdjacentHTML("beforeend", statusChip(sourceLabel, sourceTone));
+    main.appendChild(heading);
+    const meta = document.createElement("p");
+    meta.className = "entity-meta";
+    meta.textContent = `Telegram 用户 ID · 来源：${sourceLabel}`;
+    main.appendChild(meta);
+
+    const actions = document.createElement("div");
+    actions.className = "entity-actions";
+    const deleteBtn = document.createElement("button");
+    deleteBtn.type = "button";
+    deleteBtn.className = "btn-danger btn-sm";
+    deleteBtn.textContent = "删除";
+    deleteBtn.addEventListener("click", async () => {
+      const isLastAdmin = botAdminCount <= 1;
+      const details = [
+        "删除后该用户将立即失去 Bot 管理权限，正在进行的登录或扫码流程会被取消。",
+      ];
+      if (isLastAdmin) {
+        details.push("这是最后一位 Bot 管理员；仍可从 Web 面板重新添加恢复。");
+      }
+      const confirmed = await askConfirm(
+        "删除 Bot 管理员",
+        `确认删除 Bot 管理员 ${userId} 吗？`,
+        details,
+        "确认删除",
+        "danger"
+      );
+      if (!confirmed) {
+        return;
+      }
+      try {
+        setButtonBusy(deleteBtn, true, "删除中...");
+        const result = await api(`/api/settings/bot-admins/${encodeURIComponent(userId)}`, {
+          method: "DELETE",
+        });
+        if (result && Array.isArray(result.admins)) {
+          renderBotAdmins(result);
+        } else {
+          await refreshBotAdmins();
+        }
+        if (result && result.removed === false) {
+          showToast("该用户已不是 Bot 管理员", "info");
+        } else {
+          showToast(`已删除 Bot 管理员 ${userId}`, "success");
+        }
+      } catch (error) {
+        showError(error, "删除 Bot 管理员失败");
+        try {
+          await refreshBotAdmins();
+        } catch (refreshError) {
+          // 保留原始错误提示。
+        }
+      } finally {
+        setButtonBusy(deleteBtn, false);
+      }
+    });
+    actions.appendChild(deleteBtn);
+
+    li.appendChild(main);
+    li.appendChild(actions);
+    container.appendChild(li);
+  }
+}
+
+async function refreshBotAdmins() {
+  const payload = await api("/api/settings/bot-admins");
+  renderBotAdmins(payload);
+}
+
+async function addBotAdmin() {
+  const input = document.getElementById("bot-admin-user-id");
+  const button = document.getElementById("add-bot-admin-btn");
+  if (!input || !button || button.disabled) {
+    return;
+  }
+  const normalized = normalizeBotAdminUserId(input.value);
+  if (!normalized.ok) {
+    showToast(normalized.message, "warning");
+    input.focus();
+    return;
+  }
+  const userId = normalized.userId;
+  const confirmed = await askConfirm(
+    "添加 Bot 管理员",
+    `确认将 Telegram 用户 ${userId} 添加为 Bot 管理员吗？`,
+    ["添加后该用户可在 Telegram 私聊 Bot 登录并管理任务、更新。"],
+    "确认添加",
+    "primary"
+  );
+  if (!confirmed) {
+    return;
+  }
+  try {
+    setButtonBusy(button, true, "添加中...");
+    const result = await api("/api/settings/bot-admins", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    });
+    input.value = "";
+    if (result && Array.isArray(result.admins)) {
+      renderBotAdmins(result);
+    } else {
+      await refreshBotAdmins();
+    }
+    showToast(`已添加 Bot 管理员 ${userId}`, "success");
+  } catch (error) {
+    showError(error, "添加 Bot 管理员失败");
+    try {
+      await refreshBotAdmins();
+    } catch (refreshError) {
+      // 保留原始错误提示。
+    }
+  } finally {
+    setButtonBusy(button, false);
   }
 }
 
@@ -1409,6 +1579,7 @@ async function refreshAll(options = {}) {
     refreshAuthStatus,
     refreshUpdateStatus,
     refreshCloneSettings,
+    refreshBotAdmins,
     refreshSourceGroups,
     refreshStandby,
     refreshBindings,
@@ -1900,6 +2071,22 @@ function wireActions() {
       setButtonBusy(button, false);
     }
   });
+
+  const addBotAdminBtn = document.getElementById("add-bot-admin-btn");
+  if (addBotAdminBtn) {
+    addBotAdminBtn.addEventListener("click", () => {
+      addBotAdmin();
+    });
+  }
+  const botAdminInput = document.getElementById("bot-admin-user-id");
+  if (botAdminInput) {
+    botAdminInput.addEventListener("keydown", (event) => {
+      if (event.key === "Enter") {
+        event.preventDefault();
+        addBotAdmin();
+      }
+    });
+  }
 
   document.getElementById("sync-topics-btn").addEventListener("click", async (event) => {
     const button = event.currentTarget;

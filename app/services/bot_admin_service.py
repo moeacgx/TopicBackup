@@ -10,6 +10,7 @@ from app.config import Settings
 from app.db import Database
 from app.services import bot_admin_messages as messages
 from app.services.bot_api_client import BotApiClient
+from app.services.bot_admin_registry import BotAdminRegistry
 from app.services.clone_settings_service import CloneSettingsService
 from app.services.recovery_worker import RecoveryWorker
 from app.services.telegram_manager import TelegramManager
@@ -68,6 +69,7 @@ class BotAdminService:
         clone_settings_service: CloneSettingsService,
         recovery_worker: RecoveryWorker,
         update_service: UpdateService,
+        admin_registry: BotAdminRegistry | None = None,
     ):
         self.db = db
         self.settings = settings
@@ -77,7 +79,8 @@ class BotAdminService:
         self.recovery_worker = recovery_worker
         self.update_service = update_service
         self.bot_api = BotApiClient(getattr(settings, "bot_token", ""))
-        self._admin_ids = self._load_admin_ids(settings)
+        self.admin_registry = admin_registry or BotAdminRegistry(db, settings)
+        self._access_locks = [asyncio.Lock() for _ in range(64)]
         self._login_timeout_seconds = max(
             30,
             int(getattr(settings, "bot_login_timeout_seconds", 600) or 600),
@@ -85,21 +88,22 @@ class BotAdminService:
         self._states: dict[int, LoginFlowState] = {}
         self._expired_sensitive_inputs: dict[int, float] = {}
         self._background_tasks: set[asyncio.Task] = set()
-        if not self._admin_ids:
-            logger.warning("未配置 ADMIN_IDS，Bot 管理功能将对所有用户禁用")
+        try:
+            has_env_admin = bool(settings.get_admin_ids())
+        except Exception:
+            has_env_admin = False
+        if not has_env_admin:
+            logger.warning("未配置 ADMIN_IDS，可通过 Web 面板“系统设置 → Bot 管理员”添加管理员")
 
-    @staticmethod
-    def _load_admin_ids(settings: Any) -> set[int]:
-        getter = getattr(settings, "get_admin_ids", None)
-        if callable(getter):
-            try:
-                return set(getter())
-            except Exception:
-                logger.exception("解析 ADMIN_IDS 配置失败")
-        return set()
+    def _access_lock(self, user_id: int) -> asyncio.Lock:
+        return self._access_locks[abs(int(user_id)) % len(self._access_locks)]
 
-    def is_admin(self, user_id: int) -> bool:
-        return int(user_id) in self._admin_ids
+    async def is_admin(self, user_id: int) -> bool:
+        try:
+            return await self.admin_registry.is_admin(user_id)
+        except Exception:
+            logger.exception("检查 Bot 管理员权限失败(user_id=%s)", user_id)
+            return False
 
     @staticmethod
     def _login_owner(user_id: int) -> str:
@@ -260,6 +264,30 @@ class BotAdminService:
         except Exception as exc:
             logger.warning("释放登录流程所有权失败(user_id=%s): %s", user_id, exc)
 
+    async def revoke_admin_access(self, user_id: int) -> None:
+        """移除管理员后立即清理其登录与扫码流程，不影响其他管理员或共享账号。"""
+        try:
+            target_user_id = int(user_id)
+        except (TypeError, ValueError):
+            return
+        async with self._access_lock(target_user_id):
+            state = self._states.get(target_user_id)
+            chat_id = state.chat_id if state is not None else None
+            tasks: list[asyncio.Task] = []
+            if state is not None:
+                current = asyncio.current_task()
+                tasks = [
+                    task
+                    for task in (state.qr_task, state.timeout_task)
+                    if task and not task.done() and task is not current
+                ]
+            self._expired_sensitive_inputs.pop(target_user_id, None)
+            await self._reset_login_state(target_user_id)
+            if tasks:
+                await asyncio.gather(*tasks, return_exceptions=True)
+            if chat_id:
+                await self._send_text(chat_id, messages.admin_revoked_text())
+
     def _schedule_login_timeout(self, user_id: int, state: LoginFlowState) -> None:
         if state.timeout_task and not state.timeout_task.done():
             state.timeout_task.cancel()
@@ -303,6 +331,14 @@ class BotAdminService:
         )
 
     async def _handle_message(self, message: dict[str, Any]) -> None:
+        if not isinstance(message, dict):
+            return
+        from_user = message.get("from") if isinstance(message.get("from"), dict) else {}
+        user_id = int(from_user.get("id") or 0)
+        async with self._access_lock(user_id):
+            await self._handle_message_unlocked(message)
+
+    async def _handle_message_unlocked(self, message: dict[str, Any]) -> None:
         chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
         if chat.get("type") != "private":
             return
@@ -311,7 +347,7 @@ class BotAdminService:
         chat_id = int(chat.get("id") or 0)
         if not user_id or not chat_id:
             return
-        if not self.is_admin(user_id):
+        if not await self.is_admin(user_id):
             await self._send_text(chat_id, messages.no_permission_text())
             return
 
@@ -489,6 +525,14 @@ class BotAdminService:
         )
 
     async def _handle_callback_query(self, callback_query: dict[str, Any]) -> None:
+        if not isinstance(callback_query, dict):
+            return
+        from_user = callback_query.get("from") if isinstance(callback_query.get("from"), dict) else {}
+        user_id = int(from_user.get("id") or 0)
+        async with self._access_lock(user_id):
+            await self._handle_callback_query_unlocked(callback_query)
+
+    async def _handle_callback_query_unlocked(self, callback_query: dict[str, Any]) -> None:
         callback_id = str(callback_query.get("id") or "")
         message = callback_query.get("message") if isinstance(callback_query.get("message"), dict) else {}
         chat = message.get("chat") if isinstance(message.get("chat"), dict) else {}
@@ -505,10 +549,10 @@ class BotAdminService:
                 show_alert=True,
             )
             return
-        if not self.is_admin(user_id):
+        if not await self.is_admin(user_id):
             await self.bot_api.answer_callback_query(
                 callback_id,
-                "无权操作：仅已配置的管理员可以使用。",
+                "无权操作：仅 Bot 管理员可以使用。",
                 show_alert=True,
             )
             return

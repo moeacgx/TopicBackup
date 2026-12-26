@@ -267,6 +267,24 @@
             <button id="save-clone-settings-btn" type="button">保存设置</button>
           </div>
         </div>
+        <div class="panel-card">
+          <h4>Bot 管理员</h4>
+          <p class="hint">添加后可在 Telegram 私聊 Bot 登录并管理任务、更新。</p>
+          <div class="row settings-row">
+            <input
+              id="bot-admin-user-id"
+              type="text"
+              inputmode="numeric"
+              autocomplete="off"
+              placeholder="Telegram 用户 ID（纯数字）"
+              aria-label="Telegram 用户 ID"
+            />
+            <button id="add-bot-admin-btn" type="button">添加管理员</button>
+          </div>
+          <p class="hint">Telegram 用户 ID 为正整数，最大 4503599627370495；环境变量 ADMIN_IDS 中的管理员仍默认生效。</p>
+          <p class="hint" role="status" aria-live="polite">当前管理员：<span id="bot-admin-count">0</span> 人</p>
+          <ul id="bot-admin-list" class="entity-list"></ul>
+        </div>
       </section>
 
       <section class="section" id="section-update">
