@@ -13,11 +13,11 @@ from pathlib import Path
 from typing import Any
 
 import qrcode
-from telethon import TelegramClient
 from telethon import errors as tg_errors
 
 from app.config import Settings
 from app.services.bot_api_client import BotApiClient
+from app.services.bounded_client import BoundedClient as TelegramClient
 from app.services.notification_messages import BotNotification
 
 logger = logging.getLogger(__name__)
@@ -37,6 +37,8 @@ class PendingQRLogin:
 
 
 class TelegramManager:
+    start_timeout = 35
+
     def __init__(self, settings: Settings):
         self.settings = settings
         self._session_dir = Path(settings.sessions_dir)
@@ -65,6 +67,8 @@ class TelegramManager:
         self._pending_two_factor_phone: str | None = None
         self._user_client_hooks: list[Callable[[TelegramClient], Any]] = []
         self._started = False
+        self._bot_start_lock = asyncio.Lock()
+        self._bot_started = False
         self._user_connect_error: str | None = None
 
     async def start(self) -> None:
@@ -72,47 +76,21 @@ class TelegramManager:
             return
 
         try:
-            await self.user_client.connect()
-            self._user_connect_error = None
-        except tg_errors.AuthKeyDuplicatedError as exc:
-            logger.warning("检测到 user 会话冲突，尝试自动重置会话: %s", exc)
-            try:
-                await self.reset_user_session()
-                self._user_connect_error = None
-            except Exception as reset_exc:
-                self._user_connect_error = str(reset_exc)
-                logger.error("自动重置 user 会话失败，后台将降级启动: %s", reset_exc)
-        except Exception as exc:
-            if self._is_broken_session_storage(exc):
-                logger.warning("检测到会话存储损坏，准备自动重建 user.session: %s", exc)
+            for role, connect in (("user", self.ensure_user_connected), ("bot", self.ensure_bot_connected)):
                 try:
-                    await self.reset_user_session()
-                    self._user_connect_error = None
-                except Exception as reset_exc:
-                    self._user_connect_error = str(reset_exc)
-                    logger.error("自动重置 user 会话失败，后台将降级启动: %s", reset_exc)
-            else:
-                self._user_connect_error = str(exc)
-                logger.error("用户客户端连接失败，后台将降级启动: %s", exc)
-
-        if self.settings.bot_token:
-            try:
-                await self.bot_client.start(bot_token=self.settings.bot_token)
-                logger.info("Bot 客户端已启动")
-            except Exception as exc:
-                logger.error("Bot 客户端启动失败: %s", exc)
-        else:
-            await self.bot_client.connect()
-            logger.warning("未配置 BOT_TOKEN，Bot 客户端仅连接未授权")
-
-        self._started = True
+                    await connect()
+                except Exception as exc:
+                    logger.error("Telegram %s 启动降级运行: %s", role, type(exc).__name__)
+            self._started = True
+        except asyncio.CancelledError:
+            await self.stop()
+            raise
 
     async def stop(self) -> None:
-        if not self._started:
-            return
-        await self.user_client.disconnect()
-        await self.bot_client.disconnect()
+        await self._clear_pending_qr()
+        await asyncio.gather(self.user_client.disconnect(), self.bot_client.disconnect())
         self._started = False
+        self._bot_started = False
 
     def add_user_client_hook(self, hook: Callable[[TelegramClient], Any]) -> None:
         if hook not in self._user_client_hooks:
@@ -132,25 +110,29 @@ class TelegramManager:
                 logger.exception("用户客户端重建回调失败: %s", exc)
 
     async def ensure_user_connected(self) -> None:
-        if self.user_client.is_connected():
-            return
-
         try:
             await self.user_client.connect()
             self._user_connect_error = None
-        except tg_errors.AuthKeyDuplicatedError as exc:
-            logger.warning("检测到 user 会话冲突，准备自动重建 user.session: %s", exc)
-            await self.reset_user_session()
         except Exception as exc:
-            if not self._is_broken_session_storage(exc):
-                self._user_connect_error = str(exc)
-                raise
-            logger.warning("检测到会话存储损坏，准备自动重建 user.session: %s", exc)
-            await self.reset_user_session()
+            # 后台重试不能清除持久化的会话文件。
+            self._user_connect_error = type(exc).__name__
+            raise
 
     async def ensure_bot_connected(self) -> None:
-        if not self.bot_client.is_connected():
-            await self.bot_client.connect()
+        async with self._bot_start_lock:
+            if self._bot_started or not self.settings.bot_token:
+                await self.bot_client.connect()
+                return
+            try:
+                async with asyncio.timeout(self.start_timeout):
+                    await self.bot_client.start(bot_token=self.settings.bot_token)
+                self._bot_started = True
+            except (Exception, asyncio.CancelledError) as exc:
+                if self.bot_client.is_connected():
+                    await self.bot_client.disconnect()
+                if isinstance(exc, asyncio.CancelledError) and not asyncio.current_task().cancelling():
+                    raise ConnectionError("Telegram 取消 Bot 启动") from exc
+                raise
 
     async def is_user_authorized(self) -> bool:
         await self.ensure_user_connected()
