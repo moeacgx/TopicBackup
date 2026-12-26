@@ -14,9 +14,14 @@ _warned_failed = False
 # 上传连接数和分片大小采用保守默认，并限制历史大配置的影响。
 DEFAULT_CONNECTIONS = 4
 MAX_CONNECTIONS = 8
-MIN_PART_SIZE = 32 * 1024
 DEFAULT_PART_SIZE = 512 * 1024
-MAX_PART_SIZE = 2 * 1024 * 1024
+ALLOWED_PART_SIZES = {
+    32 * 1024,
+    64 * 1024,
+    128 * 1024,
+    256 * 1024,
+    512 * 1024,
+}
 CONNECTION_SIZE_STEP_BYTES = 8 * 1024 * 1024
 LARGE_FILE_THRESHOLD_BYTES = 10 * 1024 * 1024
 
@@ -130,7 +135,8 @@ async def fast_upload_file(
                     part_size = parsed_part_size
             except ValueError:
                 part_size = DEFAULT_PART_SIZE
-    part_size = max(MIN_PART_SIZE, min(part_size, MAX_PART_SIZE))
+    if part_size not in ALLOWED_PART_SIZES:
+        part_size = DEFAULT_PART_SIZE
 
     try:
         import FastTelethonhelper  # type: ignore  # noqa: F401
@@ -167,6 +173,8 @@ async def fast_upload_file(
                 MAX_CONNECTIONS,
             ),
         )
+        if connection_count <= 1:
+            return await client.upload_file(str(path))
 
         file_id = helpers.generate_random_long()
         uploader = ParallelTransferrer(client)

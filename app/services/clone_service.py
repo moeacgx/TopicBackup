@@ -13,6 +13,11 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
+
 from telethon.errors import FloodWaitError
 from telethon.tl.custom.message import Message
 from telethon.tl.types import DocumentAttributeVideo, InputMediaUploadedDocument, InputMediaUploadedPhoto
@@ -26,12 +31,33 @@ from app.services.telegram_manager import TelegramManager
 logger = logging.getLogger(__name__)
 
 TEMP_DIR_PREFIX = "tg_clone_"
+OWNER_MARKER_NAME = ".topicbackup_clone"
+OWNER_MARKER_CONTENT = b"topicbackup-clone-temp-v1\n"
 # 仅回收长时间未更新的本程序临时目录。
 STALE_TEMP_DIR_AGE_SECONDS = 24 * 60 * 60
+TEMP_CLEANUP_INTERVAL_SECONDS = 60 * 60
 # MD5 改写与大流量下载重传使用独立上限，避免占满内存和磁盘。
 MAX_CONCURRENT_MUTATIONS = 1
 MAX_CONCURRENT_DOWNLOAD_TRANSFERS = 2
 MAX_TRACKED_ALBUM_GROUPS = 256
+
+
+class CloneTempDir:
+    """持有归属锁的临时目录，清理时先释放锁再删除目录。"""
+
+    def __init__(self, temp_dir: tempfile.TemporaryDirectory, lock_handle: Any | None = None):
+        self._temp_dir = temp_dir
+        self.name = temp_dir.name
+        self._lock_handle = lock_handle
+
+    def cleanup(self) -> None:
+        if self._lock_handle is not None:
+            try:
+                self._lock_handle.close()
+            except OSError:
+                pass
+            self._lock_handle = None
+        self._temp_dir.cleanup()
 
 
 @dataclass(slots=True)
@@ -78,15 +104,40 @@ class CloneService:
         self._mutation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_MUTATIONS)
         self._transfer_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOAD_TRANSFERS)
         self._cleanup_stale_temp_dirs()
+        self._last_temp_cleanup_at = time.monotonic()
 
-    def _create_temp_dir(self) -> tempfile.TemporaryDirectory:
+    def _create_temp_dir(self) -> CloneTempDir:
         base_dir = self.download_temp_dir
         if base_dir:
             Path(base_dir).mkdir(parents=True, exist_ok=True)
-        return tempfile.TemporaryDirectory(prefix=TEMP_DIR_PREFIX, dir=base_dir)
+        temp_dir_obj = tempfile.TemporaryDirectory(prefix=TEMP_DIR_PREFIX, dir=base_dir)
+        lock_handle = None
+        if fcntl is not None:
+            marker_path = Path(temp_dir_obj.name) / OWNER_MARKER_NAME
+            handle = None
+            try:
+                handle = marker_path.open("wb")
+                handle.write(OWNER_MARKER_CONTENT)
+                handle.flush()
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_handle = handle
+            except OSError as exc:
+                logger.warning("创建克隆临时目录归属标记失败: path=%s reason=%s", marker_path, exc)
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return CloneTempDir(temp_dir_obj, lock_handle)
 
     def _cleanup_stale_temp_dirs(self) -> None:
-        """启动时只清理配置的专用临时目录内过期且属于本程序的残留目录。"""
+        """只清理带归属标记、已过期且未被活动任务占用的本程序临时目录。"""
+        if fcntl is None:
+            return
         base_dir = self.download_temp_dir
         if not base_dir:
             return
@@ -112,12 +163,38 @@ class CloneService:
                         entry_stat = entry.stat(follow_symlinks=False)
                         if not stat.S_ISDIR(entry_stat.st_mode) or entry_stat.st_mtime > cutoff:
                             continue
-                        shutil.rmtree(entry.path)
-                        logger.info("已清理过期克隆临时目录: %s", entry.path)
+                        entry_path = Path(entry.path)
+                        marker_path = entry_path / OWNER_MARKER_NAME
+                        if marker_path.is_symlink() or not marker_path.is_file():
+                            continue
+                        if marker_path.read_bytes() != OWNER_MARKER_CONTENT:
+                            continue
+                        lock_handle = None
+                        try:
+                            lock_handle = marker_path.open("r+b")
+                            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                                continue
+                            shutil.rmtree(entry_path)
+                            logger.info("已清理过期克隆临时目录: %s", entry.path)
+                        except OSError:
+                            continue
+                        finally:
+                            if lock_handle is not None:
+                                lock_handle.close()
                     except OSError as exc:
                         logger.warning("清理过期克隆临时目录失败: path=%s reason=%s", entry.path, exc)
         except OSError as exc:
             logger.warning("扫描克隆临时目录失败: path=%s reason=%s", root, exc)
+
+    async def cleanup_stale_temp_dirs_if_due(self) -> None:
+        if fcntl is None or not self.download_temp_dir:
+            return
+        now = time.monotonic()
+        if now - self._last_temp_cleanup_at < TEMP_CLEANUP_INTERVAL_SECONDS:
+            return
+        self._last_temp_cleanup_at = now
+        await asyncio.to_thread(self._cleanup_stale_temp_dirs)
 
     @staticmethod
     def extract_topic_id(message: Message) -> int | None:

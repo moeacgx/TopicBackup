@@ -119,6 +119,7 @@ async def lifespan(app: FastAPI):
     async def monitor_loop():
         while True:
             try:
+                await clone_service.cleanup_stale_temp_dirs_if_due()
                 await telegram.cleanup()
                 if await telegram.is_bot_authorized():
                     result = await monitor_service.scan_once()

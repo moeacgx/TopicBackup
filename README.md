@@ -129,9 +129,9 @@ flowchart TD
 - `DATABASE_PATH` 默认使用 `data/topic_backup.db`。
 - `SESSIONS_DIR` 存放 Telegram 登录会话。
 - `TOPIC_AVATAR_DIR` 存放话题头像。
-- `CLONE_DOWNLOAD_TEMP_DIR` 存放下载和改写的临时文件。配置该专用目录后，启动时只清理其中超过 24 小时的 `tg_clone_*` 残留目录，不清理系统临时目录、符号链接和无关内容。
-- `FAST_TELETHON_CONNECTIONS` 是上传并行连接数，默认 4，范围 1–8，小文件会自动减少连接。
-- `FAST_TELETHON_PART_SIZE` 是上传分片字节数，默认 524288，范围 32768–2097152。
+- `CLONE_DOWNLOAD_TEMP_DIR` 存放下载和改写的临时文件。配置该专用目录后，启动时及之后每小时只清理带本程序归属标记、超过 24 小时且未被活动任务占用的 `tg_clone_*` 目录，依赖 POSIX 文件锁。未标记目录、符号链接、系统临时目录和根目录不会扫描删除。
+- `FAST_TELETHON_CONNECTIONS` 是上传并行连接数，默认 4，范围 1–8，小文件会自动减少连接，只剩 1 个连接时直接使用原生上传。
+- `FAST_TELETHON_PART_SIZE` 是上传分片字节数，仅支持 32768、65536、131072、262144、524288，其他值回退 524288。
 - `BOT_LOGIN_TIMEOUT_SECONDS` 默认 600 秒。
 - `MONITOR_INTERVAL_SECONDS` 默认 60 秒。
 - `RECOVERY_MAX_RETRY` 默认 3 次。
