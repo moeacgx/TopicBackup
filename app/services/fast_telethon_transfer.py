@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import logging
 import os
@@ -10,39 +11,79 @@ logger = logging.getLogger(__name__)
 _warned_unavailable = False
 _warned_failed = False
 
+# 上传连接数和分片大小采用保守默认，并限制历史大配置的影响。
+DEFAULT_CONNECTIONS = 4
+MAX_CONNECTIONS = 8
+MIN_PART_SIZE = 32 * 1024
+DEFAULT_PART_SIZE = 512 * 1024
+MAX_PART_SIZE = 2 * 1024 * 1024
+CONNECTION_SIZE_STEP_BYTES = 8 * 1024 * 1024
+
+
+def _parse_env_positive_int(name: str, default: int, minimum: int, maximum: int) -> int:
+    raw = str(os.environ.get(name) or "").strip()
+    if not raw:
+        return default
+    try:
+        value = int(raw)
+    except ValueError:
+        return default
+    if value <= 0:
+        return default
+    return max(minimum, min(value, maximum))
+
+
+async def _release_uploader(uploader: Any) -> None:
+    if getattr(uploader, "senders", None) is None:
+        return
+    try:
+        await uploader.finish_upload()
+    except BaseException as exc:  # noqa: BLE001
+        logger.warning("释放 FastTelethon 上传连接失败: %s", exc)
+
 
 async def fast_upload_file(
     client: Any,
     file_path: str | Path,
     *,
     connections: int | None = None,
-    part_size: int = 512 * 1024,
+    part_size: int = DEFAULT_PART_SIZE,
     progress_callback: Callable[[int, int], None] | None = None,
 ):
     """优先使用 FastTelethon 多连接上传，失败时自动降级到 Telethon 原生上传。"""
+    global _warned_unavailable, _warned_failed
+
     path = Path(file_path)
     if connections is None:
-        raw_connections = str(os.environ.get("FAST_TELETHON_CONNECTIONS") or "").strip()
-        if raw_connections:
-            try:
-                connections = max(1, int(raw_connections))
-            except Exception:  # noqa: BLE001
-                connections = None
+        requested_connections = _parse_env_positive_int(
+            "FAST_TELETHON_CONNECTIONS",
+            DEFAULT_CONNECTIONS,
+            1,
+            MAX_CONNECTIONS,
+        )
+    else:
+        try:
+            requested_connections = max(1, min(int(connections), MAX_CONNECTIONS))
+        except (TypeError, ValueError):
+            requested_connections = DEFAULT_CONNECTIONS
+
     if part_size <= 0:
-        part_size = 512 * 1024
-    elif part_size == 512 * 1024:
+        part_size = DEFAULT_PART_SIZE
+    elif part_size == DEFAULT_PART_SIZE:
         raw_part_size = str(os.environ.get("FAST_TELETHON_PART_SIZE") or "").strip()
         if raw_part_size:
             try:
-                part_size = max(32 * 1024, int(raw_part_size))
-            except Exception:  # noqa: BLE001
-                part_size = 512 * 1024
+                parsed_part_size = int(raw_part_size)
+                if parsed_part_size > 0:
+                    part_size = parsed_part_size
+            except ValueError:
+                part_size = DEFAULT_PART_SIZE
+    part_size = max(MIN_PART_SIZE, min(part_size, MAX_PART_SIZE))
 
     try:
         import FastTelethonhelper  # type: ignore  # noqa: F401
         from FastTelethonhelper.FastTelethon import ParallelTransferrer  # type: ignore
     except Exception:  # noqa: BLE001
-        global _warned_unavailable
         if not _warned_unavailable:
             _warned_unavailable = True
             logger.info("FastTelethon 未安装，上传将回退到 Telethon 原生方式")
@@ -54,16 +95,33 @@ async def fast_upload_file(
     except Exception:  # noqa: BLE001
         return await client.upload_file(str(path))
 
+    uploader = None
     try:
         file_size = path.stat().st_size
+        if file_size <= 0:
+            return await client.upload_file(str(path))
+
+        part_count_estimate = max(1, (file_size + part_size - 1) // part_size)
+        size_connections = max(
+            1,
+            (file_size + CONNECTION_SIZE_STEP_BYTES - 1) // CONNECTION_SIZE_STEP_BYTES,
+        )
+        connection_count = max(
+            1,
+            min(
+                requested_connections,
+                size_connections,
+                part_count_estimate,
+                MAX_CONNECTIONS,
+            ),
+        )
+
         file_id = helpers.generate_random_long()
         uploader = ParallelTransferrer(client)
-        part_size_kb = max(1, int(part_size) // 1024)
-        connection_count = int(connections) if connections else None
         part_size_bytes, part_count, is_large = await uploader.init_upload(
             file_id,
             file_size,
-            part_size_kb=part_size_kb,
+            part_size_kb=max(1, part_size // 1024),
             connection_count=connection_count,
         )
         part_size_bytes = int(part_size_bytes or part_size)
@@ -91,8 +149,13 @@ async def fast_upload_file(
         if is_large:
             return InputFileBig(file_id, part_count, path.name)
         return InputFile(file_id, part_count, path.name, md5.hexdigest())
+    except asyncio.CancelledError:
+        if uploader is not None:
+            await _release_uploader(uploader)
+        raise
     except Exception as exc:  # noqa: BLE001
-        global _warned_failed
+        if uploader is not None:
+            await _release_uploader(uploader)
         if not _warned_failed:
             _warned_failed = True
             logger.warning("FastTelethon 上传失败，已自动降级到 Telethon 原生方式: %s", exc)

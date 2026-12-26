@@ -129,7 +129,9 @@ flowchart TD
 - `DATABASE_PATH` 默认使用 `data/topic_backup.db`。
 - `SESSIONS_DIR` 存放 Telegram 登录会话。
 - `TOPIC_AVATAR_DIR` 存放话题头像。
-- `CLONE_DOWNLOAD_TEMP_DIR` 存放下载和改写的临时文件。
+- `CLONE_DOWNLOAD_TEMP_DIR` 存放下载和改写的临时文件。配置该专用目录后，启动时只清理其中超过 24 小时的 `tg_clone_*` 残留目录，不清理系统临时目录、符号链接和无关内容。
+- `FAST_TELETHON_CONNECTIONS` 是上传并行连接数，默认 4，范围 1–8，小文件会自动减少连接。
+- `FAST_TELETHON_PART_SIZE` 是上传分片字节数，默认 524288，范围 32768–2097152。
 - `BOT_LOGIN_TIMEOUT_SECONDS` 默认 600 秒。
 - `MONITOR_INTERVAL_SECONDS` 默认 60 秒。
 - `RECOVERY_MAX_RETRY` 默认 3 次。
@@ -137,7 +139,7 @@ flowchart TD
 - `UPDATE_REPO` 指定 GitHub 更新仓库，私有仓库可配置 `UPDATE_GITHUB_TOKEN`。
 - `LOCAL_APP_PORT` 是源码服务 `app-local` 的端口，默认 8001。
 
-Web 面板和 Bot 的系统设置可以立即调整「下载后修改媒体 MD5」和「下载组并发」，任务组还能单独覆盖 MD5 策略。文本消息不会进入下载分支。普通文档和压缩包默认不改文件字节。安装 `cryptg`、`fasttelethonhelper` 和 `ffmpeg` 时会自动启用对应优化。
+Web 面板和 Bot 的系统设置可以立即调整「下载后修改媒体 MD5」和「下载组并发」，任务组还能单独覆盖 MD5 策略。MD5 改写同一时间只处理一个媒体，实时下载重传最多同时 2 个任务。GIF 会流式写入注释来修改 MD5，较大图片和部分动画会保留原文件以控制内存。文本消息不会进入下载分支。普通文档和压缩包默认不改文件字节。安装 `cryptg`、`fasttelethonhelper` 和 `ffmpeg` 时会自动启用对应优化。
 
 ## 后台安全
 
