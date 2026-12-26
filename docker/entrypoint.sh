@@ -30,6 +30,7 @@ candidate_works() {
 }
 
 QUARANTINE_INDEX=0
+FALLBACK_TO_IMAGE=0
 quarantine_dir() {
   source_dir="$1"
   if [ -e "$source_dir" ] || [ -L "$source_dir" ]; then
@@ -44,6 +45,7 @@ quarantine_dir() {
 # 旧版自更新目录只含旧可执行文件名时不再启动，隔离它，避免污染 current/previous。
 if [ -d "$CURRENT_DIR" ] && [ ! -e "$CURRENT_DIR/$EXECUTABLE_NAME" ] && [ -e "$CURRENT_DIR/$LEGACY_EXECUTABLE_NAME" ]; then
   echo "TopicBackup: 检测到旧版自更新目录（仅含 $LEGACY_EXECUTABLE_NAME），隔离该目录" >&2
+  FALLBACK_TO_IMAGE=1
   quarantine_dir "$CURRENT_DIR"
 fi
 
@@ -59,6 +61,7 @@ fi
 
 if [ -e "$CURRENT_DIR" ]; then
   echo "TopicBackup: 当前自更新版本自检失败，隔离 current 并尝试回退" >&2
+  FALLBACK_TO_IMAGE=1
   quarantine_dir "$CURRENT_DIR"
 fi
 
@@ -69,12 +72,21 @@ if candidate_works "$PREVIOUS_DIR"; then
   exec "./$EXECUTABLE_NAME"
 fi
 
-# 只有镜像回退标记目录需要保留；其余无效 previous 隔离，避免被当成回退目标。
-if [ -e "$PREVIOUS_DIR" ] && [ ! -e "$PREVIOUS_DIR/$IMAGE_ROLLBACK_MARKER" ]; then
-  echo "TopicBackup: 上一版本目录无效，隔离 previous" >&2
+# 进入镜像启动分支后，previous 中的镜像回退标记已被消费；current 正常启动时仍保留该标记。
+if [ -e "$PREVIOUS_DIR" ]; then
+  if [ -e "$PREVIOUS_DIR/$IMAGE_ROLLBACK_MARKER" ]; then
+    echo "TopicBackup: 已进入镜像内置版本，隔离已消费的 previous 回退标记目录" >&2
+  else
+    echo "TopicBackup: 上一版本目录无效，隔离 previous" >&2
+  fi
+  FALLBACK_TO_IMAGE=1
   quarantine_dir "$PREVIOUS_DIR"
 fi
 
-echo "TopicBackup: 回退到镜像内置版本运行" >&2
+if [ "$FALLBACK_TO_IMAGE" -eq 1 ]; then
+  echo "TopicBackup: 自更新版本不可用，回退到镜像内置版本运行" >&2
+else
+  echo "TopicBackup: 启动镜像内置版本" >&2
+fi
 cd "$DEFAULT_APP_DIR"
 exec python /app/run_server.py
