@@ -21,7 +21,7 @@ class BotChannelSyncService:
             return {"ok": False, "warning": "BOT_TOKEN 未配置，跳过 Bot 频道同步"}
 
         offset_value = await self.db.get_setting(self._offset_key)
-        if offset_value is None or str(offset_value).strip() in {"", "0"}:
+        if offset_value is None or str(offset_value).strip() == "":
             # 首次启动不回放历史更新，直接快进到当前最新 offset，避免旧事件回灌。
             latest = await self._fetch_updates(offset=-1, timeout_seconds=0)
             next_offset = 0
