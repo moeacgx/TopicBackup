@@ -5,6 +5,7 @@ from telethon import events
 from app.db import Database
 from app.services.clone_service import CloneService
 from app.services.monitor_service import is_channel_unavailable_error
+from app.services.notification_messages import channel_invalid_notice
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -105,11 +106,16 @@ class ListenerService:
                 channel_row = await self.db.get_channel(int(binding["channel_chat_id"]))
                 channel_title = str((channel_row or {}).get("title") or binding["channel_chat_id"])
                 await self.telegram.send_notification(
-                    f"⚠️ 实时克隆发现频道失效\n"
-                    f"任务组: {source_group.get('title', source_group_id)} (id={source_group_id})\n"
-                    f"话题: {topic.get('title', topic_id)} (topic_id={topic_id})\n"
-                    f"旧频道: {channel_title} ({binding['channel_chat_id']})\n"
-                    f"已进入恢复队列 #{queue_id}"
+                    channel_invalid_notice(
+                        trigger="实时克隆",
+                        source_title=source_group.get("title", source_group_id),
+                        source_group_id=source_group_id,
+                        topic_title=topic.get("title", topic_id),
+                        topic_id=topic_id,
+                        channel_title=channel_title,
+                        channel_chat_id=binding["channel_chat_id"],
+                        queue_id=queue_id,
+                    )
                 )
 
         except Exception as exc:

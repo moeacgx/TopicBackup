@@ -108,5 +108,5 @@ async def test_check_channel_access_rate_limit_message() -> None:
     ok, error_text = await service.check_channel_access(-100126)
 
     assert not ok
-    assert "Bot请求过于频繁" in str(error_text)
+    assert "Bot 请求过于频繁" in str(error_text)
     assert db.marked == []

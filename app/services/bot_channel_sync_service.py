@@ -112,6 +112,6 @@ class BotChannelSyncService:
             raw = resp.read().decode("utf-8")
         data = json.loads(raw)
         if not data.get("ok"):
-            raise RuntimeError(data.get("description") or "Bot API getUpdates 失败")
+            raise RuntimeError(data.get("description") or "Bot 更新监听请求失败")
         result = data.get("result") or []
         return [item for item in result if isinstance(item, dict)]

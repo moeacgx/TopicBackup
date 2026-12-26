@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -1063,7 +1063,7 @@ class Database:
                     """
                     UPDATE recovery_queue
                     SET status='pending',
-                        last_error='手动重置运行中任务为 pending',
+                        last_error='手动重置运行中任务为待执行',
                         updated_at=?
                     WHERE status IN ('running','stopping')
                     """,

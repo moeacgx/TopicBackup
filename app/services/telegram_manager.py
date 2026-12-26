@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 import base64
 import io
 import logging
@@ -522,9 +522,17 @@ class TelegramManager:
     async def send_notification(self, message: str) -> None:
         if not self.settings.notify_chat_id:
             return
+        text = str(message or "").strip()
+        if not text:
+            return
         await self.ensure_bot_connected()
         try:
-            await self.bot_client.send_message(self.settings.notify_chat_id, message)
+            await self.bot_client.send_message(
+                self.settings.notify_chat_id,
+                text,
+                parse_mode="html",
+                link_preview=False,
+            )
         except Exception as exc:
             logger.error("发送通知失败: %s", exc)
 

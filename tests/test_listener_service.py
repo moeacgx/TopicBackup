@@ -88,4 +88,5 @@ async def test_clone_send_error_enqueues_recovery_and_notifies():
     assert len(db.banned_calls) == 1
     assert len(db.enqueue_calls) == 1
     assert len(tg.notifications) == 1
-    assert "实时克隆发现频道失效" in tg.notifications[0]
+    assert "频道失效，已加入恢复队列" in tg.notifications[0]
+    assert "实时克隆" in tg.notifications[0]

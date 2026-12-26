@@ -19,6 +19,7 @@ from urllib import request as url_request
 from app.config import Settings
 from app.db import Database
 from app.services.app_restart_service import AppRestartService
+from app.services.notification_messages import update_available_notice
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -519,11 +520,12 @@ class UpdateService:
             last_notified_tag = await self.db.get_setting(self.KEY_LAST_NOTIFIED_TAG)
             if last_notified_tag != release.tag_name:
                 await self.telegram.send_notification(
-                    "🆕 检测到新版本\n"
-                    f"当前版本：{current_version}\n"
-                    f"最新版本：{release.tag_name}\n"
-                    f"更新仓库：{repository}\n"
-                    "请在面板点击“下载更新并重启”执行升级。"
+                    update_available_notice(
+                        current_version=current_version,
+                        latest_tag=release.tag_name,
+                        repository=repository,
+                        release_url=release.html_url,
+                    )
                 )
                 await self.db.set_setting(self.KEY_LAST_NOTIFIED_TAG, release.tag_name)
                 await self.db.set_setting(self.KEY_LAST_NOTIFIED_AT, now)

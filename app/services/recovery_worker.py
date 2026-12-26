@@ -1,10 +1,15 @@
-﻿import asyncio
+import asyncio
 import logging
 
 from app.config import Settings
 from app.db import Database
 from app.services.channel_service import ChannelService
 from app.services.clone_service import CloneService
+from app.services.notification_messages import (
+    recovery_completed_notice,
+    recovery_failed_notice,
+    recovery_stopped_notice,
+)
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -122,23 +127,31 @@ class RecoveryWorker:
                 resumed_from = int(clone_stats.get("started_min_id") or start_message_id)
 
                 summary = (
-                    f"恢复完成, cloned={clone_stats['cloned']}, "
-                    f"total={clone_stats['total']}, skipped={clone_stats['skipped']}, "
-                    f"resumed_from={resumed_from}"
+                    f"恢复完成：共 {clone_stats['total']} 条，成功 {clone_stats['cloned']} 条，"
+                    f"跳过 {clone_stats['skipped']} 条，起始消息 #{resumed_from}"
                 )
+                last_cloned_message_id = int(clone_stats.get("last_cloned_message_id") or start_message_id)
                 await self.db.mark_recovery_done(
                     queue_id=queue_id,
                     new_channel_chat_id=new_channel_id,
                     summary=summary,
-                    last_cloned_message_id=int(clone_stats.get("last_cloned_message_id") or start_message_id),
+                    last_cloned_message_id=last_cloned_message_id,
                 )
                 await self.telegram.send_notification(
-                    f"✅ 频道恢复完成\n"
-                    f"任务组: {source_title} (id={source_group_id})\n"
-                    f"话题: {topic_title} (topic_id={topic_id})\n"
-                    f"旧频道: {old_channel_title} ({old_channel_id})\n"
-                    f"新频道: {new_channel_title} ({new_channel_id})\n"
-                    f"克隆统计: {summary}"
+                    recovery_completed_notice(
+                        queue_id=queue_id,
+                        source_title=source_title,
+                        source_group_id=source_group_id,
+                        topic_title=topic_title,
+                        topic_id=topic_id,
+                        old_channel_title=old_channel_title,
+                        old_channel_id=old_channel_id,
+                        new_channel_title=new_channel_title,
+                        new_channel_id=new_channel_id,
+                        clone_stats=clone_stats,
+                        resumed_from=resumed_from,
+                        last_message_id=last_cloned_message_id,
+                    )
                 )
 
                 # 恢复成功后自动清理：封禁记录与已完成队列项。
@@ -163,10 +176,14 @@ class RecoveryWorker:
                         last_cloned_message_id=last_id,
                     )
                     await self.telegram.send_notification(
-                        f"⏹️ 频道恢复任务已停止\nqueue_id={queue_id}\n"
-                        f"任务组: {source_title} (id={job['source_group_id']})\n"
-                        f"话题: {topic_title} (topic_id={job['topic_id']})\n"
-                        f"checkpoint={last_id}"
+                        recovery_stopped_notice(
+                            queue_id=queue_id,
+                            source_title=source_title,
+                            source_group_id=job["source_group_id"],
+                            topic_title=topic_title,
+                            topic_id=job["topic_id"],
+                            checkpoint=last_id,
+                        )
                     )
                     return True
 
@@ -192,10 +209,27 @@ class RecoveryWorker:
                     error_text=error_text,
                     max_retry=self.settings.recovery_max_retry,
                 )
-                await self.telegram.send_notification(
-                    f"❌ 频道恢复失败\nqueue_id={queue_id}\n"
-                    f"任务组: {source_title} (id={job['source_group_id']})\n"
-                    f"话题: {topic_title} (topic_id={job['topic_id']})\n"
-                    f"错误: {error_text[:300]}"
-                )
+                attempt = int(job.get("retry_count", 0)) + 1
+                max_retry = int(self.settings.recovery_max_retry)
+                if attempt < max_retry:
+                    logger.warning(
+                        "恢复任务失败，将自动重试(queue_id=%s, attempt=%s/%s): %s",
+                        queue_id,
+                        attempt,
+                        max_retry,
+                        error_text,
+                    )
+                else:
+                    await self.telegram.send_notification(
+                        recovery_failed_notice(
+                            queue_id=queue_id,
+                            source_title=source_title,
+                            source_group_id=job["source_group_id"],
+                            topic_title=topic_title,
+                            topic_id=job["topic_id"],
+                            error_text=error_text,
+                            retry_count=attempt,
+                            max_retry=max_retry,
+                        )
+                    )
                 return True

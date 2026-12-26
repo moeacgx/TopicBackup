@@ -15,6 +15,7 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.db import Database
+from app.services.notification_messages import channel_probe_message
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -442,10 +443,10 @@ class ChannelService:
             raise RuntimeError(self._extract_bot_api_http_error(http_exc)) from http_exc
         except urlerror.URLError as net_exc:
             reason = str(getattr(net_exc, "reason", "") or "").strip()
-            raise RuntimeError(reason or "Bot API 网络请求失败") from net_exc
+            raise RuntimeError(reason or "Bot 接口网络请求失败") from net_exc
         data = json.loads(raw)
         if not data.get("ok"):
-            raise RuntimeError(data.get("description") or f"Bot API {method} 失败")
+            raise RuntimeError(data.get("description") or f"Bot 接口调用失败（{method}）")
         return data.get("result")
 
     async def _delete_probe_message_with_retry(
@@ -529,7 +530,7 @@ class ChannelService:
     ) -> tuple[bool, str | None, str | None]:
         for attempt in range(2):
             try:
-                probe_text = f"[TopicBackup 探测] {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+                probe_text = channel_probe_message(datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 probe_message = await self._bot_api_request(
                     "sendMessage",
                     {
@@ -556,7 +557,7 @@ class ChannelService:
                     await asyncio.sleep(wait_seconds + 1)
                     continue
                 if wait_seconds > 0:
-                    return False, None, f"Bot请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
+                    return False, None, f"Bot 请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
                 return False, None, self._friendly_bot_probe_error(exc)
         return False, None, "Bot 发送探测消息失败"
 
