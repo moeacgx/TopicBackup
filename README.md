@@ -1,4 +1,4 @@
-# Telegram Auto Clone（多任务组）
+# TopicBackup（多任务组）
 
 ## 功能
 - 多超级群任务组管理（可添加多组源超级群）
@@ -102,14 +102,14 @@ docker compose up -d app
 `.env` 里可用的核心配置：
 
 ```text
-UPDATE_REPOSITORY=moeacgx/TelegramAutoClone
+UPDATE_REPO=moeacgx/TopicBackup
 UPDATE_GITHUB_TOKEN=
 CLONE_DOWNLOAD_TEMP_DIR=/app/data/clone_tmp
 SELF_UPDATE_ENABLED=true
 SELF_UPDATE_DOCKER_ONLY=true
 SELF_UPDATE_WORK_DIR=/app/data/self_update
-SELF_UPDATE_EXECUTABLE_NAME=telegram-auto-clone
-SELF_UPDATE_ASSET_PREFIX=telegram-auto-clone
+SELF_UPDATE_EXECUTABLE_NAME=topicbackup
+SELF_UPDATE_ASSET_PREFIX=topicbackup
 SELF_UPDATE_RESTART_DELAY_SECONDS=2
 UPDATE_CHECK_INTERVAL_SECONDS=600
 UPDATE_HTTP_TIMEOUT_SECONDS=15
@@ -126,14 +126,14 @@ UPDATE_NOTIFY_ENABLED=true
 
 默认更新包资产名：
 ```text
-telegram-auto-clone-linux-x64.zip
+topicbackup-linux-x64.zip
 ```
 
 ## 镜像自动构建（GitHub Actions）
 
 默认镜像地址：
 ```text
-ghcr.io/moeacgx/telegramautoclone
+ghcr.io/moeacgx/topicbackup
 ```
 
 使用前请确认：
@@ -141,5 +141,5 @@ ghcr.io/moeacgx/telegramautoclone
 2. 目标部署机可拉取 GHCR 镜像（若包是私有，需要先 `docker login ghcr.io`）。
 3. `.env` 的 `APP_IMAGE` 指向你的镜像地址（仅首次部署需要），例如：
 ```text
-APP_IMAGE=ghcr.io/moeacgx/telegramautoclone:latest
+APP_IMAGE=ghcr.io/moeacgx/topicbackup:latest
 ```

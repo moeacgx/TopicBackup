@@ -4,7 +4,7 @@ set -eu
 DEFAULT_APP_DIR="/app"
 WORK_ROOT="${SELF_UPDATE_WORK_DIR:-/app/data/self_update}"
 CURRENT_DIR="$WORK_ROOT/current"
-EXECUTABLE_NAME="${SELF_UPDATE_EXECUTABLE_NAME:-telegram-auto-clone}"
+EXECUTABLE_NAME="${SELF_UPDATE_EXECUTABLE_NAME:-topicbackup}"
 
 mkdir -p /app/data /app/sessions "$WORK_ROOT"
 

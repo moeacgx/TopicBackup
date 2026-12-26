@@ -29,17 +29,17 @@ jobs:
         run: echo "${GITHUB_REF_NAME}" > VERSION
 
       - name: Build standalone package
-        run: pyinstaller build/telegram_auto_clone.spec --clean
+        run: pyinstaller build/topic_backup.spec --clean
 
       - name: Copy version metadata
-        run: cp VERSION dist/telegram-auto-clone/VERSION
+        run: cp VERSION dist/topicbackup/VERSION
 
       - name: Archive release asset
         run: |
           cd dist
-          zip -r telegram-auto-clone-linux-x64.zip telegram-auto-clone
+          zip -r topicbackup-linux-x64.zip topicbackup
 
       - name: Publish release asset
         uses: softprops/action-gh-release@v2
         with:
-          files: dist/telegram-auto-clone-linux-x64.zip
+          files: dist/topicbackup-linux-x64.zip

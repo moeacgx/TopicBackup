@@ -45,7 +45,7 @@ class Settings(BaseSettings):
     api_hash: str = Field(default="", alias="API_HASH")
     bot_token: str = Field(default="", alias="BOT_TOKEN")
 
-    database_path: str = Field(default="data/telegram_auto_clone.db", alias="DATABASE_PATH")
+    database_path: str = Field(default="data/topic_backup.db", alias="DATABASE_PATH")
     topic_avatar_dir: str = Field(default="data/topic_avatars", alias="TOPIC_AVATAR_DIR")
     sessions_dir: str = Field(default="sessions", alias="SESSIONS_DIR")
     clone_download_temp_dir: str = Field(default="", alias="CLONE_DOWNLOAD_TEMP_DIR")
@@ -56,7 +56,8 @@ class Settings(BaseSettings):
     recovery_max_retry: int = Field(default=3, alias="RECOVERY_MAX_RETRY")
 
     app_version: str = Field(default_factory=lambda: _read_app_version())
-    update_repository: str = Field(default="moeacgx/TelegramAutoClone", alias="UPDATE_REPOSITORY")
+    update_repo: str = Field(default="moeacgx/TopicBackup", alias="UPDATE_REPO")
+    legacy_update_repository: str = Field(default="", alias="UPDATE_REPOSITORY")
     update_github_token: str = Field(default="", alias="UPDATE_GITHUB_TOKEN")
     update_check_interval_seconds: int = Field(default=600, alias="UPDATE_CHECK_INTERVAL_SECONDS")
     update_http_timeout_seconds: int = Field(default=15, alias="UPDATE_HTTP_TIMEOUT_SECONDS")
@@ -65,14 +66,14 @@ class Settings(BaseSettings):
     self_update_enabled: bool = Field(default=True, alias="SELF_UPDATE_ENABLED")
     self_update_docker_only: bool = Field(default=True, alias="SELF_UPDATE_DOCKER_ONLY")
     self_update_work_dir: str = Field(default="/app/data/self_update", alias="SELF_UPDATE_WORK_DIR")
-    self_update_executable_name: str = Field(default="telegram-auto-clone", alias="SELF_UPDATE_EXECUTABLE_NAME")
-    self_update_asset_prefix: str = Field(default="telegram-auto-clone", alias="SELF_UPDATE_ASSET_PREFIX")
+    self_update_executable_name: str = Field(default="topicbackup", alias="SELF_UPDATE_EXECUTABLE_NAME")
+    self_update_asset_prefix: str = Field(default="topicbackup", alias="SELF_UPDATE_ASSET_PREFIX")
     self_update_restart_delay_seconds: int = Field(default=2, alias="SELF_UPDATE_RESTART_DELAY_SECONDS")
 
     panel_password: str = Field(default="", alias="PANEL_PASSWORD")
     panel_session_ttl_seconds: int = Field(default=86400, alias="PANEL_SESSION_TTL_SECONDS")
 
-    app_name: str = "Telegram Auto Clone"
+    app_name: str = "TopicBackup"
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -93,6 +94,9 @@ class Settings(BaseSettings):
             raise ValueError("UPDATE_HTTP_TIMEOUT_SECONDS 必须大于 0")
         if self.self_update_restart_delay_seconds <= 0:
             raise ValueError("SELF_UPDATE_RESTART_DELAY_SECONDS 必须大于 0")
+        legacy_repo = self.legacy_update_repository.strip()
+        if legacy_repo and self.update_repo.strip() == "moeacgx/TopicBackup":
+            self.update_repo = legacy_repo
         base_dir = _detect_base_dir()
         self.database_path = _resolve_data_path(self.database_path, base_dir)
         self.topic_avatar_dir = _resolve_data_path(self.topic_avatar_dir, base_dir)

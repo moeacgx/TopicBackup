@@ -111,7 +111,7 @@ class UpdateService:
     def _build_headers(self, *, accept: str) -> dict[str, str]:
         headers = {
             "Accept": accept,
-            "User-Agent": "TelegramAutoClone",
+            "User-Agent": "TopicBackup",
         }
         token = (self.settings.update_github_token or "").strip()
         if token:
@@ -179,7 +179,7 @@ class UpdateService:
         arch_label, machine = self._resolve_asset_arch()
         if not arch_label:
             return None, machine
-        prefix = (self.settings.self_update_asset_prefix or "telegram-auto-clone").strip().lower()
+        prefix = (self.settings.self_update_asset_prefix or "topicbackup").strip().lower()
         exact_name = f"{prefix}-{arch_label}.zip"
         for asset in assets:
             if asset.name.strip().lower() == exact_name:
@@ -237,7 +237,7 @@ class UpdateService:
                 archive.extractall(stage_dir)
 
             promote_source = self._unwrap_stage_dir(stage_dir)
-            executable_name = self.settings.self_update_executable_name.strip() or "telegram-auto-clone"
+            executable_name = self.settings.self_update_executable_name.strip() or "topicbackup"
             executable_path = promote_source / executable_name
             if not executable_path.exists():
                 raise RuntimeError(f"更新包结构无效：缺少 {executable_name}")
@@ -257,7 +257,7 @@ class UpdateService:
         now = self._now()
         current_version = (self.settings.app_version or "dev").strip() or "dev"
         is_docker = self._is_running_in_docker()
-        repository = (self.settings.update_repository or "").strip()
+        repository = (self.settings.update_repo or "").strip()
 
         base: dict[str, object] = {
             "ok": True,
@@ -291,7 +291,7 @@ class UpdateService:
             return base
 
         if not repository or "/" not in repository:
-            error = "UPDATE_REPOSITORY 配置无效，应为 owner/repo"
+            error = "UPDATE_REPO 配置无效，应为 owner/repo"
             await self.db.set_setting(self.KEY_LAST_ERROR, error)
             await self.db.set_setting(self.KEY_LAST_CHECK_AT, now)
             base.update(

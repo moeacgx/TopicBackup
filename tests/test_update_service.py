@@ -37,7 +37,7 @@ def build_settings(tmp_path: Path, **overrides) -> Settings:
         "PANEL_PASSWORD": "password",
         "DATABASE_PATH": str(tmp_path / "test.db"),
         "app_version": "v1.0.0",
-        "UPDATE_REPOSITORY": "owner/repo",
+        "UPDATE_REPO": "owner/repo",
         "UPDATE_GITHUB_TOKEN": "",
         "UPDATE_CHECK_INTERVAL_SECONDS": 600,
         "UPDATE_HTTP_TIMEOUT_SECONDS": 5,
@@ -45,8 +45,8 @@ def build_settings(tmp_path: Path, **overrides) -> Settings:
         "SELF_UPDATE_ENABLED": True,
         "SELF_UPDATE_DOCKER_ONLY": True,
         "SELF_UPDATE_WORK_DIR": str(tmp_path / "self_update"),
-        "SELF_UPDATE_EXECUTABLE_NAME": "telegram-auto-clone",
-        "SELF_UPDATE_ASSET_PREFIX": "telegram-auto-clone",
+        "SELF_UPDATE_EXECUTABLE_NAME": "topicbackup",
+        "SELF_UPDATE_ASSET_PREFIX": "topicbackup",
         "SELF_UPDATE_RESTART_DELAY_SECONDS": 1,
     }
     payload.update(overrides)
@@ -61,8 +61,8 @@ def build_release(tag_name: str = "v1.1.0") -> GitHubReleaseInfo:
         published_at="2026-03-09T00:00:00Z",
         assets=[
             GitHubReleaseAsset(
-                name="telegram-auto-clone-linux-x64.zip",
-                browser_download_url="https://example.com/releases/download/v1.1.0/telegram-auto-clone-linux-x64.zip",
+                name="topicbackup-linux-x64.zip",
+                browser_download_url="https://example.com/releases/download/v1.1.0/topicbackup-linux-x64.zip",
                 size=1024,
             )
         ],
@@ -71,9 +71,9 @@ def build_release(tag_name: str = "v1.1.0") -> GitHubReleaseInfo:
 
 def build_release_zip(zip_path: Path) -> None:
     with zipfile.ZipFile(zip_path, "w") as archive:
-        archive.writestr("telegram-auto-clone/telegram-auto-clone", "#!/usr/bin/env sh\necho running\n")
-        archive.writestr("telegram-auto-clone/app/static/.keep", "")
-        archive.writestr("telegram-auto-clone/app/templates/.keep", "")
+        archive.writestr("topicbackup/topicbackup", "#!/usr/bin/env sh\necho running\n")
+        archive.writestr("topicbackup/app/static/.keep", "")
+        archive.writestr("topicbackup/app/templates/.keep", "")
 
 
 @pytest.mark.asyncio
@@ -128,7 +128,7 @@ async def test_confirm_and_trigger_update_downloads_package_and_cleans_temp_file
     restart_service = DummyRestartService()
     service = UpdateService(db, settings, DummyTelegram(), restart_service)
 
-    asset_zip = tmp_path / "telegram-auto-clone-linux-x64.zip"
+    asset_zip = tmp_path / "topicbackup-linux-x64.zip"
     build_release_zip(asset_zip)
 
     monkeypatch.setattr(service, "_fetch_latest_release_sync", lambda *_args: build_release())
@@ -145,7 +145,7 @@ async def test_confirm_and_trigger_update_downloads_package_and_cleans_temp_file
 
     assert result["ok"] is True
     assert result["triggered"] is True
-    assert (current_dir / "telegram-auto-clone").exists()
+    assert (current_dir / "topicbackup").exists()
     assert (current_dir / "VERSION").read_text(encoding="utf-8").strip() == "v1.1.0"
     assert restart_service.restart_requested is True
     assert all(not item.name.startswith("pkg-") for item in workspace_dir.glob("*"))

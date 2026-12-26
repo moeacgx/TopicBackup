@@ -7,7 +7,7 @@ ARG BUILD_VERSION=dev
 ENV PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     SELF_UPDATE_WORK_DIR=/app/data/self_update \
-    SELF_UPDATE_EXECUTABLE_NAME=telegram-auto-clone
+    SELF_UPDATE_EXECUTABLE_NAME=topicbackup
 
 RUN apt-get update \
     && apt-get install -y --no-install-recommends gcc libc6-dev libssl-dev ffmpeg \

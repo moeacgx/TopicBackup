@@ -166,7 +166,7 @@ async def lifespan(app: FastAPI):
         await telegram.stop()
 
 
-app = FastAPI(title="Telegram Auto Clone", lifespan=lifespan)
+app = FastAPI(title="TopicBackup", lifespan=lifespan)
 
 _app_root = _resolve_app_root()
 app.mount("/static", StaticFiles(directory=str(_app_root / "app" / "static")), name="static")

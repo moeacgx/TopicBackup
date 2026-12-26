@@ -529,7 +529,7 @@ class ChannelService:
     ) -> tuple[bool, str | None, str | None]:
         for attempt in range(2):
             try:
-                probe_text = f"[AutoClone Probe] {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+                probe_text = f"[TopicBackup 探测] {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
                 probe_message = await self._bot_api_request(
                     "sendMessage",
                     {
