@@ -2,12 +2,21 @@ import asyncio
 import copy
 import logging
 import mimetypes
+import os
+import shutil
+import stat
 import tempfile
-from collections import deque
+import time
+from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
+
+try:
+    import fcntl
+except ImportError:
+    fcntl = None
 
 from telethon.errors import FloodWaitError
 from telethon.tl.custom.message import Message
@@ -20,6 +29,35 @@ from app.services.media_md5_mutator import mutate_media_file_md5
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
+
+TEMP_DIR_PREFIX = "tg_clone_"
+OWNER_MARKER_NAME = ".topicbackup_clone"
+OWNER_MARKER_CONTENT = b"topicbackup-clone-temp-v1\n"
+# 仅回收长时间未更新的本程序临时目录。
+STALE_TEMP_DIR_AGE_SECONDS = 24 * 60 * 60
+TEMP_CLEANUP_INTERVAL_SECONDS = 60 * 60
+# MD5 改写与大流量下载重传使用独立上限，避免占满内存和磁盘。
+MAX_CONCURRENT_MUTATIONS = 1
+MAX_CONCURRENT_DOWNLOAD_TRANSFERS = 2
+MAX_TRACKED_ALBUM_GROUPS = 256
+
+
+class CloneTempDir:
+    """持有归属锁的临时目录，清理时先释放锁再删除目录。"""
+
+    def __init__(self, temp_dir: tempfile.TemporaryDirectory, lock_handle: Any | None = None):
+        self._temp_dir = temp_dir
+        self.name = temp_dir.name
+        self._lock_handle = lock_handle
+
+    def cleanup(self) -> None:
+        if self._lock_handle is not None:
+            try:
+                self._lock_handle.close()
+            except OSError:
+                pass
+            self._lock_handle = None
+        self._temp_dir.cleanup()
 
 
 @dataclass(slots=True)
@@ -63,12 +101,100 @@ class CloneService:
         self.db = db
         self.settings_service = settings_service or CloneSettingsService(db)
         self.download_temp_dir = str(download_temp_dir or "").strip() or None
+        self._mutation_semaphore = asyncio.Semaphore(MAX_CONCURRENT_MUTATIONS)
+        self._transfer_semaphore = asyncio.Semaphore(MAX_CONCURRENT_DOWNLOAD_TRANSFERS)
+        self._cleanup_stale_temp_dirs()
+        self._last_temp_cleanup_at = time.monotonic()
 
-    def _create_temp_dir(self) -> tempfile.TemporaryDirectory:
+    def _create_temp_dir(self) -> CloneTempDir:
         base_dir = self.download_temp_dir
         if base_dir:
             Path(base_dir).mkdir(parents=True, exist_ok=True)
-        return tempfile.TemporaryDirectory(prefix="tg_clone_", dir=base_dir)
+        temp_dir_obj = tempfile.TemporaryDirectory(prefix=TEMP_DIR_PREFIX, dir=base_dir)
+        lock_handle = None
+        if fcntl is not None:
+            marker_path = Path(temp_dir_obj.name) / OWNER_MARKER_NAME
+            handle = None
+            try:
+                handle = marker_path.open("wb")
+                handle.write(OWNER_MARKER_CONTENT)
+                handle.flush()
+                fcntl.flock(handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                lock_handle = handle
+            except OSError as exc:
+                logger.warning("创建克隆临时目录归属标记失败: path=%s reason=%s", marker_path, exc)
+                if handle is not None:
+                    try:
+                        handle.close()
+                    except OSError:
+                        pass
+                try:
+                    marker_path.unlink(missing_ok=True)
+                except OSError:
+                    pass
+        return CloneTempDir(temp_dir_obj, lock_handle)
+
+    def _cleanup_stale_temp_dirs(self) -> None:
+        """只清理带归属标记、已过期且未被活动任务占用的本程序临时目录。"""
+        if fcntl is None:
+            return
+        base_dir = self.download_temp_dir
+        if not base_dir:
+            return
+
+        root = Path(base_dir)
+        try:
+            if root.is_symlink() or not root.is_dir():
+                return
+            resolved_root = root.resolve()
+            if resolved_root == Path(tempfile.gettempdir()).resolve():
+                return
+            if resolved_root == Path(resolved_root.anchor):
+                return
+
+            cutoff = time.time() - STALE_TEMP_DIR_AGE_SECONDS
+            with os.scandir(resolved_root) as entries:
+                for entry in entries:
+                    if not entry.name.startswith(TEMP_DIR_PREFIX):
+                        continue
+                    try:
+                        if entry.is_symlink() or not entry.is_dir(follow_symlinks=False):
+                            continue
+                        entry_stat = entry.stat(follow_symlinks=False)
+                        if not stat.S_ISDIR(entry_stat.st_mode) or entry_stat.st_mtime > cutoff:
+                            continue
+                        entry_path = Path(entry.path)
+                        marker_path = entry_path / OWNER_MARKER_NAME
+                        if marker_path.is_symlink() or not marker_path.is_file():
+                            continue
+                        if marker_path.read_bytes() != OWNER_MARKER_CONTENT:
+                            continue
+                        lock_handle = None
+                        try:
+                            lock_handle = marker_path.open("r+b")
+                            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                            if entry.stat(follow_symlinks=False).st_mtime > cutoff:
+                                continue
+                            shutil.rmtree(entry_path)
+                            logger.info("已清理过期克隆临时目录: %s", entry.path)
+                        except OSError:
+                            continue
+                        finally:
+                            if lock_handle is not None:
+                                lock_handle.close()
+                    except OSError as exc:
+                        logger.warning("清理过期克隆临时目录失败: path=%s reason=%s", entry.path, exc)
+        except OSError as exc:
+            logger.warning("扫描克隆临时目录失败: path=%s reason=%s", root, exc)
+
+    async def cleanup_stale_temp_dirs_if_due(self) -> None:
+        if fcntl is None or not self.download_temp_dir:
+            return
+        now = time.monotonic()
+        if now - self._last_temp_cleanup_at < TEMP_CLEANUP_INTERVAL_SECONDS:
+            return
+        self._last_temp_cleanup_at = now
+        await asyncio.to_thread(self._cleanup_stale_temp_dirs)
 
     @staticmethod
     def extract_topic_id(message: Message) -> int | None:
@@ -422,7 +548,7 @@ class CloneService:
         effective_start_message_id: int,
         source_group_id: int | None = None,
     ):
-        processed_groups: set[int] = set()
+        recent_groups: OrderedDict[int, None] = OrderedDict()
         async for message in self.telegram.user_client.iter_messages(
             source_chat_id,
             reverse=True,
@@ -436,9 +562,11 @@ class CloneService:
             current_message_id = int(getattr(message, "id", 0) or 0)
             if grouped_id:
                 grouped_id = int(grouped_id)
-                if grouped_id in processed_groups:
+                if grouped_id in recent_groups:
                     continue
-                processed_groups.add(grouped_id)
+                recent_groups[grouped_id] = None
+                if len(recent_groups) > MAX_TRACKED_ALBUM_GROUPS:
+                    recent_groups.popitem(last=False)
 
                 group_messages = await self._collect_media_group_messages(
                     source_chat_id=source_chat_id,
@@ -488,10 +616,32 @@ class CloneService:
                 )
                 unit.prepared_media_items.append(prepared_item)
             return unit
-        except Exception:
+        except BaseException:
             temp_dir_obj.cleanup()
             unit.temp_dir_obj = None
             raise
+
+    async def _mutate_media_file(
+        self,
+        file_path: str,
+        mime_type: str | None,
+        work_dir: str,
+    ) -> str:
+        async with self._mutation_semaphore:
+            loop = asyncio.get_running_loop()
+            future = loop.run_in_executor(
+                None,
+                mutate_media_file_md5,
+                file_path,
+                mime_type,
+                work_dir,
+            )
+            try:
+                return await asyncio.shield(future)
+            except asyncio.CancelledError:
+                # 取消时等待处理线程（含 ffmpeg 子进程）结束后再交给上层清理目录。
+                await asyncio.gather(future, return_exceptions=True)
+                raise
 
     async def _download_media_item(
         self,
@@ -502,6 +652,7 @@ class CloneService:
     ) -> PreparedMediaItem:
         item_dir = Path(temp_root) / f"item_{item_index + 1}_{int(getattr(message, 'id', 0) or 0)}"
         item_dir.mkdir(parents=True, exist_ok=True)
+        is_photo = self._is_photo_message(message)
 
         file_path = await self.telegram.user_client.download_media(message, file=str(item_dir))
         if not file_path:
@@ -509,19 +660,30 @@ class CloneService:
         file_path = str(file_path)
 
         thumb_path: str | None = None
-        try:
-            downloaded_thumb = await self.telegram.user_client.download_media(message, file=str(item_dir), thumb=-1)
-            if downloaded_thumb and str(downloaded_thumb) != file_path:
-                thumb_path = str(downloaded_thumb)
-        except Exception:
-            thumb_path = None
+        if not is_photo:
+            try:
+                downloaded_thumb = await self.telegram.user_client.download_media(
+                    message,
+                    file=str(item_dir),
+                    thumb=-1,
+                )
+                if downloaded_thumb and str(downloaded_thumb) != file_path:
+                    thumb_path = str(downloaded_thumb)
+            except Exception:
+                thumb_path = None
 
         document = getattr(getattr(message, "media", None), "document", None)
         mime_type = str(getattr(document, "mime_type", "") or "").strip() or None
         if mime_type is None:
             mime_type = mimetypes.guess_type(file_path)[0]
         if runtime_settings.md5_mutation_enabled:
-            file_path = mutate_media_file_md5(file_path, mime_type, str(item_dir))
+            mutated_path = await self._mutate_media_file(file_path, mime_type, str(item_dir))
+            if mutated_path != file_path:
+                try:
+                    Path(file_path).unlink(missing_ok=True)
+                except OSError as exc:
+                    logger.warning("删除已改写媒体原件失败: path=%s reason=%s", file_path, exc)
+            file_path = mutated_path
 
         return PreparedMediaItem(
             message=message,
@@ -529,7 +691,7 @@ class CloneService:
             thumb_path=thumb_path,
             mime_type=mime_type,
             attributes=self._clone_document_attributes(document),
-            is_photo=self._is_photo_message(message),
+            is_photo=is_photo,
             supports_streaming=bool(getattr(message, "video", False)),
             caption=(getattr(message, "message", None) or getattr(message, "text", None)) or None,
             caption_entities=getattr(message, "entities", None),
@@ -555,35 +717,36 @@ class CloneService:
         runtime_settings: CloneRuntimeSettings,
         on_error: Callable[[Exception], None] | None = None,
     ) -> bool:
-        temp_dir_obj = self._create_temp_dir()
-        try:
-            prepared_items: list[PreparedMediaItem] = []
-            for index, message in enumerate(messages):
-                prepared_items.append(
-                    await self._download_media_item(
-                        message=message,
-                        temp_root=temp_dir_obj.name,
-                        item_index=index,
-                        runtime_settings=runtime_settings,
+        async with self._transfer_semaphore:
+            temp_dir_obj = self._create_temp_dir()
+            try:
+                prepared_items: list[PreparedMediaItem] = []
+                for index, message in enumerate(messages):
+                    prepared_items.append(
+                        await self._download_media_item(
+                            message=message,
+                            temp_root=temp_dir_obj.name,
+                            item_index=index,
+                            runtime_settings=runtime_settings,
+                        )
                     )
+                return await self._send_prepared_media_items(
+                    prepared_items=prepared_items,
+                    target_channel=target_channel,
+                    on_error=on_error,
                 )
-            return await self._send_prepared_media_items(
-                prepared_items=prepared_items,
-                target_channel=target_channel,
-                on_error=on_error,
-            )
-        except Exception as exc:
-            if on_error is not None:
-                on_error(exc)
-            logger.warning(
-                "下载上传失败: msg_ids=%s target=%s reason=%s",
-                [int(getattr(message, 'id', 0) or 0) for message in messages],
-                target_channel,
-                str(exc),
-            )
-            return False
-        finally:
-            temp_dir_obj.cleanup()
+            except Exception as exc:
+                if on_error is not None:
+                    on_error(exc)
+                logger.warning(
+                    "下载上传失败: msg_ids=%s target=%s reason=%s",
+                    [int(getattr(message, 'id', 0) or 0) for message in messages],
+                    target_channel,
+                    str(exc),
+                )
+                return False
+            finally:
+                temp_dir_obj.cleanup()
 
     async def _send_prepared_media_items(
         self,
@@ -719,7 +882,6 @@ class CloneService:
         processed_units = 0
         pending_units: deque[HistoryCloneUnit] = deque()
         pending_tasks: deque[asyncio.Task[HistoryCloneUnit]] = deque()
-        pending_prefetch_count = 0
 
         logger.info(
             "开始克隆话题历史: source=%s topic=%s target=%s request_start=%s effective_start=%s",
@@ -730,13 +892,8 @@ class CloneService:
             effective_start_message_id,
         )
 
-        async def consume_next_pending() -> None:
-            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units, pending_prefetch_count
-            unit = pending_units.popleft()
-            task = pending_tasks.popleft()
-            if unit.needs_prefetch_download:
-                pending_prefetch_count -= 1
-            prepared_unit = await task
+        async def finish_prepared_unit(prepared_unit: HistoryCloneUnit) -> None:
+            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units
             total += prepared_unit.total_count
             skipped += prepared_unit.skipped_count
             ok_count = await self._consume_history_unit(prepared_unit, source_chat_id, target_channel)
@@ -766,6 +923,18 @@ class CloneService:
                     checkpoint_message_id,
                 )
 
+        async def consume_next_pending() -> None:
+            unit = pending_units.popleft()
+            task = pending_tasks.popleft()
+            try:
+                prepared_unit = await task
+            except BaseException:
+                if unit.temp_dir_obj is not None:
+                    unit.temp_dir_obj.cleanup()
+                    unit.temp_dir_obj = None
+                raise
+            await finish_prepared_unit(prepared_unit)
+
         try:
             async for unit in self._iter_history_units(
                 source_chat_id=source_chat_id,
@@ -776,23 +945,28 @@ class CloneService:
                 if should_stop and await should_stop():
                     raise RuntimeError("任务已手动停止")
 
-                task = asyncio.create_task(self._prepare_history_unit(unit))
-                pending_units.append(unit)
-                pending_tasks.append(task)
-                if unit.needs_prefetch_download:
-                    pending_prefetch_count += 1
-
                 if not unit.needs_prefetch_download:
-                    await consume_next_pending()
+                    while pending_tasks:
+                        if should_stop and await should_stop():
+                            raise RuntimeError("任务已手动停止")
+                        await consume_next_pending()
+                        await asyncio.sleep(0.03)
+                    if should_stop and await should_stop():
+                        raise RuntimeError("任务已手动停止")
+                    await finish_prepared_unit(unit)
                     await asyncio.sleep(0.03)
                     continue
 
                 limit = max(1, int(unit.runtime_settings.download_group_concurrency))
-                while pending_tasks and pending_prefetch_count >= limit:
+                while pending_tasks and len(pending_tasks) >= limit:
                     if should_stop and await should_stop():
                         raise RuntimeError("任务已手动停止")
                     await consume_next_pending()
                     await asyncio.sleep(0.03)
+
+                task = asyncio.create_task(self._prepare_history_unit(unit))
+                pending_units.append(unit)
+                pending_tasks.append(task)
 
             while pending_tasks:
                 if should_stop and await should_stop():

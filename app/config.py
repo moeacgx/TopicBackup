@@ -1,5 +1,6 @@
 from functools import lru_cache
 import os
+import re
 from pathlib import Path
 
 from pydantic import Field, model_validator
@@ -45,7 +46,7 @@ class Settings(BaseSettings):
     api_hash: str = Field(default="", alias="API_HASH")
     bot_token: str = Field(default="", alias="BOT_TOKEN")
 
-    database_path: str = Field(default="data/telegram_auto_clone.db", alias="DATABASE_PATH")
+    database_path: str = Field(default="data/topic_backup.db", alias="DATABASE_PATH")
     topic_avatar_dir: str = Field(default="data/topic_avatars", alias="TOPIC_AVATAR_DIR")
     sessions_dir: str = Field(default="sessions", alias="SESSIONS_DIR")
     clone_download_temp_dir: str = Field(default="", alias="CLONE_DOWNLOAD_TEMP_DIR")
@@ -54,9 +55,12 @@ class Settings(BaseSettings):
     monitor_interval_seconds: int = Field(default=60, alias="MONITOR_INTERVAL_SECONDS")
     standby_refresh_seconds: int = Field(default=120, alias="STANDBY_REFRESH_SECONDS")
     recovery_max_retry: int = Field(default=3, alias="RECOVERY_MAX_RETRY")
+    admin_ids: str = Field(default="", alias="ADMIN_IDS")
+    bot_login_timeout_seconds: int = Field(default=600, alias="BOT_LOGIN_TIMEOUT_SECONDS")
 
     app_version: str = Field(default_factory=lambda: _read_app_version())
-    update_repository: str = Field(default="moeacgx/TelegramAutoClone", alias="UPDATE_REPOSITORY")
+    update_repo: str = Field(default="moeacgx/TopicBackup", alias="UPDATE_REPO")
+    legacy_update_repository: str = Field(default="", alias="UPDATE_REPOSITORY")
     update_github_token: str = Field(default="", alias="UPDATE_GITHUB_TOKEN")
     update_check_interval_seconds: int = Field(default=600, alias="UPDATE_CHECK_INTERVAL_SECONDS")
     update_http_timeout_seconds: int = Field(default=15, alias="UPDATE_HTTP_TIMEOUT_SECONDS")
@@ -65,14 +69,14 @@ class Settings(BaseSettings):
     self_update_enabled: bool = Field(default=True, alias="SELF_UPDATE_ENABLED")
     self_update_docker_only: bool = Field(default=True, alias="SELF_UPDATE_DOCKER_ONLY")
     self_update_work_dir: str = Field(default="/app/data/self_update", alias="SELF_UPDATE_WORK_DIR")
-    self_update_executable_name: str = Field(default="telegram-auto-clone", alias="SELF_UPDATE_EXECUTABLE_NAME")
-    self_update_asset_prefix: str = Field(default="telegram-auto-clone", alias="SELF_UPDATE_ASSET_PREFIX")
+    self_update_executable_name: str = Field(default="topicbackup", alias="SELF_UPDATE_EXECUTABLE_NAME")
+    self_update_asset_prefix: str = Field(default="topicbackup", alias="SELF_UPDATE_ASSET_PREFIX")
     self_update_restart_delay_seconds: int = Field(default=2, alias="SELF_UPDATE_RESTART_DELAY_SECONDS")
 
     panel_password: str = Field(default="", alias="PANEL_PASSWORD")
     panel_session_ttl_seconds: int = Field(default=86400, alias="PANEL_SESSION_TTL_SECONDS")
 
-    app_name: str = "Telegram Auto Clone"
+    app_name: str = "TopicBackup"
 
     model_config = SettingsConfigDict(
         env_file=".env",
@@ -93,8 +97,30 @@ class Settings(BaseSettings):
             raise ValueError("UPDATE_HTTP_TIMEOUT_SECONDS 必须大于 0")
         if self.self_update_restart_delay_seconds <= 0:
             raise ValueError("SELF_UPDATE_RESTART_DELAY_SECONDS 必须大于 0")
+        if self.bot_login_timeout_seconds < 30:
+            raise ValueError("BOT_LOGIN_TIMEOUT_SECONDS 必须大于等于 30")
+        fields_set = set(self.model_fields_set)
+        legacy_repo = self.legacy_update_repository.strip()
+        if "update_repo" not in fields_set:
+            if legacy_repo and legacy_repo.lower() != "moeacgx/telegramautoclone":
+                self.update_repo = legacy_repo
+        legacy_update_names = {
+            "telegram-auto-clone",
+            "telegram_auto_clone",
+            "telegramautoclone",
+        }
+        if self.self_update_executable_name.strip().lower() in legacy_update_names:
+            self.self_update_executable_name = "topicbackup"
+        if self.self_update_asset_prefix.strip().lower() in legacy_update_names:
+            self.self_update_asset_prefix = "topicbackup"
         base_dir = _detect_base_dir()
+        explicit_database_path = "database_path" in fields_set
         self.database_path = _resolve_data_path(self.database_path, base_dir)
+        if not explicit_database_path:
+            new_db_path = Path(self.database_path)
+            legacy_db_path = Path(_resolve_data_path("data/telegram_auto_clone.db", base_dir))
+            if not new_db_path.exists() and legacy_db_path.exists():
+                self.database_path = str(legacy_db_path)
         self.topic_avatar_dir = _resolve_data_path(self.topic_avatar_dir, base_dir)
         self.sessions_dir = _resolve_data_path(self.sessions_dir, base_dir)
         if str(self.clone_download_temp_dir or "").strip():
@@ -102,6 +128,14 @@ class Settings(BaseSettings):
         if str(self.self_update_work_dir or "").strip():
             self.self_update_work_dir = _resolve_data_path(self.self_update_work_dir, base_dir)
         return self
+
+    def get_admin_ids(self) -> set[int]:
+        ids: set[int] = set()
+        for part in re.split(r"[\s,;]+", str(self.admin_ids or "")):
+            value = part.strip()
+            if value.isdigit():
+                ids.add(int(value))
+        return ids
 
 
 @lru_cache

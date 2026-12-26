@@ -1,9 +1,12 @@
-﻿import asyncio
+import asyncio
 import base64
+import inspect
 import io
 import logging
 import sqlite3
+import time
 import uuid
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
 from pathlib import Path
@@ -12,9 +15,10 @@ from typing import Any
 import qrcode
 from telethon import TelegramClient
 from telethon import errors as tg_errors
-from telethon.sessions import SQLiteSession
 
 from app.config import Settings
+from app.services.bot_api_client import BotApiClient
+from app.services.notification_messages import BotNotification
 
 logger = logging.getLogger(__name__)
 
@@ -29,6 +33,7 @@ class PendingQRLogin:
     error: str | None = None
     relogin_required: bool = False
     wait_task: asyncio.Task[Any] | None = None
+    login_owner: str = "panel"
 
 
 class TelegramManager:
@@ -49,10 +54,16 @@ class TelegramManager:
             settings.api_id,
             settings.api_hash,
         )
+        self._bot_api = BotApiClient(settings.bot_token)
 
         self._pending_phone_hash: dict[str, str] = {}
         self._pending_qr: dict[str, PendingQRLogin] = {}
         self._user_session_lock = asyncio.Lock()
+        self._login_owner: str | None = None
+        self._login_owner_expires_at = 0.0
+        self._login_owner_lock = asyncio.Lock()
+        self._pending_two_factor_phone: str | None = None
+        self._user_client_hooks: list[Callable[[TelegramClient], Any]] = []
         self._started = False
         self._user_connect_error: str | None = None
 
@@ -102,6 +113,23 @@ class TelegramManager:
         await self.user_client.disconnect()
         await self.bot_client.disconnect()
         self._started = False
+
+    def add_user_client_hook(self, hook: Callable[[TelegramClient], Any]) -> None:
+        if hook not in self._user_client_hooks:
+            self._user_client_hooks.append(hook)
+
+    def remove_user_client_hook(self, hook: Callable[[TelegramClient], Any]) -> None:
+        if hook in self._user_client_hooks:
+            self._user_client_hooks.remove(hook)
+
+    async def _notify_user_client_hooks(self, client: TelegramClient) -> None:
+        for hook in list(self._user_client_hooks):
+            try:
+                result = hook(client)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception as exc:
+                logger.exception("用户客户端重建回调失败: %s", exc)
 
     async def ensure_user_connected(self) -> None:
         if self.user_client.is_connected():
@@ -241,38 +269,102 @@ class TelegramManager:
             else None,
         }
 
-    async def send_phone_code(self, phone: str) -> dict[str, Any]:
-        await self.ensure_user_connected()
-        result = await self.user_client.send_code_request(phone)
+    async def send_phone_code(self, phone: str, *, login_owner: str = "panel") -> dict[str, Any]:
+        await self.claim_login_flow(login_owner)
+        try:
+            await self._ensure_not_authorized_for_login()
+            await self.ensure_user_connected()
+            result = await self.user_client.send_code_request(phone)
+        except Exception:
+            await self.release_login_flow(login_owner)
+            raise
+        self._pending_phone_hash.clear()
         self._pending_phone_hash[phone] = result.phone_code_hash
+        self._pending_two_factor_phone = None
         return {"ok": True, "phone": phone}
 
-    async def sign_in_with_code(self, phone: str, code: str, password: str | None = None) -> dict[str, Any]:
-        await self.ensure_user_connected()
+    async def sign_in_with_code(
+        self,
+        phone: str,
+        code: str,
+        password: str | None = None,
+        *,
+        login_owner: str = "panel",
+    ) -> dict[str, Any]:
+        await self.claim_login_flow(login_owner)
+        try:
+            await self.ensure_user_connected()
+            await self._ensure_not_authorized_for_login()
+        except Exception:
+            await self.release_login_flow(login_owner)
+            raise
         phone_hash = self._pending_phone_hash.get(phone)
         try:
-            if password:
+            if password and self._pending_two_factor_phone == phone:
                 await self.user_client.sign_in(password=password)
-            else:
+                self._pending_two_factor_phone = None
+                self._pending_phone_hash.pop(phone, None)
+                await self.release_login_flow(login_owner)
+                return {"ok": True, "need_password": False}
+            if password and not code:
+                return {
+                    "ok": False,
+                    "need_password": True,
+                    "error": "请先提交验证码，再输入二步验证密码",
+                }
+            if not code:
+                return {
+                    "ok": False,
+                    "need_password": False,
+                    "error": "请输入验证码",
+                }
+            try:
                 await self.user_client.sign_in(phone=phone, code=code, phone_code_hash=phone_hash)
-            return {"ok": True, "need_password": False}
+                self._pending_two_factor_phone = None
+                self._pending_phone_hash.pop(phone, None)
+                await self.release_login_flow(login_owner)
+                return {"ok": True, "need_password": False}
+            except tg_errors.SessionPasswordNeededError:
+                self._pending_two_factor_phone = phone
+                if password:
+                    try:
+                        await self.user_client.sign_in(password=password)
+                        self._pending_two_factor_phone = None
+                        self._pending_phone_hash.pop(phone, None)
+                        await self.release_login_flow(login_owner)
+                        return {"ok": True, "need_password": False}
+                    except tg_errors.PasswordHashInvalidError:
+                        return {
+                            "ok": False,
+                            "need_password": True,
+                            "error": "两步验证密码错误",
+                        }
+                return {
+                    "ok": False,
+                    "need_password": True,
+                    "error": "账号开启了二步验证，请输入密码",
+                }
+        except tg_errors.PasswordHashInvalidError:
+            return {"ok": False, "need_password": True, "error": "两步验证密码错误"}
         except tg_errors.AuthKeyUnregisteredError:
+            await self.release_login_flow(login_owner)
             return {
                 "ok": False,
                 "need_password": False,
                 "relogin_required": True,
                 "error": "当前会话已失效，请重新发送验证码或重新扫码登录",
             }
-        except tg_errors.SessionPasswordNeededError:
-            return {"ok": False, "need_password": True, "error": "账号开启了二步验证，请输入密码"}
         except tg_errors.PhoneCodeInvalidError:
             return {"ok": False, "need_password": False, "error": "验证码错误"}
         except tg_errors.PhoneCodeExpiredError:
+            await self.release_login_flow(login_owner)
             return {"ok": False, "need_password": False, "error": "验证码已过期，请重新发送"}
         except Exception as exc:
             if not self._is_broken_session_storage(exc):
+                await self.release_login_flow(login_owner)
                 raise
             await self.reset_user_session()
+            await self.release_login_flow(login_owner)
             return {
                 "ok": False,
                 "need_password": False,
@@ -280,8 +372,19 @@ class TelegramManager:
                 "error": "本地会话存储异常，已自动重置，请重新扫码或重新发送验证码",
             }
 
-    async def sign_in_with_password_only(self, password: str, session_id: str | None = None) -> dict[str, Any]:
-        await self.ensure_user_connected()
+    async def sign_in_with_password_only(
+        self,
+        password: str,
+        session_id: str | None = None,
+        *,
+        login_owner: str = "panel",
+    ) -> dict[str, Any]:
+        await self.claim_login_flow(login_owner)
+        try:
+            await self.ensure_user_connected()
+        except Exception:
+            await self.release_login_flow(login_owner)
+            raise
         if not password:
             return {"ok": False, "error": "二级密码不能为空"}
 
@@ -294,6 +397,7 @@ class TelegramManager:
 
         pending = self._pending_qr.get(session_id)
         if not pending:
+            await self.release_login_flow(login_owner)
             return {
                 "ok": False,
                 "relogin_required": True,
@@ -302,6 +406,7 @@ class TelegramManager:
 
         if pending.created_at < datetime.utcnow() - timedelta(minutes=5):
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {
                 "ok": False,
                 "relogin_required": True,
@@ -310,9 +415,8 @@ class TelegramManager:
 
         if pending.status == "pending" and pending.wait_task:
             # 监听任务在二维码生成时已启动；这里等待结果，避免用户手动检查扫码状态。
-            try:
-                await asyncio.wait_for(asyncio.shield(pending.wait_task), timeout=20)
-            except asyncio.TimeoutError:
+            outcome = await self._wait_pending_qr(pending, 20)
+            if outcome == "timeout":
                 return {
                     "ok": False,
                     "need_password": True,
@@ -321,12 +425,14 @@ class TelegramManager:
 
         if pending.status == "authorized":
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {"ok": True, "need_password": False}
 
         if pending.status in {"expired", "failed"}:
             error_message = pending.error or "二维码会话已失效，请重新生成二维码"
             relogin_required = pending.relogin_required or pending.status == "expired"
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {
                 "ok": False,
                 "need_password": False,
@@ -344,10 +450,12 @@ class TelegramManager:
         try:
             await self.user_client.sign_in(password=password)
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {"ok": True, "need_password": False}
         except tg_errors.AuthKeyUnregisteredError:
             # 会话密钥已失效（常见于容器重建/会话文件损坏/登录流程超时），自动清理旧会话。
             await self.reset_user_session()
+            await self.release_login_flow(pending.login_owner)
             return {
                 "ok": False,
                 "need_password": False,
@@ -358,8 +466,10 @@ class TelegramManager:
             return {"ok": False, "need_password": True, "error": "二级密码错误"}
         except Exception as exc:
             if not self._is_broken_session_storage(exc):
+                await self.release_login_flow(pending.login_owner)
                 raise
             await self.reset_user_session()
+            await self.release_login_flow(pending.login_owner)
             return {
                 "ok": False,
                 "need_password": False,
@@ -367,58 +477,163 @@ class TelegramManager:
                 "error": "本地会话存储异常，已自动重置，请重新扫码登录",
             }
 
+    def _release_login_owner_sync(self, owner: str | None = None) -> None:
+        if owner is None or self._login_owner == owner:
+            self._login_owner = None
+            self._login_owner_expires_at = 0.0
+
+    def _clear_pending_phone_login_data(self) -> None:
+        self._pending_phone_hash.clear()
+        self._pending_two_factor_phone = None
+
+    async def _ensure_not_authorized_for_login(self) -> None:
+        if await self.is_user_authorized():
+            raise RuntimeError("当前已登录 Telegram 用户账号，请先退出登录后再切换账号")
+
+    async def claim_login_flow(self, owner: str = "panel") -> None:
+        async with self._login_owner_lock:
+            now = time.monotonic()
+            existing_owner = self._login_owner
+            existing_expired = bool(existing_owner and now >= self._login_owner_expires_at)
+            if existing_owner and not existing_expired and existing_owner != owner:
+                raise RuntimeError("已有其他登录流程正在进行，请先完成或取消后再试")
+            if existing_owner != owner or existing_expired:
+                self._clear_pending_phone_login_data()
+            timeout = max(300, int(getattr(self.settings, "bot_login_timeout_seconds", 600) or 600))
+            self._login_owner = owner
+            self._login_owner_expires_at = now + timeout
+
+    async def release_login_flow(self, owner: str | None = None) -> None:
+        async with self._login_owner_lock:
+            if owner is None or self._login_owner == owner or self._login_owner is None:
+                self._clear_pending_phone_login_data()
+            self._release_login_owner_sync(owner)
+
+    async def _wait_pending_qr(self, pending: PendingQRLogin, timeout_seconds: float) -> str | None:
+        task = pending.wait_task
+        if not task:
+            return None
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout=timeout_seconds)
+            return None
+        except asyncio.TimeoutError:
+            return "timeout"
+        except asyncio.CancelledError:
+            current = asyncio.current_task()
+            cancelling = int(getattr(current, "cancelling", lambda: 0)()) if current else 0
+            if cancelling:
+                raise
+            # 会话被面板或其他登录流程取消，而不是外层调用者被取消。
+            pending.status = "expired"
+            pending.relogin_required = True
+            pending.error = "扫码登录会话已被新的登录流程取消，请重新生成二维码"
+            return "cancelled"
+
+    async def _delete_session_files(self) -> None:
+        session_base = Path(f"{self._user_session_name}.session")
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            path = Path(f"{session_base}{suffix}")
+            try:
+                if path.exists():
+                    path.unlink()
+            except Exception as exc:
+                logger.warning("删除会话文件失败(%s): %s", path, exc)
+
+    async def _recreate_user_client_locked(self) -> None:
+        old_client = self.user_client
+        try:
+            if old_client.is_connected():
+                await old_client.disconnect()
+        except Exception as exc:
+            logger.warning("断开用户客户端失败: %s", exc)
+        old_session = getattr(old_client, "session", None)
+        if old_session is not None:
+            try:
+                old_session.close()
+            except Exception:
+                pass
+            try:
+                old_session.delete()
+            except Exception as exc:
+                logger.warning("删除 Telethon 会话失败: %s", exc)
+        await self._delete_session_files()
+
+        new_client = TelegramClient(
+            self._user_session_name,
+            self.settings.api_id,
+            self.settings.api_hash,
+        )
+        self.user_client = new_client
+        try:
+            await new_client.connect()
+            self._user_connect_error = None
+        except Exception as exc:
+            self._user_connect_error = str(exc)
+            logger.error("重建用户客户端后连接失败: %s", exc)
+        await self._notify_user_client_hooks(new_client)
+
     async def reset_user_session(self) -> None:
         async with self._user_session_lock:
             self._pending_phone_hash.clear()
+            self._pending_two_factor_phone = None
+            await self._clear_pending_qr()
+            await self._recreate_user_client_locked()
+
+    async def logout_user_session(self) -> None:
+        """调用 Telethon log_out() 后重建用户客户端并重新注册事件监听。"""
+        async with self._user_session_lock:
+            client = self.user_client
+            try:
+                if not client.is_connected():
+                    await client.connect()
+                logged_out = await client.log_out()
+            except Exception as exc:
+                raise RuntimeError(f"退出 Telegram 登录失败：{exc}") from exc
+            if not logged_out:
+                raise RuntimeError("退出 Telegram 登录失败：Telegram 未确认退出")
+            self._clear_pending_phone_login_data()
+            await self._clear_pending_qr()
+            await self._recreate_user_client_locked()
+            try:
+                still_authorized = await self.user_client.is_user_authorized()
+            except Exception as exc:
+                logger.warning("退出登录后校验授权状态失败: %s", exc)
+                still_authorized = False
+            if still_authorized:
+                raise RuntimeError("退出登录后账号仍处于授权状态，请稍后重试")
+            self._release_login_owner_sync()
+
+    async def cancel_qr_login(self, session_id: str | None = None) -> None:
+        """取消指定或全部待处理的扫码登录会话。"""
+        if session_id:
+            await self._drop_pending_qr(session_id)
+        else:
             await self._clear_pending_qr()
 
-            try:
-                if self.user_client.is_connected():
-                    await self.user_client.disconnect()
-            except Exception as exc:
-                logger.warning("断开用户客户端失败: %s", exc)
-
-            try:
-                self.user_client.session.close()
-            except Exception:
-                pass
-
-            try:
-                self.user_client.session.delete()
-            except Exception as exc:
-                logger.warning("删除 Telethon 会话失败: %s", exc)
-
-            session_base = Path(f"{self._user_session_name}.session")
-            for suffix in ("", "-journal", "-wal", "-shm"):
-                path = Path(f"{session_base}{suffix}")
-                try:
-                    if path.exists():
-                        path.unlink()
-                except Exception as exc:
-                    logger.warning("删除会话文件失败(%s): %s", path, exc)
-
-            # 保留同一个 TelegramClient 实例，重置其 session 存储，避免事件处理器丢失。
-            self.user_client.session = SQLiteSession(self._user_session_name)
-            await self.user_client.connect()
-            self._user_connect_error = None
-
-    async def create_qr_login(self) -> dict[str, Any]:
-        # 每次重新生成二维码都自动重置旧 user 会话，避免手动删除 session 文件。
-        await self.reset_user_session()
+    async def create_qr_login(self, *, login_owner: str = "panel") -> dict[str, Any]:
+        await self.claim_login_flow(login_owner)
         try:
-            qr_login = await self.user_client.qr_login()
-        except Exception as exc:
-            if not self._is_broken_session_storage(exc):
-                raise
+            await self._ensure_not_authorized_for_login()
+            # 每次重新生成二维码都自动重置旧 user 会话，避免手动删除 session 文件。
             await self.reset_user_session()
-            qr_login = await self.user_client.qr_login()
-        session_id = str(uuid.uuid4())
-        pending = PendingQRLogin(
-            session_id=session_id,
-            created_at=datetime.utcnow(),
-            qr_login=qr_login,
-            need_password=False,
-        )
+            try:
+                qr_login = await self.user_client.qr_login()
+            except Exception as exc:
+                if not self._is_broken_session_storage(exc):
+                    raise
+                await self.reset_user_session()
+                qr_login = await self.user_client.qr_login()
+            session_id = str(uuid.uuid4())
+            pending = PendingQRLogin(
+                session_id=session_id,
+                created_at=datetime.utcnow(),
+                qr_login=qr_login,
+                need_password=False,
+                login_owner=login_owner,
+            )
+        except Exception:
+            await self.release_login_flow(login_owner)
+            raise
         self._pending_qr[session_id] = pending
         pending.wait_task = asyncio.create_task(self._watch_qr_login(session_id))
 
@@ -442,16 +657,15 @@ class TelegramManager:
 
         if pending.created_at < datetime.utcnow() - timedelta(minutes=5):
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {"ok": False, "status": "expired", "error": "二维码已过期，请重新生成"}
 
         if pending.status == "pending" and pending.wait_task:
-            try:
-                await asyncio.wait_for(asyncio.shield(pending.wait_task), timeout=timeout_seconds)
-            except asyncio.TimeoutError:
-                pass
+            await self._wait_pending_qr(pending, timeout_seconds)
 
         if pending.status == "authorized":
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {"ok": True, "status": "authorized"}
 
         if pending.status == "pending":
@@ -469,6 +683,7 @@ class TelegramManager:
         if pending.status == "expired":
             error_message = pending.error or "当前登录会话已失效，请重新生成二维码"
             await self._drop_pending_qr(session_id)
+            await self.release_login_flow(pending.login_owner)
             return {
                 "ok": False,
                 "status": "expired",
@@ -477,6 +692,7 @@ class TelegramManager:
             }
 
         await self._drop_pending_qr(session_id)
+        await self.release_login_flow(pending.login_owner)
         return {"ok": False, "status": "failed", "error": pending.error or "扫码登录失败"}
 
     @staticmethod
@@ -519,14 +735,26 @@ class TelegramManager:
         await self.ensure_bot_connected()
         return await self.bot_client.get_entity(normalized)
 
-    async def send_notification(self, message: str) -> None:
+    async def send_notification(self, message: str | BotNotification) -> bool:
         if not self.settings.notify_chat_id:
-            return
-        await self.ensure_bot_connected()
+            logger.warning("未配置 NOTIFY_CHAT_ID，跳过发送通知")
+            return False
+        text = str(message or "").strip()
+        if not text:
+            return False
         try:
-            await self.bot_client.send_message(self.settings.notify_chat_id, message)
+            if isinstance(message, BotNotification):
+                await self._bot_api.send_rich_message(
+                    int(self.settings.notify_chat_id),
+                    message.rich_html,
+                    fallback_html=message.fallback_html,
+                )
+            else:
+                await self._bot_api.send_message(int(self.settings.notify_chat_id), text)
+            return True
         except Exception as exc:
             logger.error("发送通知失败: %s", exc)
+            return False
 
     async def cleanup(self) -> None:
         now = datetime.utcnow()

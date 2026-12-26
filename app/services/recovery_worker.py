@@ -1,13 +1,28 @@
-﻿import asyncio
+import asyncio
 import logging
+from dataclasses import dataclass
 
 from app.config import Settings
 from app.db import Database
 from app.services.channel_service import ChannelService
 from app.services.clone_service import CloneService
+from app.services.notification_messages import (
+    recovery_completed_notice,
+    recovery_failed_notice,
+    recovery_stopped_notice,
+)
+from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
+
+
+@dataclass(slots=True)
+class RecoveryRunResult:
+    processed: bool
+    outcome: str
+    queue_id: int | None = None
+    message: str = ""
 
 
 class RecoveryWorker:
@@ -18,34 +33,48 @@ class RecoveryWorker:
         clone_service: CloneService,
         channel_service: ChannelService,
         settings: Settings,
+        operation_guard: asyncio.Lock | None = None,
     ):
         self.db = db
         self.telegram = telegram
         self.clone_service = clone_service
         self.channel_service = channel_service
         self.settings = settings
+        self._operation_guard = operation_guard or asyncio.Lock()
         # 单实例内全局串行锁：确保恢复任务严格按队列一个一个执行。
         self._run_lock = asyncio.Lock()
 
-    async def _get_channel_title(self, channel_chat_id: int) -> str:
+    async def _get_channel_identity(self, channel_chat_id: int) -> tuple[str, str]:
         row = await self.db.get_channel(channel_chat_id)
         title = str((row or {}).get("title") or "").strip()
+        username = str((row or {}).get("username") or "").strip().lstrip("@")
         if title:
-            return title
+            return title, username
         try:
             entity = await self.telegram.bot_client.get_entity(channel_chat_id)
-            return str(getattr(entity, "title", channel_chat_id))
+            return (
+                str(getattr(entity, "title", channel_chat_id)),
+                extract_public_username(entity) or username,
+            )
         except Exception:
-            return str(channel_chat_id)
+            return str(channel_chat_id), username
 
     async def run_once(self, queue_id: int | None = None) -> bool:
+        result = await self.run_once_detailed(queue_id)
+        return result.processed
+
+    async def run_once_detailed(self, queue_id: int | None = None) -> RecoveryRunResult:
+        async with self._operation_guard:
+            return await self._run_once_with_lock(queue_id)
+
+    async def _run_once_with_lock(self, queue_id: int | None = None) -> RecoveryRunResult:
         async with self._run_lock:
             if queue_id is None:
                 job = await self.db.claim_next_recovery()
             else:
                 job = await self.db.claim_recovery_by_id(queue_id)
             if not job:
-                return False
+                return RecoveryRunResult(False, "none", queue_id, "没有可处理的恢复任务")
 
             queue_id = int(job["id"])
             source_group: dict | None = None
@@ -99,8 +128,8 @@ class RecoveryWorker:
                         new_channel_id,
                     )
 
-                old_channel_title = await self._get_channel_title(old_channel_id)
-                new_channel_title = await self._get_channel_title(new_channel_id)
+                old_channel_title, old_channel_username = await self._get_channel_identity(old_channel_id)
+                new_channel_title, new_channel_username = await self._get_channel_identity(new_channel_id)
 
                 async def check_should_stop() -> bool:
                     return await self.db.is_recovery_stop_requested(queue_id)
@@ -122,23 +151,35 @@ class RecoveryWorker:
                 resumed_from = int(clone_stats.get("started_min_id") or start_message_id)
 
                 summary = (
-                    f"恢复完成, cloned={clone_stats['cloned']}, "
-                    f"total={clone_stats['total']}, skipped={clone_stats['skipped']}, "
-                    f"resumed_from={resumed_from}"
+                    f"恢复完成：共 {clone_stats['total']} 条，成功 {clone_stats['cloned']} 条，"
+                    f"跳过 {clone_stats['skipped']} 条，起始消息 #{resumed_from}"
                 )
+                last_cloned_message_id = int(clone_stats.get("last_cloned_message_id") or start_message_id)
                 await self.db.mark_recovery_done(
                     queue_id=queue_id,
                     new_channel_chat_id=new_channel_id,
                     summary=summary,
-                    last_cloned_message_id=int(clone_stats.get("last_cloned_message_id") or start_message_id),
+                    last_cloned_message_id=last_cloned_message_id,
                 )
                 await self.telegram.send_notification(
-                    f"✅ 频道恢复完成\n"
-                    f"任务组: {source_title} (id={source_group_id})\n"
-                    f"话题: {topic_title} (topic_id={topic_id})\n"
-                    f"旧频道: {old_channel_title} ({old_channel_id})\n"
-                    f"新频道: {new_channel_title} ({new_channel_id})\n"
-                    f"克隆统计: {summary}"
+                    recovery_completed_notice(
+                        queue_id=queue_id,
+                        source_title=source_title,
+                        source_group_id=source_group_id,
+                        source_chat_id=source_group.get("chat_id"),
+                        source_username=source_group.get("username"),
+                        topic_title=topic_title,
+                        topic_id=topic_id,
+                        old_channel_title=old_channel_title,
+                        old_channel_id=old_channel_id,
+                        old_channel_username=old_channel_username,
+                        new_channel_title=new_channel_title,
+                        new_channel_id=new_channel_id,
+                        new_channel_username=new_channel_username,
+                        clone_stats=clone_stats,
+                        resumed_from=resumed_from,
+                        last_message_id=last_cloned_message_id,
+                    )
                 )
 
                 # 恢复成功后自动清理：封禁记录与已完成队列项。
@@ -148,7 +189,7 @@ class RecoveryWorker:
                     channel_chat_id=old_channel_id,
                 )
                 await self.db.delete_recovery_task(queue_id)
-                return True
+                return RecoveryRunResult(True, "done", queue_id, "恢复任务已完成")
 
             except Exception as exc:
                 error_text = str(exc)
@@ -157,18 +198,37 @@ class RecoveryWorker:
                     last_id = int((row or {}).get("last_cloned_message_id") or 0)
                     source_title = str((source_group or {}).get("title") or job["source_group_id"])
                     topic_title = str((topic or {}).get("title") or job["topic_id"])
+                    old_channel_id = int(job["old_channel_chat_id"])
+                    old_channel_title = (row or {}).get("old_channel_title") or str(old_channel_id)
+                    old_channel_username = (row or {}).get("old_channel_username")
+                    new_channel_id = (row or {}).get("new_channel_chat_id")
+                    new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
+                    new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
                     await self.db.mark_recovery_stopped(
                         queue_id=queue_id,
                         summary=error_text or "任务已手动停止",
                         last_cloned_message_id=last_id,
                     )
                     await self.telegram.send_notification(
-                        f"⏹️ 频道恢复任务已停止\nqueue_id={queue_id}\n"
-                        f"任务组: {source_title} (id={job['source_group_id']})\n"
-                        f"话题: {topic_title} (topic_id={job['topic_id']})\n"
-                        f"checkpoint={last_id}"
+                        recovery_stopped_notice(
+                            queue_id=queue_id,
+                            source_title=source_title,
+                            source_group_id=job["source_group_id"],
+                            source_chat_id=(source_group or {}).get("chat_id"),
+                            source_username=(source_group or {}).get("username"),
+                            topic_title=topic_title,
+                            topic_id=job["topic_id"],
+                            checkpoint=last_id,
+                            reason=error_text,
+                            old_channel_title=old_channel_title,
+                            old_channel_id=old_channel_id,
+                            old_channel_username=old_channel_username,
+                            new_channel_title=new_channel_title,
+                            new_channel_id=new_channel_id,
+                            new_channel_username=new_channel_username,
+                        )
                     )
-                    return True
+                    return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
 
                 if "没有可用备用频道" in error_text:
                     await self.db.mark_recovery_waiting_standby(
@@ -181,7 +241,12 @@ class RecoveryWorker:
                         job["source_group_id"],
                         job["topic_id"],
                     )
-                    return False
+                    return RecoveryRunResult(
+                        False,
+                        "waiting_standby",
+                        queue_id,
+                        "没有可用备用频道，任务进入等待状态",
+                    )
 
                 logger.exception("恢复任务失败(queue_id=%s): %s", queue_id, exc)
                 source_title = str((source_group or {}).get("title") or job["source_group_id"])
@@ -192,10 +257,49 @@ class RecoveryWorker:
                     error_text=error_text,
                     max_retry=self.settings.recovery_max_retry,
                 )
-                await self.telegram.send_notification(
-                    f"❌ 频道恢复失败\nqueue_id={queue_id}\n"
-                    f"任务组: {source_title} (id={job['source_group_id']})\n"
-                    f"话题: {topic_title} (topic_id={job['topic_id']})\n"
-                    f"错误: {error_text[:300]}"
+                attempt = int(job.get("retry_count", 0)) + 1
+                max_retry = int(self.settings.recovery_max_retry)
+                is_final_failure = attempt >= max_retry
+                if attempt < max_retry:
+                    logger.warning(
+                        "恢复任务失败，将自动重试(queue_id=%s, attempt=%s/%s): %s",
+                        queue_id,
+                        attempt,
+                        max_retry,
+                        error_text,
+                    )
+                else:
+                    row = await self.db.get_recovery_by_id(queue_id)
+                    old_channel_id = int(job["old_channel_chat_id"])
+                    old_channel_title = (row or {}).get("old_channel_title") or str(old_channel_id)
+                    old_channel_username = (row or {}).get("old_channel_username")
+                    new_channel_id = (row or {}).get("new_channel_chat_id")
+                    new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
+                    new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
+                    await self.telegram.send_notification(
+                        recovery_failed_notice(
+                            queue_id=queue_id,
+                            source_title=source_title,
+                            source_group_id=job["source_group_id"],
+                            source_chat_id=(source_group or {}).get("chat_id"),
+                            source_username=(source_group or {}).get("username"),
+                            topic_title=topic_title,
+                            topic_id=job["topic_id"],
+                            error_text=error_text,
+                            retry_count=attempt,
+                            max_retry=max_retry,
+                            old_channel_title=old_channel_title,
+                            old_channel_id=old_channel_id,
+                            old_channel_username=old_channel_username,
+                            new_channel_title=new_channel_title,
+                            new_channel_id=new_channel_id,
+                            new_channel_username=new_channel_username,
+                        )
+                    )
+                outcome = "failed_final" if is_final_failure else "failed_retry"
+                message = (
+                    f"恢复任务失败，已达最大重试次数（{attempt}/{max_retry}）"
+                    if is_final_failure
+                    else f"恢复任务失败，将自动重试（{attempt}/{max_retry}）"
                 )
-                return True
+                return RecoveryRunResult(True, outcome, queue_id, message)

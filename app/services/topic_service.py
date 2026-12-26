@@ -10,6 +10,7 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.db import Database
+from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
 
@@ -114,7 +115,13 @@ class TopicService:
 
         chat_id = int(get_peer_id(entity))
         title = entity.title or str(chat_id)
-        return await self.db.add_or_update_source_group(chat_id=chat_id, title=title)
+        username = extract_public_username(entity)
+        return await self.db.add_or_update_source_group(
+            chat_id=chat_id,
+            title=title,
+            username=username or None,
+            username_checked=True,
+        )
 
     async def sync_topics(self, source_group_id: int) -> list[dict[str, Any]]:
         source_group = await self.db.get_source_group_by_id(source_group_id)
@@ -122,6 +129,13 @@ class TopicService:
             raise ValueError("任务组不存在")
 
         source_chat_id = int(source_group["chat_id"])
+        try:
+            source_entity = await self.telegram.resolve_chat(source_chat_id, prefer_user=True)
+            source_username = extract_public_username(source_entity)
+            await self.db.set_source_group_username(source_group_id, source_username or None)
+            source_group["username"] = source_username or None
+        except Exception:
+            pass
         client = self.telegram.user_client
 
         topic_map: dict[int, dict[str, Any]] = {}

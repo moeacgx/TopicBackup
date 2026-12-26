@@ -9,17 +9,23 @@
 <body class="login-page">
   <main class="login-wrap">
     <section class="login-card">
-      <p class="brand-kicker">Telegram Auto Clone</p>
+      <p class="brand-kicker">TopicBackup</p>
       <h1>后台访问验证</h1>
       <p class="login-desc">请输入后台密码后进入管理台。</p>
 
       <form id="panel-login-form" class="login-form" autocomplete="off">
         <label for="panel-password">后台密码</label>
-        <input id="panel-password" type="password" placeholder="请输入后台密码" required />
+        <input
+          id="panel-password"
+          type="password"
+          autocomplete="current-password"
+          placeholder="请输入后台密码"
+          required
+        />
         <button id="panel-login-btn" type="submit">进入后台</button>
       </form>
 
-      <p id="login-status" class="hint"></p>
+      <p id="login-status" class="hint login-status" role="status" aria-live="polite"></p>
     </section>
   </main>
   <script src="/static/login.js?v={{ asset_version }}"></script>

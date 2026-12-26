@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -28,6 +28,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     chat_id INTEGER NOT NULL UNIQUE,
                     title TEXT NOT NULL,
+                    username TEXT,
                     enabled INTEGER NOT NULL DEFAULT 1,
                     md5_mutation_override INTEGER,
                     created_at TEXT NOT NULL,
@@ -52,6 +53,7 @@ class Database:
                     id INTEGER PRIMARY KEY AUTOINCREMENT,
                     chat_id INTEGER NOT NULL UNIQUE,
                     title TEXT NOT NULL,
+                    username TEXT,
                     is_standby INTEGER NOT NULL DEFAULT 0,
                     in_use INTEGER NOT NULL DEFAULT 0,
                     consumed_at TEXT,
@@ -99,6 +101,8 @@ class Database:
                 """
             )
             await self._ensure_column(conn, "channels", "admin_check_at", "TEXT")
+            await self._ensure_column(conn, "channels", "username", "TEXT")
+            await self._ensure_column(conn, "source_groups", "username", "TEXT")
             await self._ensure_column(conn, "topics", "avatar_path", "TEXT")
             await self._ensure_column(conn, "topics", "avatar_updated_at", "TEXT")
             await self._ensure_column(conn, "source_groups", "md5_mutation_override", "INTEGER")
@@ -210,17 +214,30 @@ class Database:
         row = await self._fetch_one("SELECT value FROM settings WHERE key=?", (key,))
         return row["value"] if row else None
 
-    async def add_or_update_source_group(self, chat_id: int, title: str) -> dict[str, Any]:
+    async def add_or_update_source_group(
+        self,
+        chat_id: int,
+        title: str,
+        username: str | None = None,
+        *,
+        username_checked: bool = False,
+    ) -> dict[str, Any]:
         now = self._now()
+        username_update = (
+            "username=excluded.username"
+            if username_checked
+            else "username=COALESCE(excluded.username, source_groups.username)"
+        )
         await self._execute(
-            """
-            INSERT INTO source_groups(chat_id, title, enabled, created_at, updated_at)
-            VALUES (?, ?, 1, ?, ?)
+            f"""
+            INSERT INTO source_groups(chat_id, title, username, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, 1, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 title=excluded.title,
+                {username_update},
                 updated_at=excluded.updated_at
             """,
-            (chat_id, title, now, now),
+            (chat_id, title, (username or "").strip().lstrip("@") or None, now, now),
         )
         return await self.get_source_group_by_chat_id(chat_id)
 
@@ -245,6 +262,13 @@ class Database:
         await self._execute(
             "UPDATE source_groups SET enabled=?, updated_at=? WHERE id=?",
             (1 if enabled else 0, self._now(), source_group_id),
+        )
+
+    async def set_source_group_username(self, source_group_id: int, username: str | None) -> None:
+        value = (username or "").strip().lstrip("@") or None
+        await self._execute(
+            "UPDATE source_groups SET username=?, updated_at=? WHERE id=?",
+            (value, self._now(), source_group_id),
         )
 
     async def set_source_group_md5_override(self, source_group_id: int, override: bool | None) -> None:
@@ -475,8 +499,10 @@ class Database:
                 t.enabled AS topic_enabled,
                 s.chat_id AS source_chat_id,
                 s.title AS source_title,
+                s.username AS source_username,
                 s.enabled AS source_enabled,
-                c.title AS channel_title
+                c.title AS channel_title,
+                c.username AS channel_username
             FROM topic_bindings b
             JOIN topics t ON t.source_group_id=b.source_group_id AND t.topic_id=b.topic_id
             JOIN source_groups s ON s.id=b.source_group_id
@@ -549,18 +575,26 @@ class Database:
         in_use: bool = False,
         consumed: bool = False,
         admin_check_at: str | None = None,
+        username: str | None = None,
+        username_checked: bool = False,
     ) -> dict[str, Any]:
         now = self._now()
         consumed_at = now if consumed else None
+        username_update = (
+            "username=excluded.username"
+            if username_checked
+            else "username=COALESCE(excluded.username, channels.username)"
+        )
         await self._execute(
-            """
+            f"""
             INSERT INTO channels(
-                chat_id, title, is_standby, in_use, consumed_at,
+                chat_id, title, username, is_standby, in_use, consumed_at,
                 admin_check_at, last_seen_at, created_at, updated_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(chat_id) DO UPDATE SET
                 title=excluded.title,
+                {username_update},
                 is_standby=excluded.is_standby,
                 in_use=excluded.in_use,
                 admin_check_at=COALESCE(excluded.admin_check_at, channels.admin_check_at),
@@ -570,6 +604,7 @@ class Database:
             (
                 chat_id,
                 title,
+                (username or "").strip().lstrip("@") or None,
                 1 if is_standby else 0,
                 1 if in_use else 0,
                 consumed_at,
@@ -612,18 +647,31 @@ class Database:
             (now, now, chat_id),
         )
 
-    async def mark_channel_last_seen(self, chat_id: int, title: str | None = None) -> None:
+    async def mark_channel_last_seen(
+        self,
+        chat_id: int,
+        title: str | None = None,
+        username: str | None = None,
+        username_checked: bool = False,
+    ) -> None:
         now = self._now()
+        sets = ["last_seen_at=?", "updated_at=?"]
+        params: list[Any] = [now, now]
         if title:
-            await self._execute(
-                "UPDATE channels SET title=?, last_seen_at=?, updated_at=? WHERE chat_id=?",
-                (title, now, now, chat_id),
-            )
-        else:
-            await self._execute(
-                "UPDATE channels SET last_seen_at=?, updated_at=? WHERE chat_id=?",
-                (now, now, chat_id),
-            )
+            sets.append("title=?")
+            params.append(title)
+        normalized_username = (username or "").strip().lstrip("@")
+        if username_checked:
+            sets.append("username=?")
+            params.append(normalized_username or None)
+        elif normalized_username:
+            sets.append("username=?")
+            params.append(normalized_username)
+        params.append(chat_id)
+        await self._execute(
+            f"UPDATE channels SET {', '.join(sets)} WHERE chat_id=?",
+            tuple(params),
+        )
 
     async def add_banned_channel(
         self,
@@ -673,8 +721,10 @@ class Database:
             SELECT
                 b.*,
                 s.title AS source_title,
+                s.username AS source_username,
                 t.title AS topic_title,
-                c.title AS channel_title
+                c.title AS channel_title,
+                c.username AS channel_username
             FROM banned_channels b
             JOIN (
                 SELECT source_group_id, topic_id, channel_chat_id, MAX(id) AS latest_id
@@ -916,9 +966,12 @@ class Database:
             SELECT
                 q.*,
                 s.title AS source_title,
+                s.username AS source_username,
                 t.title AS topic_title,
                 old_c.title AS old_channel_title,
-                new_c.title AS new_channel_title
+                old_c.username AS old_channel_username,
+                new_c.title AS new_channel_title,
+                new_c.username AS new_channel_username
             FROM recovery_queue q
             LEFT JOIN source_groups s ON s.id=q.source_group_id
             LEFT JOIN topics t ON t.source_group_id=q.source_group_id AND t.topic_id=q.topic_id
@@ -931,35 +984,71 @@ class Database:
 
     async def get_recovery_by_id(self, queue_id: int) -> dict[str, Any] | None:
         return await self._fetch_one(
-            "SELECT * FROM recovery_queue WHERE id=?",
+            """
+            SELECT
+                q.*,
+                s.title AS source_title,
+                s.username AS source_username,
+                t.title AS topic_title,
+                old_c.title AS old_channel_title,
+                old_c.username AS old_channel_username,
+                new_c.title AS new_channel_title,
+                new_c.username AS new_channel_username
+            FROM recovery_queue q
+            LEFT JOIN source_groups s ON s.id=q.source_group_id
+            LEFT JOIN topics t ON t.source_group_id=q.source_group_id AND t.topic_id=q.topic_id
+            LEFT JOIN channels old_c ON old_c.chat_id=q.old_channel_chat_id
+            LEFT JOIN channels new_c ON new_c.chat_id=q.new_channel_chat_id
+            WHERE q.id=?
+            """,
             (queue_id,),
         )
 
     async def requeue_recovery_task(self, queue_id: int, restart: bool = False) -> dict[str, Any] | None:
-        row = await self.get_recovery_by_id(queue_id)
-        if not row:
-            return None
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = await conn.execute("SELECT * FROM recovery_queue WHERE id=?", (queue_id,))
+                    row = await cur.fetchone()
+                    await cur.close()
+                    if not row:
+                        await conn.commit()
+                        return None
 
-        status = str(row.get("status") or "")
-        if status == "done":
-            raise RuntimeError(f"任务 #{queue_id} 已完成，不能继续执行")
+                    status = str(row["status"] or "")
+                    if status in {"running", "stopping"}:
+                        raise RuntimeError(
+                            f"任务 #{queue_id} 正在执行或停止中，请等待结束后再操作"
+                        )
+                    if status == "done":
+                        raise RuntimeError(f"任务 #{queue_id} 已完成，不能继续执行")
 
-        now = self._now()
-        retry_count = 0 if restart else int(row.get("retry_count") or 0)
-        last_cloned_message_id = 0 if restart else int(row.get("last_cloned_message_id") or 0)
-        action_text = "手动重新执行(从头)" if restart else "手动继续执行(断点)"
-        await self._execute(
-            """
-            UPDATE recovery_queue
-            SET status='pending',
-                retry_count=?,
-                last_cloned_message_id=?,
-                last_error=?,
-                updated_at=?
-            WHERE id=?
-            """,
-            (retry_count, last_cloned_message_id, action_text, now, queue_id),
-        )
+                    now = self._now()
+                    retry_count = 0 if restart else int(row["retry_count"] or 0)
+                    last_cloned_message_id = 0 if restart else int(row["last_cloned_message_id"] or 0)
+                    action_text = "手动重新执行(从头)" if restart else "手动继续执行(断点)"
+                    update_cur = await conn.execute(
+                        """
+                        UPDATE recovery_queue
+                        SET status='pending',
+                            retry_count=?,
+                            last_cloned_message_id=?,
+                            last_error=?,
+                            updated_at=?
+                        WHERE id=? AND status NOT IN ('running','stopping')
+                        """,
+                        (retry_count, last_cloned_message_id, action_text, now, queue_id),
+                    )
+                    changed = int(update_cur.rowcount or 0)
+                    await update_cur.close()
+                    if changed == 0:
+                        raise RuntimeError(f"任务 #{queue_id} 状态已变化，请刷新后重试")
+                    await conn.commit()
+                except Exception:
+                    await conn.rollback()
+                    raise
         return await self.get_recovery_by_id(queue_id)
 
     async def stop_recovery_task(self, queue_id: int) -> dict[str, Any] | None:
@@ -1063,7 +1152,7 @@ class Database:
                     """
                     UPDATE recovery_queue
                     SET status='pending',
-                        last_error='手动重置运行中任务为 pending',
+                        last_error='手动重置运行中任务为待执行',
                         updated_at=?
                     WHERE status IN ('running','stopping')
                     """,

@@ -5,6 +5,7 @@ from telethon import events
 from app.db import Database
 from app.services.clone_service import CloneService
 from app.services.monitor_service import is_channel_unavailable_error
+from app.services.notification_messages import channel_invalid_notice
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -17,23 +18,49 @@ class ListenerService:
         self.clone_service = clone_service
         self._registered = False
         self._handler_ref = None
+        self._handler_client = None
+        self._recreate_hook = self._on_user_client_recreated
+
+    def _attach_to_client(self, client) -> None:
+        if (
+            self._handler_ref is not None
+            and self._handler_client is not None
+            and self._handler_client is not client
+        ):
+            try:
+                self._handler_client.remove_event_handler(self._handler_ref)
+            except Exception:
+                pass
+
+        async def _handler(event):
+            await self.on_new_message(event)
+
+        client.add_event_handler(_handler, events.NewMessage())
+        self._handler_ref = _handler
+        self._handler_client = client
+
+    def _on_user_client_recreated(self, client) -> None:
+        if self._registered:
+            self._attach_to_client(client)
 
     async def start(self) -> None:
         if self._registered:
             return
-
-        @self.telegram.user_client.on(events.NewMessage())
-        async def _handler(event):
-            await self.on_new_message(event)
-
-        self._handler_ref = _handler
+        self._attach_to_client(self.telegram.user_client)
+        self.telegram.add_user_client_hook(self._recreate_hook)
         self._registered = True
 
     async def stop(self) -> None:
         if not self._registered:
             return
-        if self._handler_ref is not None:
-            self.telegram.user_client.remove_event_handler(self._handler_ref)
+        if self._handler_ref is not None and self._handler_client is not None:
+            try:
+                self._handler_client.remove_event_handler(self._handler_ref)
+            except Exception:
+                pass
+        self.telegram.remove_user_client_hook(self._recreate_hook)
+        self._handler_ref = None
+        self._handler_client = None
         self._registered = False
 
     async def on_new_message(self, event) -> None:
@@ -105,11 +132,19 @@ class ListenerService:
                 channel_row = await self.db.get_channel(int(binding["channel_chat_id"]))
                 channel_title = str((channel_row or {}).get("title") or binding["channel_chat_id"])
                 await self.telegram.send_notification(
-                    f"⚠️ 实时克隆发现频道失效\n"
-                    f"任务组: {source_group.get('title', source_group_id)} (id={source_group_id})\n"
-                    f"话题: {topic.get('title', topic_id)} (topic_id={topic_id})\n"
-                    f"旧频道: {channel_title} ({binding['channel_chat_id']})\n"
-                    f"已进入恢复队列 #{queue_id}"
+                    channel_invalid_notice(
+                        trigger="实时克隆",
+                        source_title=source_group.get("title", source_group_id),
+                        source_group_id=source_group_id,
+                        source_chat_id=source_group.get("chat_id"),
+                        source_username=source_group.get("username"),
+                        topic_title=topic.get("title", topic_id),
+                        topic_id=topic_id,
+                        channel_title=channel_title,
+                        channel_chat_id=binding["channel_chat_id"],
+                        channel_username=(channel_row or {}).get("username"),
+                        queue_id=queue_id,
+                    )
                 )
 
         except Exception as exc:

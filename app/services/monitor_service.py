@@ -1,8 +1,9 @@
-﻿import logging
+import logging
 from telethon import errors as tg_errors
 
 from app.db import Database
 from app.services.channel_service import ChannelService
+from app.services.notification_messages import channel_invalid_notice
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -104,11 +105,19 @@ class MonitorService:
             topic_title = str(binding.get("topic_title") or f"topic_id={binding['topic_id']}")
             channel_title = str(binding.get("channel_title") or f"频道{binding['channel_chat_id']}")
             await self.telegram.send_notification(
-                f"⚠️ 检测到频道失效\n"
-                f"任务组: {source_title} (id={binding['source_group_id']})\n"
-                f"话题: {topic_title} (topic_id={binding['topic_id']})\n"
-                f"旧频道: {channel_title} ({binding['channel_chat_id']})\n"
-                f"已进入恢复队列 #{queue_id}"
+                channel_invalid_notice(
+                    trigger="定时巡检",
+                    source_title=source_title,
+                    source_group_id=binding["source_group_id"],
+                    source_chat_id=binding.get("source_chat_id"),
+                    source_username=binding.get("source_username"),
+                    topic_title=topic_title,
+                    topic_id=binding["topic_id"],
+                    channel_title=channel_title,
+                    channel_chat_id=binding["channel_chat_id"],
+                    channel_username=binding.get("channel_username"),
+                    queue_id=queue_id,
+                )
             )
             enqueued += 1
             logger.warning(

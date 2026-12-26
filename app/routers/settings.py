@@ -1,14 +1,22 @@
-from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, Field
+import logging
 
-from app.deps import get_state
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, StrictStr
 
-router = APIRouter(prefix="/api/settings", tags=["settings"])
+from app.deps import get_state, require_panel_auth
+
+logger = logging.getLogger(__name__)
+
+router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depends(require_panel_auth)])
 
 
 class CloneSettingsPayload(BaseModel):
     md5_mutation_enabled: bool = False
     download_group_concurrency: int = Field(default=2, ge=1, le=5)
+
+
+class AddBotAdminPayload(BaseModel):
+    user_id: StrictStr
 
 
 @router.get("/clone")
@@ -36,3 +44,39 @@ async def update_clone_settings(payload: CloneSettingsPayload, request: Request)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/bot-admins")
+async def get_bot_admins(request: Request):
+    state = get_state(request)
+    return state.bot_admin_registry.list_admins()
+
+
+@router.post("/bot-admins")
+async def add_bot_admin(payload: AddBotAdminPayload, request: Request):
+    state = get_state(request)
+    try:
+        result = await state.bot_admin_registry.add_admin(payload.user_id)
+        return {"ok": True, **result}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("添加 Bot 管理员失败")
+        raise HTTPException(status_code=400, detail=f"保存 Bot 管理员失败：{exc}") from exc
+
+
+@router.delete("/bot-admins/{user_id}")
+async def remove_bot_admin(user_id: str, request: Request):
+    state = get_state(request)
+    try:
+        result = await state.bot_admin_registry.remove_admin(user_id)
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("删除 Bot 管理员失败")
+        raise HTTPException(status_code=400, detail=f"保存 Bot 管理员失败：{exc}") from exc
+    try:
+        await state.bot_admin_service.revoke_admin_access(int(result["user_id"]))
+    except Exception:
+        logger.exception("清理被移除 Bot 管理员登录状态失败(user_id=%s)", result.get("user_id"))
+    return {"ok": True, **result}

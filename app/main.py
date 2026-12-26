@@ -13,6 +13,8 @@ from app.config import get_settings
 from app.db import Database
 from app.routers import auth, bindings, channels, dashboard, panel_auth, queue, settings, source_groups, topics, update
 from app.services.app_restart_service import AppRestartService
+from app.services.bot_admin_registry import BotAdminRegistry
+from app.services.bot_admin_service import BotAdminService
 from app.services.panel_auth_service import PanelAuthService
 from app.services.channel_service import ChannelService
 from app.services.clone_settings_service import CloneSettingsService
@@ -59,10 +61,36 @@ async def lifespan(app: FastAPI):
     )
     listener_service = ListenerService(db, telegram, clone_service)
     monitor_service = MonitorService(db, telegram, channel_service, settings_obj.monitor_interval_seconds)
-    recovery_worker = RecoveryWorker(db, telegram, clone_service, channel_service, settings_obj)
+    operation_guard = asyncio.Lock()
+    recovery_worker = RecoveryWorker(
+        db,
+        telegram,
+        clone_service,
+        channel_service,
+        settings_obj,
+        operation_guard=operation_guard,
+    )
     restart_service = AppRestartService()
-    update_service = UpdateService(db, settings_obj, telegram, restart_service)
+    update_service = UpdateService(
+        db,
+        settings_obj,
+        telegram,
+        restart_service,
+        operation_guard=operation_guard,
+    )
     panel_auth_service = PanelAuthService(settings_obj)
+    bot_admin_registry = BotAdminRegistry(db, settings_obj)
+    await bot_admin_registry.load()
+    bot_admin_service = BotAdminService(
+        db=db,
+        settings=settings_obj,
+        telegram=telegram,
+        topic_service=topic_service,
+        clone_settings_service=clone_settings_service,
+        recovery_worker=recovery_worker,
+        update_service=update_service,
+        admin_registry=bot_admin_registry,
+    )
 
     app_root = _resolve_app_root()
     templates = Jinja2Templates(directory=str(app_root / "app" / "templates"))
@@ -81,6 +109,8 @@ async def lifespan(app: FastAPI):
     app.state.app_restart_service = restart_service
     app.state.update_service = update_service
     app.state.panel_auth = panel_auth_service
+    app.state.bot_admin_registry = bot_admin_registry
+    app.state.bot_admin_service = bot_admin_service
     app.state.templates = templates
     app.state.asset_version = str(int(time.time()))
 
@@ -89,6 +119,7 @@ async def lifespan(app: FastAPI):
     async def monitor_loop():
         while True:
             try:
+                await clone_service.cleanup_stale_temp_dirs_if_due()
                 await telegram.cleanup()
                 if await telegram.is_bot_authorized():
                     result = await monitor_service.scan_once()
@@ -117,7 +148,10 @@ async def lifespan(app: FastAPI):
     async def bot_updates_loop():
         while True:
             try:
-                result = await bot_channel_sync_service.sync_once(timeout_seconds=20)
+                result = await bot_channel_sync_service.sync_once(
+                    timeout_seconds=20,
+                    admin_service=bot_admin_service,
+                )
                 if result.get("warning"):
                     await asyncio.sleep(5)
                     continue
@@ -133,8 +167,8 @@ async def lifespan(app: FastAPI):
                 if not (await telegram.is_bot_authorized()) or not (await telegram.is_user_authorized()):
                     await asyncio.sleep(2)
                     continue
-                processed = await recovery_worker.run_once()
-                if not processed:
+                result = await recovery_worker.run_once_detailed()
+                if not result.processed:
                     await asyncio.sleep(2)
             except Exception as exc:
                 logger.exception("recovery_loop 异常: %s", exc)
@@ -162,11 +196,12 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await bot_admin_service.stop()
         await listener_service.stop()
         await telegram.stop()
 
 
-app = FastAPI(title="Telegram Auto Clone", lifespan=lifespan)
+app = FastAPI(title="TopicBackup", lifespan=lifespan)
 
 _app_root = _resolve_app_root()
 app.mount("/static", StaticFiles(directory=str(_app_root / "app" / "static")), name="static")

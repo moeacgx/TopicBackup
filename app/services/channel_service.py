@@ -15,6 +15,8 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.db import Database
+from app.services.notification_messages import channel_probe_message
+from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -26,12 +28,20 @@ class ChannelService:
         self.telegram = telegram
 
     async def _is_bot_admin(self, chat_id: int) -> bool:
+        is_admin, _username, _resolved = await self._get_bot_channel_info(chat_id)
+        return is_admin
+
+    async def _get_bot_channel_info(self, chat_id: int) -> tuple[bool, str, bool]:
         try:
             bot_entity = await self.telegram.bot_client.get_entity(chat_id)
             permissions = await self.telegram.bot_client.get_permissions(bot_entity, "me")
-            return bool(permissions and permissions.is_admin)
+            return (
+                bool(permissions and permissions.is_admin),
+                extract_public_username(bot_entity),
+                True,
+            )
         except Exception:
-            return False
+            return False, "", False
 
     async def refresh_standby_channels(self) -> dict[str, Any]:
         if not await self.telegram.is_bot_authorized():
@@ -58,7 +68,7 @@ class ChannelService:
             chat_id = int(channel_row["chat_id"])
             title = str(channel_row.get("title") or chat_id)
             checked_permissions += 1
-            is_admin = await self._is_bot_admin(chat_id)
+            is_admin, username, identity_resolved = await self._get_bot_channel_info(chat_id)
 
             active_bindings = await self.db.get_binding_by_channel(chat_id)
             if not is_admin:
@@ -69,6 +79,8 @@ class ChannelService:
                         is_standby=False,
                         in_use=True,
                         admin_check_at=now_iso,
+                        username=username or None,
+                        username_checked=identity_resolved,
                     )
                 else:
                     await self.db.delete_channel(chat_id)
@@ -81,6 +93,8 @@ class ChannelService:
                 is_standby=not bool(active_bindings),
                 in_use=bool(active_bindings),
                 admin_check_at=now_iso,
+                username=username or None,
+                username_checked=identity_resolved,
             )
 
         return {
@@ -125,6 +139,7 @@ class ChannelService:
 
                 chat_id = int(get_peer_id(entity))
                 title = (getattr(entity, "title", None) or str(chat_id)).strip()
+                username = extract_public_username(entity)
                 if not await self._is_bot_admin(chat_id):
                     raise ValueError("Bot 不是该频道管理员，请先在 Telegram 里设置 Bot 为管理员")
 
@@ -136,6 +151,8 @@ class ChannelService:
                     is_standby=not bool(active_bindings),
                     in_use=bool(active_bindings),
                     admin_check_at=now_iso,
+                    username=username or None,
+                    username_checked=True,
                 )
                 if existed:
                     updated += 1
@@ -442,10 +459,10 @@ class ChannelService:
             raise RuntimeError(self._extract_bot_api_http_error(http_exc)) from http_exc
         except urlerror.URLError as net_exc:
             reason = str(getattr(net_exc, "reason", "") or "").strip()
-            raise RuntimeError(reason or "Bot API 网络请求失败") from net_exc
+            raise RuntimeError(reason or "Bot 接口网络请求失败") from net_exc
         data = json.loads(raw)
         if not data.get("ok"):
-            raise RuntimeError(data.get("description") or f"Bot API {method} 失败")
+            raise RuntimeError(data.get("description") or f"Bot 接口调用失败（{method}）")
         return data.get("result")
 
     async def _delete_probe_message_with_retry(
@@ -526,10 +543,10 @@ class ChannelService:
     async def _probe_bot_send_then_delete(
         self,
         channel_chat_id: int,
-    ) -> tuple[bool, str | None, str | None]:
+    ) -> tuple[bool, str | None, str | None, str | None]:
         for attempt in range(2):
             try:
-                probe_text = f"[AutoClone Probe] {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+                probe_text = channel_probe_message(datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 probe_message = await self._bot_api_request(
                     "sendMessage",
                     {
@@ -542,9 +559,10 @@ class ChannelService:
                 )
                 message_id = int((probe_message or {}).get("message_id") or 0)
                 chat_title = str((((probe_message or {}).get("chat") or {}).get("title") or "")).strip()
+                chat_username = str((((probe_message or {}).get("chat") or {}).get("username") or "")).strip().lstrip("@")
                 await self._delete_probe_message_with_retry(channel_chat_id, message_id)
                 title = chat_title or str(channel_chat_id)
-                return True, title, None
+                return True, title, chat_username or None, None
             except Exception as exc:
                 wait_seconds = self._extract_retry_after_seconds(exc)
                 if attempt == 0 and 0 < wait_seconds <= 15:
@@ -556,18 +574,23 @@ class ChannelService:
                     await asyncio.sleep(wait_seconds + 1)
                     continue
                 if wait_seconds > 0:
-                    return False, None, f"Bot请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
-                return False, None, self._friendly_bot_probe_error(exc)
-        return False, None, "Bot 发送探测消息失败"
+                    return False, None, None, f"Bot 请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
+                return False, None, None, self._friendly_bot_probe_error(exc)
+        return False, None, None, "Bot 发送探测消息失败"
 
     async def check_channel_access(self, channel_chat_id: int) -> tuple[bool, str | None]:
         # 用户要求：以 Bot 实发测试消息+立即删除来判定频道是否可用。
-        bot_ok, bot_title, bot_error = await self._probe_bot_send_then_delete(channel_chat_id)
+        bot_ok, bot_title, bot_username, bot_error = await self._probe_bot_send_then_delete(channel_chat_id)
         if not bot_ok:
             return False, bot_error or "Bot 无法访问目标频道"
 
-        if bot_title:
-            await self.db.mark_channel_last_seen(channel_chat_id, title=bot_title)
+        if bot_title or bot_username:
+            await self.db.mark_channel_last_seen(
+                channel_chat_id,
+                title=bot_title,
+                username=bot_username,
+                username_checked=True,
+            )
         else:
             await self.db.mark_channel_last_seen(channel_chat_id)
 

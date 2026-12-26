@@ -1,14 +1,15 @@
 import logging
 import time
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
+from app.services.telegram_links import extract_public_username
 
-router = APIRouter(prefix="/api/queue", tags=["queue"])
+router = APIRouter(prefix="/api/queue", tags=["queue"], dependencies=[Depends(require_panel_auth)])
 logger = logging.getLogger(__name__)
 
 
@@ -37,8 +38,13 @@ async def list_recovery_queue(request: Request):
 @router.post("/recovery/run-once")
 async def run_recovery_once(request: Request):
     state = get_state(request)
-    processed = await state.recovery_worker.run_once()
-    return {"ok": True, "processed": processed}
+    result = await state.recovery_worker.run_once_detailed()
+    return {
+        "ok": True,
+        "processed": result.processed,
+        "outcome": result.outcome,
+        "message": result.message,
+    }
 
 
 @router.post("/recovery/manual-start")
@@ -71,6 +77,7 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
 
     channel_chat_id = int(get_peer_id(entity))
     channel_title = (getattr(entity, "title", None) or str(channel_chat_id)).strip()
+    channel_username = extract_public_username(entity)
 
     ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)
     if not ok:
@@ -98,6 +105,8 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
         title=str(topic.get("title") or channel_title),
         is_standby=False,
         in_use=True,
+        username=channel_username or None,
+        username_checked=True,
     )
     await state.db.upsert_binding(
         source_group_id=payload.source_group_id,
@@ -111,22 +120,37 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
         reason="从话题工作列表手动触发恢复任务",
     )
 
-    processed = False
+    result_payload: dict[str, object] = {
+        "processed": False,
+        "outcome": "not_run",
+        "message": "已创建恢复任务，等待后台执行",
+    }
     if payload.run_now:
-        processed = await state.recovery_worker.run_once(queue_id=queue_id)
+        result = await state.recovery_worker.run_once_detailed(queue_id=queue_id)
+        result_payload = {
+            "processed": result.processed,
+            "outcome": result.outcome,
+            "message": result.message,
+        }
     return {
         "ok": True,
         "queue_id": queue_id,
-        "processed": processed,
         "profile_applied": profile_applied,
+        **result_payload,
     }
 
 
 @router.post("/recovery/{queue_id}/run-once")
 async def run_recovery_by_id(queue_id: int, request: Request):
     state = get_state(request)
-    processed = await state.recovery_worker.run_once(queue_id=queue_id)
-    return {"ok": True, "processed": processed, "queue_id": queue_id}
+    result = await state.recovery_worker.run_once_detailed(queue_id=queue_id)
+    return {
+        "ok": True,
+        "processed": result.processed,
+        "outcome": result.outcome,
+        "message": result.message,
+        "queue_id": queue_id,
+    }
 
 
 @router.post("/recovery/{queue_id}/continue")
@@ -139,14 +163,23 @@ async def continue_recovery_task(queue_id: int, body: QueueActionRequest, reques
     if task is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {queue_id}")
 
-    processed = False
+    result_payload: dict[str, object] = {
+        "processed": False,
+        "outcome": "not_run",
+        "message": "任务已重新入队，等待后台执行",
+    }
     if body.run_now:
-        processed = await state.recovery_worker.run_once(queue_id=queue_id)
+        result = await state.recovery_worker.run_once_detailed(queue_id=queue_id)
+        result_payload = {
+            "processed": result.processed,
+            "outcome": result.outcome,
+            "message": result.message,
+        }
     return {
         "ok": True,
         "queue_id": queue_id,
         "action": "continue",
-        "processed": processed,
+        **result_payload,
     }
 
 
@@ -160,14 +193,23 @@ async def restart_recovery_task(queue_id: int, body: QueueActionRequest, request
     if task is None:
         raise HTTPException(status_code=404, detail=f"任务不存在: {queue_id}")
 
-    processed = False
+    result_payload: dict[str, object] = {
+        "processed": False,
+        "outcome": "not_run",
+        "message": "任务已重新入队，等待后台执行",
+    }
     if body.run_now:
-        processed = await state.recovery_worker.run_once(queue_id=queue_id)
+        result = await state.recovery_worker.run_once_detailed(queue_id=queue_id)
+        result_payload = {
+            "processed": result.processed,
+            "outcome": result.outcome,
+            "message": result.message,
+        }
     return {
         "ok": True,
         "queue_id": queue_id,
         "action": "restart",
-        "processed": processed,
+        **result_payload,
     }
 
 
