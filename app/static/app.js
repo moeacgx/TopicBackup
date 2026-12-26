@@ -1,37 +1,113 @@
-let currentSourceId = null;
-let currentQrSessionId = null;
-let autoRefreshTimer = null;
-let refreshBusy = false;
-let updateBusy = false;
-let botAdminCount = 0;
-const botAdminUserIds = new Set();
-const selectedStandbyIds = new Set();
-const AUTO_REFRESH_KEY = "auto_refresh_enabled";
-const POLL_INTERVAL_MS = 10000;
+const PAGES = ["备份任务", "备用频道", "恢复队列", "系统设置"];
+const PAGE_ICONS = ["folder", "pool", "refresh", "setting"];
+const GROUP_ICONS = ["folder", "code", "image", "book"];
+const GROUP_COLORS = ["", "violet", "sand", "sky"];
 const MAX_TELEGRAM_USER_ID = 4503599627370495n;
+const ACTIVE_QUEUE_STATUSES = new Set(["pending", "running", "stopping", "waiting_standby"]);
 
+const SVG_PATHS = {
+  box: "M3 8l9 5 9-5-9-5z M3 12l9 5 9-5 M3 16l9 5 9-5",
+  pool: "M4 5h16v5H4z M4 14h16v5H4z M7 8h.1M7 17h.1",
+  refresh: "M20 11a8 8 0 1 0-2 6 M20 4v7h-7",
+  setting: "M4 6h6m5 0h5M4 12h10m5 0h1M4 18h3m5 0h8 M10 4h5v4h-5zM14 10h5v4h-5zM7 16h5v4H7z",
+  right: "M9 5l7 7-7 7",
+  plus: "M12 5v14M5 12h14",
+  search: "M17 10a7 7 0 1 1-14 0 7 7 0 0 1 14 0M15 15l6 6",
+  more: "M5 12h.1M12 12h.1M19 12h.1",
+  plane: "M21 3L3 10l7 3 3 7z M10 13L21 3",
+  arrow: "M3 12h17M15 7l5 5-5 5",
+  book: "M4 4h5q3 0 3 3 0-3 3-3h5v15h-5q-3 0-3 2 0-2-3-2H4z M12 7v13",
+  code: "M8 7l-5 5 5 5M16 7l5 5-5 5M14 4l-4 16",
+  image: "M3 4h18v16H3z M3 16l6-6 6 6 3-3 3 3M16 8h.5",
+  user: "M16 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M4 21q0-7 8-7t8 7",
+  users: "M13 8a4 4 0 1 1-8 0 4 4 0 1 1 8 0M2 20q0-6 7-6t7 6M17 5q5 4 0 7M18 15q4 1 4 5",
+  up: "M12 16V3M7 8l5-5 5 5M4 16v4h16v-4",
+  close: "M6 6l12 12M6 18L18 6",
+  pause: "M8 5v14M16 5v14",
+  play: "M6 4l13 8-13 8z",
+  trash: "M3 6h18M8 6V3h8v3M5 6l1 15h12l1-15M10 10v7M14 10v7",
+  folder: "M3 5h7l2 3h9v12H3z",
+  timer: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M12 8v5l3 1",
+  ok: "M4 12l5 5L20 6",
+};
+
+const PERF_PROFILES = [
+  { key: "saving", name: "节省", values: [1, 1, 1, 1] },
+  { key: "balanced", name: "均衡", values: [2, 2, 1, 4] },
+  { key: "high", name: "高性能", values: [4, 4, 2, 6] },
+  { key: "full", name: "满速", values: [5, 6, 3, 8] },
+];
+const PERF_LIMITS = [
+  { name: "历史下载", unit: "组", max: 5, hint: "一个相册算一组，按原顺序发送。" },
+  { name: "实时重传", unit: "个任务", max: 6, hint: "同时下载并重传的任务数，影响磁盘占用。" },
+  { name: "MD5 改写", unit: "个文件", max: 3, hint: "仅处理开启改写的任务，主要占用内存和处理器。" },
+  { name: "单文件上传", unit: "条连接", max: 8, hint: "每个文件的连接上限，小文件自动减少。" },
+];
+const PERF_CLEANUP_OPTIONS = [1, 6, 12, 24, 48, 72];
 const QUEUE_STATUS_META = {
   pending: { label: "待执行", tone: "info" },
-  running: { label: "执行中", tone: "warn" },
-  stopping: { label: "停止中", tone: "warn" },
-  waiting_standby: { label: "等待备用频道", tone: "muted" },
+  running: { label: "执行中", tone: "warning" },
+  stopping: { label: "停止中", tone: "warning" },
+  waiting_standby: { label: "等待备用频道", tone: "paused" },
   failed: { label: "失败", tone: "error" },
-  stopped: { label: "已停止", tone: "muted" },
+  stopped: { label: "已停止", tone: "paused" },
   done: { label: "已完成", tone: "ok" },
 };
 
-const modalState = {
-  resolve: null,
-  previousFocus: null,
+const state = {
+  page: 0,
+  settingsOpen: 0,
+  sourceGroups: [],
+  topics: [],
+  bindings: [],
+  standby: [],
+  queue: [],
+  banned: [],
+  authStatus: null,
+  updateStatus: null,
+  updateProgress: null,
+  adminData: { admins: [], count: 0 },
+  adminUidInput: "",
+  adminInputError: "",
+  perf: {
+    saved: null,
+    draft: null,
+    tempDir: "",
+    saving: false,
+  },
+  filter: 0,
+  query: "",
+  openedGroupId: null,
+  openedQueueId: null,
+  standbySelected: new Set(),
+  groupModalId: null,
+  topicModal: null,
+  wizard: null,
+  range: null,
+  login: null,
+  updateBusy: false,
 };
 
-function escapeHtml(value) {
+let modalResolver = null;
+let toastTimer = null;
+
+function icon(key, cls = "") {
+  return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${
+    key === "more" ? "3.4" : "1.8"
+  }" stroke-linecap="round" stroke-linejoin="round" class="${esc(cls)}"><path d="${SVG_PATHS[key] || ""}"/></svg>`;
+}
+
+function esc(value) {
   return String(value ?? "")
     .replace(/&/g, "&amp;")
     .replace(/</g, "&lt;")
     .replace(/>/g, "&gt;")
     .replace(/"/g, "&quot;")
     .replace(/'/g, "&#39;");
+}
+
+function errorMessage(error) {
+  return error && error.message ? error.message : String(error || "未知错误");
 }
 
 function formatDateTime(value) {
@@ -45,23 +121,8 @@ function formatDateTime(value) {
   return date.toLocaleString("zh-CN", { hour12: false });
 }
 
-function formatBytes(value) {
-  const bytes = Number(value || 0);
-  if (!Number.isFinite(bytes) || bytes <= 0) {
-    return "0 B";
-  }
-  const units = ["B", "KB", "MB", "GB"];
-  let size = bytes;
-  let index = 0;
-  while (size >= 1024 && index < units.length - 1) {
-    size /= 1024;
-    index += 1;
-  }
-  return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
-}
-
-function statusChip(label, tone = "muted") {
-  return `<span class="status-chip is-${escapeHtml(tone)}">${escapeHtml(label)}</span>`;
+function normalizeVersionText(value) {
+  return String(value || "").trim().replace(/^v/i, "");
 }
 
 async function api(path, options = {}) {
@@ -107,105 +168,31 @@ async function api(path, options = {}) {
   return data;
 }
 
-function setText(id, text) {
-  const el = document.getElementById(id);
-  if (el) {
-    el.textContent = text;
-  }
-}
-
-function updateOverviewCount(id, count) {
-  setText(id, String(count || 0));
-}
-
-function updateStandbySelectedCount() {
-  setText("standby-selected-count", String(selectedStandbyIds.size));
-}
-
-function setRecoveryActionStatus(message, level = "info") {
-  const el = document.getElementById("recovery-action-status");
+function toast(text, type = "info") {
+  const el = document.getElementById("toast");
   if (!el) {
     return;
   }
-  el.textContent = `操作状态：${message}`;
-  el.classList.remove("is-busy", "is-ok", "is-error");
-  if (level === "busy") {
-    el.classList.add("is-busy");
-  } else if (level === "ok") {
-    el.classList.add("is-ok");
-  } else if (level === "error") {
-    el.classList.add("is-error");
+  if (toastTimer) {
+    clearTimeout(toastTimer);
   }
-}
-
-function showToast(message, type = "info", title = "") {
-  const container = document.getElementById("toast-container");
-  if (!container) {
+  el.textContent = String(text || "");
+  el.className = `toast${type && type !== "info" ? ` is-${type}` : ""}`;
+  if (!text) {
     return;
   }
-  while (container.children.length >= 4) {
-    container.firstElementChild.remove();
-  }
-
-  const icons = {
-    success: "✅",
-    error: "❌",
-    warning: "⚠️",
-    info: "ℹ️",
-  };
-  const toast = document.createElement("div");
-  toast.className = `toast is-${type}`;
-  toast.setAttribute("role", type === "error" ? "alert" : "status");
-
-  const icon = document.createElement("span");
-  icon.className = "toast-icon";
-  icon.textContent = icons[type] || icons.info;
-
-  const body = document.createElement("div");
-  body.className = "toast-body";
-  if (title) {
-    const strong = document.createElement("strong");
-    strong.textContent = title;
-    body.appendChild(strong);
-  }
-  const text = document.createElement("p");
-  text.textContent = message;
-  body.appendChild(text);
-
-  const close = document.createElement("button");
-  close.type = "button";
-  close.className = "toast-close";
-  close.setAttribute("aria-label", "关闭提示");
-  close.textContent = "×";
-
-  let timer = null;
-  const remove = () => {
-    if (timer) {
-      clearTimeout(timer);
-    }
-    toast.remove();
-  };
-  close.addEventListener("click", remove);
-
-  toast.appendChild(icon);
-  toast.appendChild(body);
-  toast.appendChild(close);
-  container.appendChild(toast);
-
-  const duration = type === "error" ? 7000 : 4200;
-  timer = setTimeout(remove, duration);
-  toast.addEventListener("mouseenter", () => clearTimeout(timer));
-  toast.addEventListener("mouseleave", () => {
-    timer = setTimeout(remove, 2000);
-  });
+  const duration = type === "error" ? 6000 : 3200;
+  toastTimer = setTimeout(() => {
+    el.textContent = "";
+    el.className = "toast";
+  }, duration);
 }
 
 function showError(error, prefix = "操作失败") {
-  const message = error && error.message ? error.message : String(error || "未知错误");
-  showToast(prefix ? `${prefix}：${message}` : message, "error");
+  toast(`${prefix}：${errorMessage(error)}`, "error");
 }
 
-function setButtonBusy(button, busy, busyText = "处理中...") {
+function setBusy(button, busy, busyText = "处理中...") {
   if (!button) {
     return;
   }
@@ -215,7 +202,7 @@ function setButtonBusy(button, busy, busyText = "处理中...") {
     }
     button.dataset.busy = "1";
     button.dataset.previousDisabled = button.disabled ? "1" : "0";
-    button.dataset.originalText = button.textContent;
+    button.dataset.originalHtml = button.innerHTML;
     button.disabled = true;
     button.textContent = busyText;
     return;
@@ -224,398 +211,789 @@ function setButtonBusy(button, busy, busyText = "处理中...") {
     return;
   }
   button.disabled = button.dataset.previousDisabled === "1";
-  button.textContent = button.dataset.originalText || button.textContent;
+  if (button.dataset.originalHtml !== undefined) {
+    button.innerHTML = button.dataset.originalHtml;
+  }
   delete button.dataset.busy;
+  delete button.dataset.originalHtml;
+  delete button.dataset.previousDisabled;
 }
 
-function initDialog() {
-  const backdrop = document.getElementById("app-modal");
-  const closeBtn = document.getElementById("app-modal-close");
-  const cancelBtn = document.getElementById("app-modal-cancel");
-  const confirmBtn = document.getElementById("app-modal-confirm");
-  if (!backdrop || !closeBtn || !cancelBtn || !confirmBtn) {
+function isEditingField() {
+  const active = document.activeElement;
+  if (!active) {
+    return false;
+  }
+  const tag = String(active.tagName || "").toUpperCase();
+  return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
+}
+
+function setModal({ title, body = "", footer = "" }) {
+  const modal = document.getElementById("modal");
+  if (!modal) {
     return;
   }
-  closeBtn.addEventListener("click", () => closeDialog(false));
-  cancelBtn.addEventListener("click", () => closeDialog(false));
-  confirmBtn.addEventListener("click", () => closeDialog(true));
-  backdrop.addEventListener("click", (event) => {
-    if (event.target === backdrop) {
-      closeDialog(false);
-    }
-  });
-  document.addEventListener("keydown", (event) => {
-    if (backdrop.classList.contains("is-hidden")) {
-      return;
-    }
-    if (event.key === "Escape") {
-      event.preventDefault();
-      closeDialog(false);
-    }
-  });
+  modal.innerHTML = `
+    <div class="top between">
+      <h2 id="modal-heading">${esc(title)}</h2>
+      <button type="button" class="icon" data-action="modal-close" aria-label="关闭">${icon("close")}</button>
+    </div>
+    <div class="stage">${body}<p class="error" id="modal-error" role="alert"></p></div>
+    ${footer ? `<div class="bottom">${footer}</div>` : ""}
+  `;
+  if (!modal.open) {
+    modal.showModal();
+  }
+  modal.scrollTop = 0;
 }
 
-function openDialog(options = {}) {
-  const {
-    title = "提示",
-    message = "",
-    details = [],
-    confirmText = "确定",
-    cancelText = "取消",
-    tone = "primary",
-    kicker = "操作确认",
-    showCancel = true,
-  } = options;
-  const backdrop = document.getElementById("app-modal");
-  const titleEl = document.getElementById("app-modal-title");
-  const kickerEl = document.getElementById("app-modal-kicker");
-  const bodyEl = document.getElementById("app-modal-body");
-  const confirmBtn = document.getElementById("app-modal-confirm");
-  const cancelBtn = document.getElementById("app-modal-cancel");
-  if (!backdrop || !titleEl || !kickerEl || !bodyEl || !confirmBtn || !cancelBtn) {
-    return Promise.resolve(false);
+function setModalError(message) {
+  const el = document.getElementById("modal-error");
+  if (el) {
+    el.textContent = message || "";
   }
+}
 
-  if (modalState.resolve) {
-    modalState.resolve(false);
-    modalState.resolve = null;
+function closeModal() {
+  const modal = document.getElementById("modal");
+  if (!modal || !modal.open) {
+    return;
   }
+  modal.close();
+}
 
-  titleEl.textContent = title;
-  kickerEl.textContent = kicker;
-  bodyEl.innerHTML = "";
-  if (message) {
-    const p = document.createElement("p");
-    p.className = "modal-message";
-    p.textContent = message;
-    bodyEl.appendChild(p);
+function modalDismiss() {
+  if (modalResolver) {
+    resolveModal(false);
+    return;
   }
-  if (details && details.length > 0) {
-    const ul = document.createElement("ul");
-    ul.className = "modal-details";
-    for (const item of details) {
-      const li = document.createElement("li");
-      li.textContent = String(item);
-      ul.appendChild(li);
-    }
-    bodyEl.appendChild(ul);
+  closeModal();
+}
+
+function resolveModal(result) {
+  const resolver = modalResolver;
+  modalResolver = null;
+  closeModal();
+  if (resolver) {
+    resolver(Boolean(result));
   }
+}
 
-  confirmBtn.textContent = confirmText;
-  confirmBtn.className = tone === "danger" ? "btn-danger" : "";
-  cancelBtn.textContent = cancelText;
-  cancelBtn.classList.toggle("is-hidden", !showCancel);
-
-  modalState.previousFocus = document.activeElement;
-  backdrop.classList.remove("is-hidden");
-  document.body.classList.add("modal-open");
-  if (showCancel && tone === "danger") {
-    cancelBtn.focus();
-  } else {
-    confirmBtn.focus();
-  }
-
+function askConfirm({
+  title,
+  message = "",
+  details = [],
+  confirmText = "确认",
+  cancelText = "取消",
+  tone = "primary",
+}) {
+  const detailHtml = details.length
+    ? `<ul class="modal-details">${details.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
+    : "";
+  const body = `${message ? `<p style="margin:0 0 8px">${esc(message)}</p>` : ""}${detailHtml}`;
+  const confirmClass = tone === "danger" ? "danger" : "primary";
+  const footer = `<button type="button" class="outline" data-action="modal-cancel">${esc(cancelText)}</button><button type="button" class="${confirmClass}" data-action="modal-confirm">${esc(confirmText)}</button>`;
+  setModal({ title, body, footer });
   return new Promise((resolve) => {
-    modalState.resolve = resolve;
+    modalResolver = resolve;
   });
 }
 
-function closeDialog(result) {
-  const backdrop = document.getElementById("app-modal");
-  if (!backdrop || backdrop.classList.contains("is-hidden")) {
+function showInfo({ title, message = "", details = [], confirmText = "知道了" }) {
+  const detailHtml = details.length
+    ? `<ul class="modal-details">${details.map((item) => `<li>${esc(item)}</li>`).join("")}</ul>`
+    : "";
+  const body = `${message ? `<p style="margin:0 0 8px">${esc(message)}</p>` : ""}${detailHtml}`;
+  const footer = `<button type="button" class="primary" data-action="modal-confirm">${esc(confirmText)}</button>`;
+  setModal({ title, body, footer });
+  return new Promise((resolve) => {
+    modalResolver = resolve;
+  });
+}
+
+/* ---------- 数据加载 ---------- */
+
+function perfFromApi(data) {
+  const values = (data && data.values) || {};
+  const baseKey = String((data && data.base_profile) || "balanced");
+  let level = PERF_PROFILES.findIndex((item) => item.key === baseKey);
+  if (level < 0) {
+    level = 1;
+  }
+  return {
+    level,
+    values: [
+      Number(values.history_download ?? 2),
+      Number(values.realtime_retransfer ?? 2),
+      Number(values.md5_mutation ?? 1),
+      Number(values.upload_connections ?? 4),
+    ],
+    cleanup: Number((data && data.cleanup_hours) ?? 24),
+    md5: !!(data && data.md5_mutation_enabled),
+  };
+}
+
+function clonePerf(config) {
+  return {
+    level: config.level,
+    values: [...config.values],
+    cleanup: config.cleanup,
+    md5: !!config.md5,
+  };
+}
+
+function perfDirty() {
+  if (!state.perf.saved || !state.perf.draft) {
+    return false;
+  }
+  return JSON.stringify(state.perf.saved) !== JSON.stringify(state.perf.draft);
+}
+
+function applyPerfFromApi(data, force = false) {
+  const saved = perfFromApi(data);
+  const wasDirty = state.perf.saved && state.perf.draft ? perfDirty() : false;
+  state.perf.saved = saved;
+  state.perf.tempDir = String((data && data.download_temp_dir) || "");
+  if (force || !state.perf.draft || !wasDirty) {
+    state.perf.draft = clonePerf(saved);
+  }
+}
+
+async function loadAll() {
+  const specs = [
+    ["sourceGroups", "/api/source-groups"],
+    ["topics", "/api/topics"],
+    ["bindings", "/api/bindings"],
+    ["standby", "/api/channels/standby"],
+    ["queue", "/api/queue/recovery"],
+    ["banned", "/api/channels/banned"],
+    ["authStatus", "/api/auth/status"],
+    ["adminData", "/api/settings/bot-admins"],
+    ["updateStatus", "/api/update/status"],
+  ];
+  const results = await Promise.allSettled(specs.map(([, url]) => api(url)));
+  let firstError = null;
+  results.forEach((result, index) => {
+    const key = specs[index][0];
+    if (result.status === "fulfilled") {
+      state[key] = result.value;
+    } else if (!firstError) {
+      firstError = result.reason;
+    }
+  });
+  try {
+    const perfData = await api("/api/settings/performance");
+    applyPerfFromApi(perfData, false);
+  } catch (error) {
+    if (!firstError) {
+      firstError = error;
+    }
+  }
+
+  for (const key of ["sourceGroups", "topics", "bindings", "standby", "queue", "banned"]) {
+    if (!Array.isArray(state[key])) {
+      state[key] = [];
+    }
+  }
+  if (!state.adminData || !Array.isArray(state.adminData.admins)) {
+    state.adminData = { admins: [], count: 0 };
+  }
+  const validStandbyIds = new Set(state.standby.map((item) => Number(item.chat_id)));
+  for (const id of Array.from(state.standbySelected)) {
+    if (!validStandbyIds.has(id)) {
+      state.standbySelected.delete(id);
+    }
+  }
+  if (
+    state.updateStatus &&
+    !state.updateBusy &&
+    state.updateStatus.progress
+  ) {
+    state.updateProgress = state.updateStatus.progress;
+  }
+  return firstError;
+}
+
+async function reloadAndRender() {
+  const error = await loadAll();
+  if (error) {
+    showError(error, "刷新数据失败");
+  }
+  render();
+}
+
+/* ---------- 通用展示辅助 ---------- */
+
+function findGroup(groupId) {
+  return state.sourceGroups.find((item) => Number(item.id) === Number(groupId)) || null;
+}
+
+function findTopic(groupId, topicId) {
+  return (
+    state.topics.find(
+      (item) =>
+        Number(item.source_group_id) === Number(groupId) &&
+        Number(item.topic_id) === Number(topicId)
+    ) || null
+  );
+}
+
+function getBinding(groupId, topicId) {
+  return (
+    state.bindings.find(
+      (item) =>
+        Number(item.source_group_id) === Number(groupId) &&
+        Number(item.topic_id) === Number(topicId) &&
+        Number(item.active) === 1
+    ) || null
+  );
+}
+
+function topicsForGroup(groupId) {
+  return state.topics.filter((item) => Number(item.source_group_id) === Number(groupId));
+}
+
+function bindingLabel(binding) {
+  if (!binding) {
+    return "";
+  }
+  return String(binding.channel_title || binding.channel_chat_id || "");
+}
+
+function channelRefLabel(binding) {
+  if (!binding) {
+    return "";
+  }
+  if (binding.channel_title) {
+    return `${binding.channel_title}（${binding.channel_chat_id}）`;
+  }
+  return String(binding.channel_chat_id || "");
+}
+
+function isTelegramConnected() {
+  return !!(
+    state.authStatus &&
+    state.authStatus.user_authorized &&
+    state.authStatus.bot_authorized
+  );
+}
+
+function footerTelegramText() {
+  return isTelegramConnected() ? "Telegram 已连接" : "Telegram 待登录";
+}
+
+function accountText(account) {
+  if (!account) {
+    return "暂无账号信息";
+  }
+  const parts = [];
+  if (account.first_name) {
+    parts.push(String(account.first_name));
+  }
+  if (account.username) {
+    parts.push(`@${account.username}`);
+  }
+  if (account.id) {
+    parts.push(`ID ${account.id}`);
+  }
+  return parts.length ? parts.join(" · ") : "暂无账号信息";
+}
+
+function statusTextClass(ok, error = "") {
+  if (ok) {
+    return "status";
+  }
+  return error ? "status error" : "status paused";
+}
+
+function recoveryRangeLabel(job) {
+  const mode = String((job && job.range_mode) || "auto");
+  const start = Math.max(0, Number((job && job.range_start) || 0));
+  const rawEnd = job ? job.range_end : null;
+  const end =
+    rawEnd === null || rawEnd === undefined || rawEnd === "" || Number(rawEnd) === 0
+      ? null
+      : Number(rawEnd);
+  if (mode === "auto" || end === null) {
+    return "自动恢复（从断点至最新消息）";
+  }
+  const startLabel = start === 0 ? "最早消息" : `#${start}`;
+  if (mode === "all") {
+    return `${startLabel} 至 #${end}（全部历史）`;
+  }
+  if (mode === "range") {
+    return `${startLabel} 至 #${end}`;
+  }
+  return `${startLabel} 至 #${end}（创建时最新）`;
+}
+
+function queueStatusMeta(status) {
+  return QUEUE_STATUS_META[status] || { label: status || "未知状态", tone: "paused" };
+}
+
+/* ---------- 顶部栏、页脚与页面渲染 ---------- */
+
+function renderBar() {
+  const bar = document.getElementById("bar");
+  if (!bar) {
     return;
   }
-  backdrop.classList.add("is-hidden");
-  document.body.classList.remove("modal-open");
-  const resolve = modalState.resolve;
-  modalState.resolve = null;
-  if (modalState.previousFocus && typeof modalState.previousFocus.focus === "function") {
-    modalState.previousFocus.focus();
-  }
-  modalState.previousFocus = null;
-  if (resolve) {
-    resolve(Boolean(result));
-  }
-}
-
-function askConfirm(title, message, details = [], confirmText = "确认", tone = "danger") {
-  return openDialog({
-    title,
-    message,
-    details,
-    confirmText,
-    cancelText: "取消",
-    tone,
-    kicker: "操作确认",
-    showCancel: true,
-  });
-}
-
-function showInfo(title, message, details = [], confirmText = "知道了") {
-  return openDialog({
-    title,
-    message,
-    details,
-    confirmText,
-    tone: "primary",
-    kicker: "处理结果",
-    showCancel: false,
-  });
-}
-
-function requireText(value, message, input) {
-  if (String(value || "").trim()) {
-    return true;
-  }
-  showToast(message, "warning");
-  if (input && typeof input.focus === "function") {
-    input.focus();
-  }
-  return false;
-}
-
-function renderAuthCard(label, authorized, account, error) {
-  let tone = "muted";
-  let statusText = "未登录";
-  if (authorized) {
-    tone = "ok";
-    statusText = "已登录";
-  } else if (error) {
-    tone = "error";
-    statusText = "异常";
-  }
-  const accountParts = [];
-  if (account && account.first_name) {
-    accountParts.push(account.first_name);
-  }
-  if (account && account.username) {
-    accountParts.push(`@${account.username}`);
-  }
-  if (account && account.id) {
-    accountParts.push(`ID ${account.id}`);
-  }
-  const meta = accountParts.length > 0 ? accountParts.map(escapeHtml).join(" · ") : "暂无账号信息";
-  const errorHtml = error ? `<p class="status-card-error">${escapeHtml(error)}</p>` : "";
-  return `
-    <article class="status-card is-${tone}">
-      <div class="status-card-head">
-        <span class="status-card-title">${escapeHtml(label)}</span>
-        ${statusChip(statusText, tone)}
-      </div>
-      <p class="status-card-meta">${meta}</p>
-      ${errorHtml}
-    </article>
+  const queueCount = state.queue.length;
+  const connected = isTelegramConnected();
+  bar.innerHTML = `
+    <button type="button" class="brand" data-action="nav" data-page="0"><span class="logo">${icon("box")}</span>TopicBackup</button>
+    <nav class="nav" aria-label="后台导航">
+      ${PAGES.map((label, index) => {
+        const badge =
+          index === 2 && queueCount > 0
+            ? `<span class="number">${esc(queueCount)}</span>`
+            : "";
+        return `<button type="button" class="${index === state.page ? "on" : ""}" data-action="nav" data-page="${index}" ${
+          index === state.page ? 'aria-current="page"' : ""
+        }>${icon(PAGE_ICONS[index])}${esc(label)}${badge}</button>`;
+      }).join("")}
+    </nav>
+    <button type="button" class="profile${connected ? "" : " offline"}" data-action="open-profile" aria-label="账号菜单">
+      <span>管</span><b>管理员</b>${icon("right", "rot")}
+    </button>
   `;
 }
 
-async function refreshAuthStatus() {
-  const status = await api("/api/auth/status");
-  const container = document.getElementById("auth-status");
-  if (!container) {
-    return;
-  }
-  container.innerHTML =
-    renderAuthCard("用户账号", !!status.user_authorized, status.user, status.user_error) +
-    renderAuthCard("Bot 账号", !!status.bot_authorized, status.bot, status.bot_error);
+function renderFooter() {
+  const version = normalizeVersionText((state.updateStatus && state.updateStatus.current_version) || "") || "-";
+  const connected = isTelegramConnected();
+  return `
+    <footer>
+      <div class="flex">
+        <button type="button" data-action="footer-telegram"><span class="status${connected ? "" : " warning"}">${esc(footerTelegramText())}</span></button>
+        <span>·</span>
+        <button type="button" data-action="footer-version"><span data-footer-version>v${esc(version)}</span></button>
+      </div>
+    </footer>
+  `;
 }
 
-function renderUpdateStatus(status) {
-  setText("app-version", `版本 ${status.current_version || "-"}`);
-  setText("update-current", status.current_version || "-");
-  setText("update-latest", status.latest_tag || "-");
-  setText("update-repository", status.repository || "-");
-  setText("update-asset", status.asset_name || "-");
-  setText("update-published", status.published_at ? formatDateTime(status.published_at) : "-");
-
-  const notesEl = document.getElementById("update-notes");
-  if (notesEl) {
-    notesEl.textContent = (status.notes || "").trim() || "暂无更新日志";
+function render() {
+  renderBar();
+  const pageEl = document.getElementById("page");
+  if (!pageEl) {
+    return;
   }
-
-  const chipEl = document.getElementById("update-status-chip");
-  let chip = { label: "状态未知", tone: "muted" };
-  if (!status.ok) {
-    chip = { label: "检查失败", tone: "error" };
-  } else if (!status.enabled) {
-    chip = { label: "自动更新已关闭", tone: "muted" };
-  } else if (status.restart_requested) {
-    chip = { label: "等待重启", tone: "warn" };
-  } else if (status.has_update && status.can_apply) {
-    chip = { label: "发现新版本", tone: "warn" };
-  } else if (status.has_update) {
-    chip = { label: "有新版本但暂不可更新", tone: "error" };
+  let body = "";
+  if (state.page === 0) {
+    body = renderTasksPage();
+  } else if (state.page === 1) {
+    body = renderStandbyPage();
+  } else if (state.page === 2) {
+    body = renderRecoveryPage();
   } else {
-    chip = { label: "已是最新版本", tone: "ok" };
+    body = renderSettingsPage();
   }
-  if (chipEl) {
-    chipEl.textContent = chip.label;
-    chipEl.className = `status-chip is-${chip.tone}`;
+  pageEl.innerHTML = body + renderFooter();
+  if (state.page === 3) {
+    updatePerformanceView();
+    updateUpdateSummaryDom();
   }
-
-  const messageEl = document.getElementById("update-message");
-  if (messageEl) {
-    const message = status.message || status.blocked_reason || status.error || "";
-    if (message) {
-      messageEl.textContent = message;
-      messageEl.classList.toggle("is-error", !!status.error && !status.ok);
-    } else if (status.has_update) {
-      messageEl.textContent = `当前版本 ${status.current_version || "-"}，可更新到 ${status.latest_tag || "-"}。`;
-      messageEl.classList.remove("is-error");
-    } else {
-      messageEl.textContent = "当前已是最新版本。";
-      messageEl.classList.remove("is-error");
-    }
-  }
-
-  const applyErrorEl = document.getElementById("update-apply-error");
-  if (applyErrorEl) {
-    const applyError = String(status.last_apply_error || "").trim();
-    if (applyError) {
-      applyErrorEl.textContent = `上次更新失败：${applyError}`;
-      applyErrorEl.classList.remove("is-hidden");
-    } else {
-      applyErrorEl.textContent = "";
-      applyErrorEl.classList.add("is-hidden");
-    }
-  }
-
-  renderUpdateProgress(status.progress);
-
-  const confirmBtn = document.getElementById("confirm-update-btn");
-  if (confirmBtn && confirmBtn.dataset.busy !== "1") {
-    confirmBtn.disabled = !status.can_apply || updateBusy || !!status.restart_requested;
-  }
-  const rollbackBtn = document.getElementById("rollback-update-btn");
-  if (rollbackBtn && rollbackBtn.dataset.busy !== "1") {
-    rollbackBtn.disabled = !status.can_rollback || updateBusy || !!status.restart_requested;
-    rollbackBtn.textContent =
-      status.can_rollback && status.rollback_version
-        ? `回退到 ${status.rollback_version}`
-        : "回退到上一版本";
-  }
+  bindPageToggleEvents();
 }
 
-function renderUpdateProgress(progress) {
-  const box = document.getElementById("update-progress");
-  if (!box || !progress) {
-    return;
-  }
-  const stage = String(progress.stage || "idle");
-  const active = !!progress.active;
-  const visible = active || stage === "failed" || stage === "restarting";
-  box.classList.toggle("is-hidden", !visible);
-  box.classList.toggle("is-error", stage === "failed");
-  if (!visible) {
-    return;
-  }
-
-  const stageLabels = {
-    idle: "暂无更新任务",
-    preparing: "准备更新",
-    downloading: "下载更新包",
-    extracting: "解压并校验",
-    installing: "部署新版本",
-    rollback: "回退上一版本",
-    restarting: "重启应用",
-    failed: "更新失败",
-  };
-  const percent = Math.max(0, Math.min(100, Math.round(Number(progress.percent || 0))));
-  setText("update-progress-stage", stageLabels[stage] || "更新状态");
-  const downloaded = Number(progress.downloaded_bytes || 0);
-  const total = Number(progress.total_bytes || 0);
-  const percentText =
-    stage === "downloading" && total > 0
-      ? `${percent}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
-      : `${percent}%`;
-  setText("update-progress-percent", percentText);
-  const fill = document.getElementById("update-progress-fill");
-  if (fill) {
-    fill.style.width = `${percent}%`;
-  }
-  const detail = String(progress.message || "").trim();
-  const detailEl = document.getElementById("update-progress-detail");
-  if (detailEl) {
-    detailEl.textContent = detail || "正在处理，请稍候...";
-  }
-}
-
-function normalizeVersionText(value) {
-  return String(value || "").trim().replace(/^v/i, "");
-}
-
-async function waitForRestartAndReload(expectedVersion, maxWaitMs = 90000) {
-  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
-  await sleep(3500);
-  const startedAt = Date.now();
-  const expected = normalizeVersionText(expectedVersion);
-  while (Date.now() - startedAt < maxWaitMs) {
-    try {
-      const response = await fetch("/api/update/status", {
-        credentials: "same-origin",
-        cache: "no-store",
-      });
-      if (response.ok) {
-        const status = await response.json();
-        const current = normalizeVersionText(status.current_version);
-        if (!expected || current === expected) {
-          showToast("应用已重启并运行目标版本，正在刷新页面", "success", "更新完成");
-          setTimeout(() => window.location.reload(), 800);
-          return;
-        }
+function bindPageToggleEvents() {
+  document.querySelectorAll("details[data-setting-index]").forEach((details) => {
+    details.addEventListener("toggle", () => {
+      const index = Number(details.dataset.settingIndex);
+      if (details.open) {
+        state.settingsOpen = index;
+        document.querySelectorAll("details[data-setting-index]").forEach((other) => {
+          if (other !== details && other.open) {
+            other.open = false;
+          }
+        });
+      } else if (state.settingsOpen === index) {
+        state.settingsOpen = -1;
       }
-    } catch (error) {
-      // 服务重启期间连接失败属于预期情况，继续等待。
+    });
+  });
+  document.querySelectorAll("details[data-queue-id]").forEach((details) => {
+    details.addEventListener("toggle", () => {
+      const id = Number(details.dataset.queueId);
+      if (details.open) {
+        state.openedQueueId = id;
+      } else if (state.openedQueueId === id) {
+        state.openedQueueId = null;
+      }
+    });
+  });
+}
+
+function pageHeader(note, actionHtml = "") {
+  return `
+    <div class="between head">
+      <div>
+        <h1>${esc(PAGES[state.page])}</h1>
+        <p>${esc(note)}</p>
+      </div>
+      ${actionHtml}
+    </div>
+  `;
+}
+
+/* ---------- 备份任务页 ---------- */
+
+function renderTasksPage() {
+  const groups = state.sourceGroups || [];
+  let boundCount = 0;
+  for (const topic of state.topics || []) {
+    if (getBinding(topic.source_group_id, topic.topic_id)) {
+      boundCount += 1;
     }
-    await sleep(2000);
   }
-  showToast("应用重启时间较长，请稍后手动刷新页面", "warning");
+  const filters = ["全部", "运行中", "已暂停"]
+    .map(
+      (label, index) =>
+        `<button type="button" class="${index === state.filter ? "on" : ""}" data-action="task-filter" data-filter="${index}">${esc(label)}</button>`
+    )
+    .join("");
+  return (
+    pageHeader(
+      `${groups.length} 个任务组　${boundCount} 个频道绑定`,
+      `<button type="button" class="primary" data-action="wizard-open">${icon("plus")}新建任务组</button>`
+    ) +
+    `<div class="quick">
+      <div class="filters" role="group" aria-label="任务组筛选">${filters}</div>
+      <label class="search">${icon("search")}<input id="searchInput" data-input="search" aria-label="搜索任务组或话题" placeholder="搜索任务组或话题" value="${esc(state.query)}" autocomplete="off"></label>
+    </div>
+    <div id="groups">${renderGroupCards()}</div>`
+  );
 }
 
-function startUpdateProgressPolling() {
-  const timer = setInterval(async () => {
-    try {
-      const progress = await api("/api/update/progress");
-      renderUpdateProgress(progress);
-    } catch (error) {
-      // 应用重启期间接口不可用属于预期情况。
+function topicMatchesQuery(topic, binding, query) {
+  if (!query) {
+    return true;
+  }
+  const haystack = `${topic.title || ""} ${bindingLabel(binding)}`.toLowerCase();
+  return haystack.includes(query);
+}
+
+function renderGroupCards() {
+  const groups = state.sourceGroups || [];
+  const query = state.query.trim().toLowerCase();
+  const rendered = [];
+  groups.forEach((group, groupIndex) => {
+    if (state.filter === 1 && Number(group.enabled) !== 1) {
+      return;
     }
-  }, 600);
-  return () => clearInterval(timer);
+    if (state.filter === 2 && Number(group.enabled) === 1) {
+      return;
+    }
+    const topics = topicsForGroup(group.id);
+    const groupTitle = String(group.title || "未命名任务组");
+    const groupMatches = query && groupTitle.toLowerCase().includes(query);
+    const visibleTopics = topics.filter((topic) => {
+      if (!query || groupMatches) {
+        return true;
+      }
+      return topicMatchesQuery(topic, getBinding(group.id, topic.topic_id), query);
+    });
+    if (query && !groupMatches && visibleTopics.length === 0) {
+      return;
+    }
+    const expanded = query ? true : Number(state.openedGroupId) === Number(group.id);
+    const boundTopics = topics.filter((topic) => getBinding(group.id, topic.topic_id));
+    const iconKey = GROUP_ICONS[groupIndex % GROUP_ICONS.length];
+    const colorClass = GROUP_COLORS[groupIndex % GROUP_COLORS.length];
+    const enabled = Number(group.enabled) === 1;
+    const main = `
+      <div class="group">
+        <button type="button" aria-expanded="${expanded}" data-action="toggle-group" data-group-id="${esc(group.id)}">
+          <span class="avatar ${esc(colorClass)}">${icon(iconKey)}</span>
+          <span class="grow">
+            <span class="lead"><span class="title">${esc(groupTitle)}</span></span>
+            <span class="sub">${esc(topics.length)} 个话题　${esc(boundTopics.length)} 个已绑定</span>
+          </span>
+          <span class="status${enabled ? "" : " paused"}">${enabled ? "运行中" : "已暂停"}</span>
+          ${icon("right", `fold ${expanded ? "rot" : ""}`)}
+        </button>
+        <button type="button" class="icon" data-action="group-options" data-group-id="${esc(group.id)}" aria-label="${esc(groupTitle)} 更多操作">${icon("more")}</button>
+      </div>
+    `;
+    let table = "";
+    if (expanded) {
+      const rows = visibleTopics
+        .map((topic) => renderMappingRow(group, topic))
+        .join("");
+      const emptyRow = topics.length === 0
+        ? `<div class="empty">该任务组暂无话题，请点击同步话题获取。</div>`
+        : "";
+      table = `
+        <div class="mapping labels"><span>源话题</span><i></i><span>目标频道</span><span>启用</span><i></i></div>
+        ${rows}${emptyRow}
+        <div class="between groupfoot">
+          <button type="button" class="link" data-action="sync-group" data-group-id="${esc(group.id)}">${icon("refresh")}同步话题</button>
+          <button type="button" class="muted" data-action="toggle-group-enabled" data-group-id="${esc(group.id)}">${enabled ? "暂停任务组" : "启动任务组"}</button>
+        </div>
+      `;
+    }
+    rendered.push(`<article class="box">${main}${table}</article>`);
+  });
+  if (rendered.length === 0) {
+    const message = groups.length
+      ? "没有匹配的任务组"
+      : "新建任务组，开始备份第一个话题";
+    return `<div class="box empty">${esc(message)}</div>`;
+  }
+  return rendered.join("");
 }
 
-async function refreshUpdateStatus() {
-  const status = await api("/api/update/status");
-  renderUpdateStatus(status);
-  return status;
+function renderMappingRow(group, topic) {
+  const binding = getBinding(group.id, topic.topic_id);
+  const enabled = Number(topic.enabled) === 1;
+  const title = String(topic.title || `话题 ${topic.topic_id}`);
+  const target = binding
+    ? `<button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${icon("plane", "plane")}<span>${esc(bindingLabel(binding))}</span></button>`
+    : `<button type="button" class="name link" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${icon("plus")}绑定频道</button>`;
+  return `
+    <div class="mapping">
+      <button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">
+        <b class="hash">#</b><span>${esc(title)}</span>
+      </button>
+      <span class="arrow">${icon("arrow")}</span>
+      ${target}
+      <button type="button" class="switch${enabled ? " active" : ""}" role="switch" aria-checked="${enabled}" aria-label="启用 ${esc(title)}" data-action="toggle-topic" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}"></button>
+      <button type="button" class="icon" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}" aria-label="管理 ${esc(title)}">${icon("right")}</button>
+    </div>
+  `;
 }
 
-async function refreshCloneSettings() {
-  const settings = await api("/api/settings/clone");
-  const md5Toggle = document.getElementById("md5-mutation-enabled");
-  const concurrencyInput = document.getElementById("download-group-concurrency");
-  const tempDirEl = document.getElementById("download-temp-dir");
-  if (md5Toggle) {
-    md5Toggle.checked = !!settings.md5_mutation_enabled;
-  }
-  if (concurrencyInput) {
-    concurrencyInput.value = String(settings.download_group_concurrency ?? 2);
-  }
-  if (tempDirEl) {
-    const raw = (settings.download_temp_dir || "").trim();
-    tempDirEl.textContent = raw || "系统默认临时目录";
-  }
+/* ---------- 备用频道页 ---------- */
+
+function renderStandbyPage() {
+  const list = state.standby || [];
+  const rows = list
+    .map((item, index) => {
+      const title = String(item.title || `频道 ${item.chat_id}`);
+      const username = item.username ? ` · @${item.username}` : "";
+      return `
+        <div class="row">
+          <span class="avatar sky">${icon("plane")}</span>
+          <div class="grow">
+            <strong>${esc(title)}</strong>
+            <small>取用顺序 ${index + 1}${esc(username)}</small>
+          </div>
+          <span class="status">可用</span>
+          <button type="button" class="icon" data-action="standby-remove" data-chat-id="${esc(item.chat_id)}" aria-label="移除 ${esc(title)}">${icon("trash")}</button>
+        </div>
+      `;
+    })
+    .join("");
+  return (
+    pageHeader(
+      `可用频道 ${list.length} 个，按列表顺序取用`,
+      `<button type="button" class="primary" data-action="standby-add">${icon("plus")}添加频道</button>`
+    ) +
+    `<div class="box">${rows || `<div class="empty">暂无可用频道，添加后可自动换绑。</div>`}</div>
+    <div class="between">
+      <button type="button" class="link" data-action="standby-check">${icon("refresh")}检查可用性</button>
+      <button type="button" class="muted" data-action="standby-organize">批量整理</button>
+    </div>`
+  );
 }
 
-function setBotAdminInputError(message = "") {
-  const el = document.getElementById("bot-admin-input-error");
-  const input = document.getElementById("bot-admin-user-id");
-  if (el) {
-    el.textContent = message;
-    el.classList.toggle("is-hidden", !message);
+/* ---------- 恢复队列页 ---------- */
+
+function renderRecoveryPage() {
+  const jobs = state.queue || [];
+  const banned = state.banned || [];
+  const jobHtml = jobs.length
+    ? `<div class="box recovery">${jobs.map((job, index) => renderRecoveryJob(job, index)).join("")}</div>`
+    : `<div class="box empty">暂无恢复任务</div>`;
+  const bannedRows = banned.length
+    ? banned
+        .map((item) => {
+          const channelTitle = item.channel_title || "未知频道";
+          const sourceTitle = item.source_title || `任务组 #${item.source_group_id}`;
+          const topicTitle = item.topic_title || `话题 #${item.topic_id}`;
+          return `
+            <div class="banned-row">
+              <div class="grow">
+                <strong>${esc(channelTitle)}</strong>
+                <small>${esc(sourceTitle)} / ${esc(topicTitle)} · 频道 ID ${esc(item.channel_chat_id)} · ${esc(formatDateTime(item.detected_at))}</small>
+                <small>原因：${esc(item.reason || "频道不可访问")}</small>
+              </div>
+              <span class="tag">频道失效</span>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="empty">暂无封禁频道记录。</div>`;
+  const bannedClear = banned.length
+    ? `<div class="line" style="margin-top:12px"><button type="button" class="red sm" data-action="banned-clear">清空封禁列表</button></div>`
+    : "";
+  return (
+    pageHeader(
+      `队列中有 ${jobs.length} 个任务`,
+      `<button type="button" class="outline" data-action="monitor-run">${icon("refresh")}手动巡检</button>`
+    ) +
+    jobHtml +
+    `<div class="box">
+      <details>
+        <summary>
+          <span class="avatar">${icon("folder")}</span>
+          <span class="grow"><strong>封禁记录</strong><span class="muted">${banned.length ? `${banned.length} 个失效频道` : "暂无失效频道"}</span></span>
+          ${icon("right", "fold")}
+        </summary>
+        <div class="body">${bannedRows}${bannedClear}</div>
+      </details>
+      <details>
+        <summary>
+          <span class="avatar">${icon("setting")}</span>
+          <span class="grow"><strong>队列维护</strong><span class="muted">重置卡住的任务或清理队列</span></span>
+          ${icon("right", "fold")}
+        </summary>
+        <div class="body">
+          <div class="line" style="margin-top:2px">
+            <button type="button" class="outline sm" data-action="queue-run-next">执行下一个任务</button>
+            <button type="button" class="outline sm" data-action="queue-reset-running">重置运行中任务</button>
+            <button type="button" class="red sm" data-action="queue-clear-pending">清空待处理任务</button>
+          </div>
+        </div>
+      </details>
+    </div>`
+  );
+}
+
+function renderRecoveryJob(job, index) {
+  const id = Number(job.id);
+  const status = String(job.status || "");
+  const meta = queueStatusMeta(status);
+  const topicTitle = job.topic_title || `话题 #${job.topic_id}`;
+  const groupTitle = job.source_title || `任务组 #${job.source_group_id}`;
+  const rangeText = recoveryRangeLabel(job);
+  const targetChannel = job.new_channel_chat_id
+    ? `${job.new_channel_title || "未知频道"}（${job.new_channel_chat_id}）`
+    : job.old_channel_chat_id
+      ? `待分配（原频道：${job.old_channel_title || "未知频道"} ${job.old_channel_chat_id}）`
+      : "待分配";
+  const canRun = ["pending", "waiting_standby"].includes(status);
+  const canContinue = ["failed", "stopped"].includes(status);
+  const canStop = ["running", "pending", "stopping", "waiting_standby"].includes(status);
+  const canRestart = !["done", "running", "stopping"].includes(status);
+  const canDelete = !["running", "stopping"].includes(status);
+  const isOpen =
+    Number(state.openedQueueId) === id ||
+    (state.openedQueueId === null && index === 0);
+
+  const buttons = [];
+  if (canRun) {
+    buttons.push(
+      `<button type="button" class="primary sm" data-action="queue-run" data-id="${esc(id)}">立即执行</button>`
+    );
+  } else if (canContinue) {
+    buttons.push(
+      `<button type="button" class="primary sm" data-action="queue-continue" data-id="${esc(id)}">继续回补</button>`
+    );
+  } else if (canStop) {
+    buttons.push(
+      `<button type="button" class="outline sm" data-action="queue-stop" data-id="${esc(id)}">${status === "stopping" ? "强制停止" : "停止任务"}</button>`
+    );
   }
-  if (input) {
-    input.setAttribute("aria-invalid", message ? "true" : "false");
+  if (status !== "running" && status !== "stopping") {
+    buttons.push(
+      `<button type="button" class="outline sm" data-action="queue-restart" data-id="${esc(id)}" ${canRestart ? "" : "disabled"}>按原范围重跑</button>`
+    );
   }
+  if (canStop && canRun) {
+    buttons.push(
+      `<button type="button" class="outline sm" data-action="queue-stop" data-id="${esc(id)}">停止任务</button>`
+    );
+  }
+  buttons.push(
+    `<button type="button" class="red sm right" data-action="queue-delete" data-id="${esc(id)}" ${canDelete ? "" : "disabled"}>删除任务</button>`
+  );
+
+  const errorText = String(job.last_error || "").trim();
+  const detailText =
+    errorText ||
+    (status === "running"
+      ? "正在处理，断点会自动保存。"
+      : "只处理本次选定的消息范围。");
+  return `
+    <details data-queue-id="${esc(id)}" ${isOpen ? "open" : ""}>
+      <summary>
+        <span class="avatar">${icon("timer")}</span>
+        <span class="grow">
+          <strong>${esc(topicTitle)}</strong>
+          <span class="muted">${esc(groupTitle)} · ${esc(rangeText)}</span>
+        </span>
+        <span class="tag ${esc(meta.tone)}">${esc(meta.label)}</span>
+        ${icon("right", "fold")}
+      </summary>
+      <div class="body">
+        <p class="${status === "stopped" || status === "failed" ? "notice" : "note"}" style="margin:0 0 12px">${esc(detailText)}</p>
+        <div class="range-fact"><small>任务组</small><strong>${esc(groupTitle)}</strong></div>
+        <div class="range-fact"><small>话题</small><strong>${esc(topicTitle)}</strong></div>
+        <div class="range-fact"><small>目标频道</small><strong>${esc(targetChannel)}</strong></div>
+        <div class="range-fact"><small>消息范围</small><strong>${esc(rangeText)}</strong></div>
+        <div class="range-fact"><small>状态</small><strong>${esc(meta.label)}</strong></div>
+        <div class="range-fact"><small>断点</small><strong>${esc(job.last_cloned_message_id || 0)}</strong></div>
+        <div class="range-fact"><small>重试次数</small><strong>${esc(job.retry_count || 0)}</strong></div>
+        <p class="muted" style="margin-top:10px">创建时间：${esc(formatDateTime(job.created_at))} · 更新时间：${esc(formatDateTime(job.updated_at))}</p>
+        <div class="line" style="margin-top:15px">${buttons.join("")}</div>
+      </div>
+    </details>
+  `;
+}
+
+/* ---------- 系统设置页 ---------- */
+
+function settingsSummary(iconKey, title, subtitleHtml) {
+  return `
+    <summary>
+      <span class="avatar">${icon(iconKey)}</span>
+      <span class="grow"><strong>${esc(title)}</strong>${subtitleHtml}</span>
+      ${icon("right", "fold")}
+    </summary>
+  `;
+}
+
+function authSummaryText() {
+  const auth = state.authStatus;
+  if (!auth) {
+    return "正在读取登录状态...";
+  }
+  if (auth.user_authorized && auth.bot_authorized) {
+    return "用户账号、Bot 均已连接";
+  }
+  if (!auth.user_authorized && auth.bot_authorized) {
+    return "用户待登录，Bot 已连接";
+  }
+  if (auth.user_authorized && !auth.bot_authorized) {
+    return "用户已登录，Bot 待连接";
+  }
+  return "用户待登录，Bot 待连接";
+}
+
+function renderAuthSettingsBody() {
+  const auth = state.authStatus;
+  if (!auth) {
+    return `<p class="empty">正在读取登录状态...</p>`;
+  }
+  const userOk = !!auth.user_authorized;
+  const botOk = !!auth.bot_authorized;
+  return `
+    <div class="between">
+      <strong>用户账号</strong>
+      <span class="${statusTextClass(userOk, auth.user_error)}">${userOk ? "已登录" : auth.user_error ? "异常" : "未登录"}</span>
+    </div>
+    <p class="muted" style="margin:0 0 10px">${esc(accountText(auth.user))}</p>
+    ${auth.user_error ? `<p class="error" style="margin:0 0 10px">${esc(auth.user_error)}</p>` : ""}
+    <div class="between">
+      <strong>Bot 账号</strong>
+      <span class="${statusTextClass(botOk, auth.bot_error)}">${botOk ? "已连接" : auth.bot_error ? "异常" : "未连接"}</span>
+    </div>
+    <p class="muted" style="margin:0 0 10px">${esc(accountText(auth.bot))}</p>
+    ${auth.bot_error ? `<p class="error" style="margin:0 0 10px">${esc(auth.bot_error)}</p>` : ""}
+    <button type="button" class="link" data-action="open-login">${userOk ? "重新登录 / 切换账号" : "选择登录方式"}</button>
+  `;
 }
 
 function normalizeBotAdminUserId(raw) {
@@ -635,1777 +1013,2806 @@ function normalizeBotAdminUserId(raw) {
   return { ok: true, userId: BigInt(text).toString() };
 }
 
-function renderBotAdmins(payload) {
-  const admins = Array.isArray(payload && payload.admins) ? payload.admins : [];
-  const parsedCount = Number(payload && payload.count);
-  botAdminCount = Number.isFinite(parsedCount) ? parsedCount : admins.length;
-  setText("bot-admin-count", String(botAdminCount));
+function renderAdminSettingsBody() {
+  const admins = (state.adminData && state.adminData.admins) || [];
+  const listHtml = admins.length
+    ? admins
+        .map((item) => {
+          const userId = String(item.user_id || "");
+          const fromEnv = !!(item.from_env || item.source === "env");
+          return `
+            <div class="admin">
+              <b>${esc(userId)}</b>
+              <small>${fromEnv ? "环境变量" : "面板添加"}</small>
+              <button type="button" class="red" data-action="admin-delete" data-user-id="${esc(userId)}" data-from-env="${fromEnv ? "1" : "0"}">删除</button>
+            </div>
+          `;
+        })
+        .join("")
+    : `<div class="empty">暂无 Bot 管理员，可在环境变量 ADMIN_IDS 中配置或在上方添加。</div>`;
+  return `
+    <div class="line">
+      <input id="botAdminUid" data-input="admin-uid" aria-label="Telegram 用户 ID" inputmode="numeric" autocomplete="off" placeholder="Telegram 用户 ID" value="${esc(state.adminUidInput)}" aria-invalid="${state.adminInputError ? "true" : "false"}" aria-describedby="adminError" />
+      <button type="button" class="primary sm" data-action="admin-add">添加管理员</button>
+    </div>
+    <p class="error${state.adminInputError ? "" : " is-hidden"}" id="adminError" role="alert">${esc(state.adminInputError)}</p>
+    ${listHtml}
+  `;
+}
 
-  const container = document.getElementById("bot-admin-list");
-  if (!container) {
+function perfIsProfileMatch(config) {
+  if (!config) {
+    return false;
+  }
+  const profile = PERF_PROFILES[config.level];
+  if (!profile) {
+    return false;
+  }
+  return profile.values.every((value, index) => Number(value) === Number(config.values[index]));
+}
+
+function perfBaseName(config) {
+  const profile = PERF_PROFILES[config ? config.level : 1] || PERF_PROFILES[1];
+  return profile.name;
+}
+
+function perfSavedLabel() {
+  const saved = state.perf.saved;
+  if (!saved) {
+    return "加载中...";
+  }
+  const name = perfIsProfileMatch(saved) ? perfBaseName(saved) : "自定义";
+  return `已保存 · ${name} · 媒体 MD5 ${saved.md5 ? "开启" : "关闭"}`;
+}
+
+function renderPerformanceBody() {
+  const draft = state.perf.draft;
+  if (!draft) {
+    return `<p class="empty">正在读取性能设置...</p>`;
+  }
+  const ticks = PERF_PROFILES.map(
+    (profile, index) =>
+      `<button type="button" data-action="perf-tick" data-level="${index}" aria-pressed="${index === draft.level ? "true" : "false"}">${esc(profile.name)}</button>`
+  ).join("");
+  const metrics = PERF_LIMITS.map(
+    (limit, index) =>
+      `<div><small>${esc(limit.name)}</small><div><b id="perfCount${index}">${esc(draft.values[index])}</b> <span>${esc(limit.unit)}</span></div></div>`
+  ).join("");
+  const fineFields = PERF_LIMITS.map(
+    (limit, index) => `
+      <label>
+        <span class="between"><strong>${esc(limit.name)}</strong><output id="perfValue${index}">${esc(draft.values[index])} ${esc(limit.unit)}</output></span>
+        <input type="range" min="1" max="${limit.max}" step="1" aria-label="${esc(limit.name)}" id="perfLimit${index}" data-input="perf-value" data-index="${index}" value="${esc(draft.values[index])}" />
+        <small>${esc(limit.hint)}</small>
+      </label>
+    `
+  ).join("");
+  const cleanupValues = PERF_CLEANUP_OPTIONS.includes(Number(draft.cleanup))
+    ? PERF_CLEANUP_OPTIONS
+    : [...PERF_CLEANUP_OPTIONS, Number(draft.cleanup)].sort((a, b) => a - b);
+  const cleanupOptions = cleanupValues.map(
+    (hours) =>
+      `<option value="${hours}" ${Number(draft.cleanup) === hours ? "selected" : ""}>超过 ${hours} 小时</option>`
+  ).join("");
+  const tempDir = state.perf.tempDir || "系统默认临时目录";
+  return `
+    <section class="tuning" id="perfPanel">
+      <div class="between">
+        <strong id="profileName"></strong>
+        <span id="pending" class="muted" role="status"></span>
+      </div>
+      <div class="dial">
+        <input id="perfLevel" type="range" min="0" max="${PERF_PROFILES.length - 1}" step="1" aria-label="性能档位" data-input="perf-level" value="${draft.level}" />
+        <div class="ticks">${ticks}</div>
+      </div>
+      <div class="metrics">${metrics}</div>
+      <p id="pressure" class="muted"></p>
+      <details class="fine">
+        <summary>高级微调${icon("right", "fold")}</summary>
+        <div class="fine-grid">${fineFields}</div>
+        <label class="optrow">
+          <strong class="grow">异常残留清理</strong>
+          <select id="perfCleanup" aria-label="异常残留清理" data-change="perf-cleanup">${cleanupOptions}</select>
+        </label>
+        <p class="muted">任务结束即清理。程序异常退出后，每小时清理一次已超时且未被占用的本程序临时文件。</p>
+      </details>
+      <label class="optrow">
+        <input type="checkbox" id="perfMd5" data-change="perf-md5" ${draft.md5 ? "checked" : ""} />
+        <span>下载后修改媒体 MD5</span>
+      </label>
+      <div class="between tune-actions">
+        <button type="button" class="link" data-action="perf-restore">恢复默认</button>
+        <div class="flex">
+          <button type="button" id="perfUndo" class="outline sm" data-action="perf-undo">撤销更改</button>
+          <button type="button" id="perfSave" class="primary sm" data-action="perf-save">保存设置</button>
+        </div>
+      </div>
+      <p class="muted" style="margin-top:10px">保存后立即生效，无需重启。下载临时目录：${esc(tempDir)}</p>
+    </section>
+  `;
+}
+
+function updateStatusChip(status) {
+  if (!status) {
+    return { label: "状态未知", tone: "paused" };
+  }
+  if (!status.ok) {
+    return { label: "检查失败", tone: "error" };
+  }
+  if (!status.enabled) {
+    return { label: "自动更新已关闭", tone: "paused" };
+  }
+  if (status.restart_requested) {
+    return { label: "等待重启", tone: "warning" };
+  }
+  if (status.has_update && status.can_apply) {
+    return { label: "发现新版本", tone: "warning" };
+  }
+  if (status.has_update) {
+    return { label: "有新版本但暂不可更新", tone: "error" };
+  }
+  return { label: "已是最新版本", tone: "ok" };
+}
+
+function renderUpdateProgressHtml() {
+  const progress = state.updateProgress || (state.updateStatus && state.updateStatus.progress);
+  if (!progress) {
+    return "";
+  }
+  const stage = String(progress.stage || "idle");
+  const active = !!progress.active;
+  const visible = active || stage === "failed" || stage === "restarting";
+  if (!visible) {
+    return "";
+  }
+  const stageLabels = {
+    idle: "暂无更新任务",
+    preparing: "准备更新",
+    downloading: "下载更新包",
+    extracting: "解压并校验",
+    installing: "部署新版本",
+    rollback: "回退上一版本",
+    restarting: "重启应用",
+    failed: "更新失败",
+  };
+  const percent = Math.max(0, Math.min(100, Math.round(Number(progress.percent || 0))));
+  const downloaded = Number(progress.downloaded_bytes || 0);
+  const total = Number(progress.total_bytes || 0);
+  const percentText =
+    stage === "downloading" && total > 0
+      ? `${percent}%（${formatBytes(downloaded)} / ${formatBytes(total)}）`
+      : `${percent}%`;
+  const detail = String(progress.message || "").trim() || "正在处理，请稍候...";
+  return `
+    <div class="update-progress${stage === "failed" ? " is-error" : ""}" role="status" aria-live="polite">
+      <div class="update-progress-head">
+        <span>${esc(stageLabels[stage] || "更新状态")}</span>
+        <span>${esc(percentText)}</span>
+      </div>
+      <div class="update-progress-bar"><div class="update-progress-fill" style="width:${percent}%"></div></div>
+      <p class="update-progress-detail">${esc(detail)}</p>
+    </div>
+  `;
+}
+
+function formatBytes(value) {
+  const bytes = Number(value || 0);
+  if (!Number.isFinite(bytes) || bytes <= 0) {
+    return "0 B";
+  }
+  const units = ["B", "KB", "MB", "GB"];
+  let size = bytes;
+  let index = 0;
+  while (size >= 1024 && index < units.length - 1) {
+    size /= 1024;
+    index += 1;
+  }
+  return `${size.toFixed(index === 0 ? 0 : 1)} ${units[index]}`;
+}
+
+function renderUpdatePanelHtml() {
+  const status = state.updateStatus;
+  if (!status) {
+    return `<p class="empty">正在读取更新状态...</p>`;
+  }
+  const chip = updateStatusChip(status);
+  const message = String(status.message || status.blocked_reason || status.error || "").trim();
+  const messageText =
+    message ||
+    (status.has_update
+      ? `当前版本 ${status.current_version || "-"}，可更新到 ${status.latest_tag || "-"}。`
+      : "当前已是最新版本。");
+  const notes = String(status.notes || "").trim() || "暂无更新日志";
+  const applyError = String(status.last_apply_error || "").trim();
+  const busy = state.updateBusy;
+  const rollbackLabel = status.rollback_version
+    ? `回退到 ${status.rollback_version}`
+    : "回退到上一版本";
+  return `
+    <p class="muted">更新源　${esc(status.repository || "-")}</p>
+    <div class="between" style="padding-top:10px"><strong>更新状态</strong><span class="status ${esc(chip.tone)}">${esc(chip.label)}</span></div>
+    <div class="range-fact"><small>当前版本</small><strong>${esc(status.current_version || "-")}</strong></div>
+    <div class="range-fact"><small>最新版本</small><strong>${esc(status.latest_tag || "-")}</strong></div>
+    <div class="range-fact"><small>更新包</small><strong>${esc(status.asset_name || "-")}</strong></div>
+    <div class="range-fact"><small>发布时间</small><strong>${esc(status.published_at ? formatDateTime(status.published_at) : "-")}</strong></div>
+    <p class="note" style="margin-top:12px">${esc(messageText)}</p>
+    ${applyError ? `<p class="error">上次更新失败：${esc(applyError)}</p>` : ""}
+    <details class="box">
+      ${settingsSummary("folder", "版本说明", `<span class="muted">查看更新内容</span>`)}
+      <div class="body"><pre class="update-notes">${esc(notes)}</pre></div>
+    </details>
+    <div id="updateProgressBox">${renderUpdateProgressHtml()}</div>
+    <div class="line" style="margin-top:14px">
+      <button type="button" class="outline sm" data-action="update-check">检查更新</button>
+      <button type="button" class="primary sm" data-action="update-apply" ${
+        !status.can_apply || busy || status.restart_requested ? "disabled" : ""
+      }>执行更新并重启</button>
+      <button type="button" class="red sm" data-action="update-rollback" ${
+        !status.can_rollback || busy || status.restart_requested ? "disabled" : ""
+      }>${esc(rollbackLabel)}</button>
+    </div>
+  `;
+}
+
+function renderSettingsPage() {
+  const admins = (state.adminData && state.adminData.admins) || [];
+  const version = normalizeVersionText((state.updateStatus && state.updateStatus.current_version) || "") || "-";
+  const rows = [
+    {
+      iconKey: "user",
+      title: "Telegram 账号",
+      subtitle: `<span class="muted">${esc(authSummaryText())}</span>`,
+      body: renderAuthSettingsBody(),
+    },
+    {
+      iconKey: "users",
+      title: "Bot 管理员",
+      subtitle: `<span class="muted">${esc(admins.length)} 位管理员</span>`,
+      body: renderAdminSettingsBody(),
+    },
+    {
+      iconKey: "setting",
+      title: "性能设置",
+      subtitle: `<span class="muted" data-perf-saved-label>${esc(perfSavedLabel())}</span>`,
+      body: renderPerformanceBody(),
+    },
+    {
+      iconKey: "up",
+      title: "版本更新",
+      subtitle: `<span class="muted" data-update-summary>当前版本 v${esc(version)}</span>`,
+      body: `<div id="updatePanel">${renderUpdatePanelHtml()}</div>`,
+    },
+  ];
+  return (
+    pageHeader("") +
+    `<div class="box settings">${rows
+      .map(
+        (row, index) => `
+          <details name="prefs" data-setting-index="${index}" ${state.settingsOpen === index ? "open" : ""}>
+            ${settingsSummary(row.iconKey, row.title, row.subtitle)}
+            <div class="body">${row.body}</div>
+          </details>
+        `
+      )
+      .join("")}</div>`
+  );
+}
+
+function updatePerformanceView() {
+  const saved = state.perf.saved;
+  const draft = state.perf.draft;
+  if (!saved || !draft) {
     return;
   }
-  container.innerHTML = "";
-  botAdminUserIds.clear();
-  if (admins.length === 0) {
-    renderEmptyState(container, "暂无 Bot 管理员，可在环境变量 ADMIN_IDS 中配置或在上方添加。");
+  const root = document.getElementById("perfPanel");
+  const summaryLabel = document.querySelector("[data-perf-saved-label]");
+  if (summaryLabel) {
+    summaryLabel.textContent = perfSavedLabel();
+  }
+  if (!root) {
     return;
   }
-
-  for (const item of admins) {
-    const userId = String(item && item.user_id ? item.user_id : "");
-    if (userId) {
-      botAdminUserIds.add(userId);
+  const match = perfIsProfileMatch(draft);
+  const baseName = perfBaseName(draft);
+  const displayName = match ? `${baseName}模式` : `自定义 · 基于${baseName}档`;
+  const dirty = perfDirty();
+  const saving = state.perf.saving;
+  const nameEl = root.querySelector("#profileName");
+  if (nameEl) {
+    nameEl.textContent = displayName;
+  }
+  const levelEl = root.querySelector("#perfLevel");
+  if (levelEl) {
+    levelEl.value = String(draft.level);
+    levelEl.setAttribute("aria-valuetext", displayName);
+  }
+  const pendingEl = root.querySelector("#pending");
+  if (pendingEl) {
+    pendingEl.textContent = saving ? "保存中..." : dirty ? "待保存" : "已保存";
+    pendingEl.style.color = dirty ? "var(--warn)" : "var(--sea)";
+  }
+  root.querySelectorAll(".ticks button").forEach((button, index) => {
+    button.setAttribute(
+      "aria-pressed",
+      index === draft.level && match ? "true" : "false"
+    );
+  });
+  PERF_LIMITS.forEach((limit, index) => {
+    const value = draft.values[index];
+    const countEl = root.querySelector(`#perfCount${index}`);
+    if (countEl) {
+      countEl.textContent = String(value);
     }
-    const fromEnv = !!(item && (item.from_env || item.source === "env"));
-    const sourceLabel = fromEnv ? "环境变量" : "面板添加";
-    const sourceTone = fromEnv ? "info" : "ok";
+    const outEl = root.querySelector(`#perfValue${index}`);
+    if (outEl) {
+      outEl.textContent = `${value} ${limit.unit}`;
+    }
+    const input = root.querySelector(`#perfLimit${index}`);
+    if (input) {
+      input.value = String(value);
+      input.setAttribute("aria-valuetext", `${value} ${limit.unit}`);
+    }
+  });
+  const busyLevel = draft.values.some((value, index) => value > PERF_PROFILES[1].values[index]);
+  const pressure = root.querySelector("#pressure");
+  if (pressure) {
+    pressure.textContent = busyLevel
+      ? "并发提高会增加内存、临时磁盘或带宽占用，实际速度还受 Telegram 限制。"
+      : "以上为并发上限。内存或带宽紧张时，可调至节省档。";
+    pressure.classList.toggle("busy", busyLevel);
+  }
+  const undoBtn = root.querySelector("#perfUndo");
+  const saveBtn = root.querySelector("#perfSave");
+  const cleanupSelect = root.querySelector("#perfCleanup");
+  if (cleanupSelect) {
+    if (
+      !Array.from(cleanupSelect.options).some(
+        (option) => Number(option.value) === Number(draft.cleanup)
+      )
+    ) {
+      const option = document.createElement("option");
+      option.value = String(draft.cleanup);
+      option.textContent = `超过 ${draft.cleanup} 小时`;
+      cleanupSelect.appendChild(option);
+    }
+    cleanupSelect.value = String(draft.cleanup);
+  }
+  const md5El = root.querySelector("#perfMd5");
+  if (md5El) {
+    md5El.checked = !!draft.md5;
+  }
+  if (undoBtn) {
+    undoBtn.disabled = !dirty || saving;
+  }
+  if (saveBtn) {
+    saveBtn.disabled = !dirty || saving;
+    saveBtn.textContent = saving ? "保存中..." : "保存设置";
+  }
+}
 
-    const li = document.createElement("li");
-    li.className = "entity-card";
+function updateUpdateSummaryDom() {
+  const el = document.querySelector("[data-update-summary]");
+  if (!el) {
+    return;
+  }
+  const version = normalizeVersionText((state.updateStatus && state.updateStatus.current_version) || "") || "-";
+  el.textContent = `当前版本 v${version}`;
+}
 
-    const main = document.createElement("div");
-    main.className = "entity-main";
-    const heading = document.createElement("div");
-    heading.className = "entity-heading";
-    const title = document.createElement("strong");
-    title.className = "entity-title";
-    title.textContent = userId;
-    heading.appendChild(title);
-    heading.insertAdjacentHTML("beforeend", statusChip(sourceLabel, sourceTone));
-    main.appendChild(heading);
+function refreshUpdatePanelDom() {
+  const panel = document.getElementById("updatePanel");
+  if (panel) {
+    panel.innerHTML = renderUpdatePanelHtml();
+  }
+  updateUpdateSummaryDom();
+  updateFooterDom();
+}
 
-    const actions = document.createElement("div");
-    actions.className = "entity-actions";
-    const deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "btn-danger btn-sm";
-    deleteBtn.textContent = "删除";
-    deleteBtn.addEventListener("click", async () => {
-      const isLastAdmin = botAdminCount <= 1;
-      const details = [
-        "删除后该用户将立即失去 Bot 管理权限，正在进行的登录或扫码流程会被取消。",
-      ];
-      if (isLastAdmin) {
-        details.push("这是最后一位 Bot 管理员；仍可从 Web 面板重新添加恢复。");
+function updateFooterDom() {
+  const versionEl = document.querySelector("[data-footer-version]");
+  if (versionEl) {
+    const version = normalizeVersionText((state.updateStatus && state.updateStatus.current_version) || "") || "-";
+    versionEl.textContent = `v${version}`;
+  }
+  const telegramBtn = document.querySelector('[data-action="footer-telegram"]');
+  if (telegramBtn) {
+    const span = telegramBtn.querySelector(".status");
+    if (span) {
+      const connected = isTelegramConnected();
+      span.className = `status${connected ? "" : " warning"}`;
+      span.textContent = footerTelegramText();
+    }
+  }
+  const profile = document.querySelector(".profile");
+  if (profile) {
+    profile.classList.toggle("offline", !isTelegramConnected());
+  }
+}
+
+/* ---------- 弹窗：账号、登录、任务组选项、话题、向导、回补 ---------- */
+
+function openProfileDialog() {
+  const options = [
+    ["user", "Telegram 登录状态", 0],
+    ["users", "Bot 管理员", 1],
+    ["setting", "性能设置", 2],
+    ["up", "版本更新", 3],
+  ]
+    .map(
+      ([iconKey, label, section]) =>
+        `<button type="button" class="option" data-action="profile-go" data-section="${section}">${icon(iconKey)}${esc(label)}${icon("right", "fold")}</button>`
+    )
+    .join("");
+  const body = `${options}<div class="under" style="margin-top:8px;padding-top:10px"><button type="button" class="option red" data-action="logout">${icon("close")}退出登录</button></div>`;
+  setModal({ title: "管理账号", body });
+}
+
+function openLoginDialog(step = "choose") {
+  state.login = {
+    step,
+    phone: "",
+    code: "",
+    password: "",
+    qrSessionId: null,
+    qrImage: "",
+    qrStatus: "",
+    qrPassword: "",
+  };
+  renderLoginDialog();
+}
+
+function renderLoginDialog() {
+  const login = state.login;
+  if (!login) {
+    return;
+  }
+  if (login.step === "choose") {
+    const body = `
+      <p class="muted">选择登录方式</p>
+      <button type="button" class="option" data-action="login-phone">${icon("user")}手机号登录${icon("right", "fold")}</button>
+      <button type="button" class="option" data-action="login-qr">${icon("box")}扫码登录${icon("right", "fold")}</button>
+    `;
+    const footer = `<button type="button" class="outline" data-action="modal-close">取消</button>`;
+    setModal({ title: "登录 Telegram", body, footer });
+    return;
+  }
+  if (login.step === "phone") {
+    const body = `
+      <label class="field">手机号<input id="loginPhone" data-input="login-phone" inputmode="tel" autocomplete="tel" placeholder="例如 +8613800000000" value="${esc(login.phone)}" /></label>
+      <div class="line" style="margin:-6px 0 10px"><button type="button" class="outline sm" data-action="login-send-code">发送验证码</button></div>
+      <label class="field">验证码<input id="loginCode" data-input="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码" value="${esc(login.code)}" /></label>
+      <label class="field">二步验证密码<input id="loginPassword" data-input="login-password" type="password" autocomplete="current-password" placeholder="未开启可留空" value="${esc(login.password)}" /></label>
+    `;
+    const footer = `<button type="button" class="outline" data-action="login-back">切换方式</button><button type="button" class="primary" data-action="login-phone-submit">登录</button>`;
+    setModal({ title: "手机号登录", body, footer });
+    return;
+  }
+  const hasQr = !!login.qrSessionId;
+  const body = `
+    <p class="note" id="loginQrStatus" style="margin-top:0">${esc(login.qrStatus || "点击生成扫码登录二维码")}</p>
+    <div class="qr-wrap">${login.qrImage ? `<img id="loginQrImage" src="${esc(login.qrImage)}" alt="登录二维码" />` : ""}</div>
+    <div class="line">
+      <button type="button" class="outline sm" data-action="login-qr-create">${hasQr ? "重新生成二维码" : "生成扫码登录二维码"}</button>
+      <button type="button" class="outline sm" data-action="login-qr-poll" ${hasQr ? "" : "disabled"}>检查扫码状态</button>
+    </div>
+    <label class="field">二步验证密码<input id="loginQrPassword" data-input="login-qr-password" type="password" autocomplete="current-password" placeholder="扫码提示需要时填写" value="${esc(login.qrPassword)}" /></label>
+  `;
+  const footer = `<button type="button" class="outline" data-action="login-back">切换方式</button><button type="button" class="primary" data-action="login-qr-submit" ${hasQr ? "" : "disabled"}>扫码后提交二级密码</button>`;
+  setModal({ title: "扫码登录", body, footer });
+}
+
+function openGroupOptions(groupId) {
+  const group = findGroup(groupId);
+  if (!group) {
+    return;
+  }
+  state.groupModalId = groupId;
+  const override = group.md5_mutation_override;
+  let current = "inherit";
+  if (override === true || Number(override) === 1) {
+    current = "on";
+  } else if (override === false || Number(override) === 0) {
+    current = "off";
+  }
+  const enabled = Number(group.enabled) === 1;
+  const globalMd5 = !!(state.perf.saved && state.perf.saved.md5);
+  const body = `
+    <button type="button" class="option" data-action="sync-group" data-group-id="${esc(group.id)}">${icon("refresh")}同步话题${icon("right", "fold")}</button>
+    <button type="button" class="option" data-action="toggle-group-enabled" data-group-id="${esc(group.id)}">${icon(enabled ? "pause" : "play")}${enabled ? "暂停任务组" : "启动任务组"}${icon("right", "fold")}</button>
+    <div class="optrow under">
+      <span class="grow">媒体 MD5 策略</span>
+      <select data-change="group-md5" aria-label="媒体策略">
+        <option value="inherit" ${current === "inherit" ? "selected" : ""}>跟随全局</option>
+        <option value="on" ${current === "on" ? "selected" : ""}>强制开启</option>
+        <option value="off" ${current === "off" ? "selected" : ""}>强制关闭</option>
+      </select>
+    </div>
+    <p class="muted" style="margin:0">全局 MD5：${globalMd5 ? "开启" : "关闭"}</p>
+    <button type="button" class="option red" data-action="delete-group" data-group-id="${esc(group.id)}">${icon("trash")}删除任务组${icon("right", "fold")}</button>
+  `;
+  setModal({ title: group.title || "任务组操作", body });
+}
+
+function renderTopicModal() {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const group = findGroup(tm.groupId);
+  const topic = findTopic(tm.groupId, tm.topicId);
+  if (!group || !topic) {
+    closeModal();
+    return;
+  }
+  const binding = getBinding(tm.groupId, tm.topicId);
+  const hasBinding = !!binding;
+  const topicTitle = String(topic.title || `话题 ${topic.topic_id}`);
+  const avatarConfigured = !!(topic.avatar_path && String(topic.avatar_path).trim());
+  const avatarVersion = encodeURIComponent(topic.avatar_updated_at || topic.updated_at || "");
+  const avatarUrl = avatarConfigured
+    ? `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/avatar?v=${avatarVersion}`
+    : "";
+  const avatarBox = `
+    <details class="box">
+      <summary>话题头像${icon("right", "fold")}</summary>
+      <div class="body">
+        ${avatarConfigured ? `<img class="topic-avatar-preview" src="${esc(avatarUrl)}" alt="话题头像预览" />` : ""}
+        <label class="field">选择本地图片<input id="topic-photo" type="file" accept="image/*" /></label>
+        <small>${avatarConfigured ? "已配置头像，绑定或恢复频道时会同步。" : "支持 JPG/PNG/WebP，最大 15MB。"}</small>
+        <div class="line" style="margin-top:12px">
+          <button type="button" class="outline sm" data-action="topic-upload-avatar">${avatarConfigured ? "更新头像" : "上传头像"}</button>
+          ${avatarConfigured ? `<button type="button" class="red sm" data-action="topic-clear-avatar">清除头像</button>` : ""}
+        </div>
+      </div>
+    </details>
+  `;
+  const ops = hasBinding
+    ? `
+      <button type="button" class="option" data-action="topic-backfill">${icon("timer")}回补历史消息${icon("right", "fold")}</button>
+      <button type="button" class="option red" data-action="topic-unbind">${icon("close")}解除绑定${icon("right", "fold")}</button>
+    `
+    : "";
+  const body = `
+    <p class="muted">${esc(group.title || "未命名任务组")}　/　# ${esc(topicTitle)}</p>
+    <label class="field">目标频道<input data-input="topic-channel" value="${esc(tm.channelValue)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off" /></label>
+    <div class="note">绑定后会将频道标题同步为「${esc(topicTitle)}」。配置了话题头像时也会同步头像。</div>
+    ${avatarBox}
+    ${ops}
+  `;
+  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save">${hasBinding ? "保存设置" : "绑定并启用"}</button>`;
+  setModal({ title: hasBinding ? "管理话题" : "绑定频道", body, footer });
+}
+
+function openTopicModal(groupId, topicId) {
+  const group = findGroup(groupId);
+  const topic = findTopic(groupId, topicId);
+  if (!group || !topic) {
+    return;
+  }
+  const binding = getBinding(groupId, topicId);
+  state.topicModal = {
+    groupId: Number(groupId),
+    topicId: Number(topicId),
+    channelValue: binding ? String(binding.channel_chat_id) : "",
+  };
+  renderTopicModal();
+}
+
+function openWizard() {
+  state.wizard = {
+    step: 0,
+    groupId: null,
+    sourceRef: "",
+    sourceTitle: "",
+    topics: [],
+    selectedTopicId: null,
+    selectedTopicTitle: "",
+    channelRef: "",
+  };
+  renderWizardDialog();
+}
+
+function renderWizardDialog() {
+  const wizard = state.wizard;
+  if (!wizard) {
+    return;
+  }
+  const stepLabels = ["选择来源", "选择话题", "绑定频道"];
+  const steps = `<div class="steps">${stepLabels
+    .map(
+      (label, index) =>
+        `<span class="step ${wizard.step >= index ? "on" : ""}">${index + 1}　${esc(label)}</span>`
+    )
+    .join("")}</div>`;
+  let content = "";
+  if (wizard.step === 0) {
+    content = `<label class="field">源超级群<input data-input="wizard-source" value="${esc(wizard.sourceRef)}" placeholder="输入群 ID、@用户名或链接" autocomplete="off" /></label>`;
+  } else if (wizard.step === 1) {
+    const topicsHtml = wizard.topics.length
+      ? wizard.topics
+          .map(
+            (topic) =>
+              `<label class="choice"><input type="radio" name="wizard-topic" data-change="wizard-topic" value="${esc(topic.topic_id)}" ${
+                Number(wizard.selectedTopicId) === Number(topic.topic_id) ? "checked" : ""
+              } />${esc(topic.title || `话题 ${topic.topic_id}`)}</label>`
+          )
+          .join("")
+      : `<div class="empty">该任务组暂无话题，请确认来源群已开启论坛话题且用户账号可访问。</div>`;
+    content = `<p class="muted">${esc(wizard.sourceTitle)} · 先选择一个话题，其他话题可稍后绑定。</p>${topicsHtml}`;
+  } else {
+    content = `
+      <p class="muted">${esc(wizard.sourceTitle)}　/　# ${esc(wizard.selectedTopicTitle)}</p>
+      <label class="field">目标频道<input data-input="wizard-channel" value="${esc(wizard.channelRef)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off" /></label>
+      <p class="note">确认后开始备份新消息。频道标题将同步为「${esc(wizard.selectedTopicTitle)}」，历史消息可在话题详情中回补。</p>
+    `;
+  }
+  const nextLabel = wizard.step === 0 ? "同步话题" : wizard.step === 1 ? "下一步" : "绑定并启用";
+  const backLabel = wizard.step > 0 ? "上一步" : "取消";
+  const nextDisabled = wizard.step === 1 && !wizard.selectedTopicId;
+  const footer = `
+    <button type="button" class="outline" data-action="${wizard.step > 0 ? "wizard-prev" : "wizard-cancel"}">${backLabel}</button>
+    <button type="button" class="primary" data-action="wizard-next" ${nextDisabled ? "disabled" : ""}>${esc(nextLabel)}</button>
+  `;
+  setModal({ title: "新建任务组", body: steps + content, footer });
+}
+
+function renderRangeFieldsHtml() {
+  const range = state.range;
+  if (!range) {
+    return "";
+  }
+  if (range.mode === "all") {
+    const latest = range.latest
+      ? `当前最新消息 #${range.latest}，创建任务后固定，不追随后续新消息。`
+      : range.loadingLatest
+        ? "正在读取当前最新消息..."
+        : range.latestError || "尚未获取到当前最新消息";
+    return `<div class="note">从话题最早的可备份消息（起点 0）回补到创建任务时的最新消息。</div><small class="range-latest">${esc(latest)}</small>`;
+  }
+  const startInput = `<label>起始 ID<input data-input="range-start" inputmode="numeric" placeholder="例如 1200" value="${esc(range.start)}" /></label>`;
+  if (range.mode === "range") {
+    const endInput = `<label>结束 ID<input data-input="range-end" inputmode="numeric" placeholder="例如 1500" value="${esc(range.end)}" /></label>`;
+    const latestInfo = range.latest
+      ? `当前最新消息 #${range.latest}`
+      : range.loadingLatest
+        ? "正在读取当前最新消息..."
+        : range.latestError || "尚未获取到当前最新消息";
+    return `<div class="range-inputs">${startInput}${endInput}</div><small>起始 ID 填 0 表示从头开始。${esc(latestInfo)}</small>`;
+  }
+  const endLabel = range.latest
+    ? `最新消息 #${range.latest}`
+    : range.loadingLatest
+      ? "读取中..."
+      : "待获取";
+  return `<div class="range-inputs">${startInput}<label>结束位置<span>${esc(endLabel)}</span></label></div><small>起始 ID 填 0 表示从头开始。结束位置固定为创建时最新消息。</small>`;
+}
+
+function renderRangeModeButtonsHtml() {
+  const range = state.range;
+  if (!range) {
+    return "";
+  }
+  const modes = [
+    ["all", "全部历史"],
+    ["range", "指定区间"],
+    ["from_to_latest", "从指定 ID 到最新"],
+  ];
+  return modes
+    .map(
+      ([key, label]) =>
+        `<button type="button" class="${range.mode === key ? "selected" : ""}" aria-pressed="${range.mode === key ? "true" : "false"}" data-action="range-mode" data-mode="${key}">${esc(label)}</button>`
+    )
+    .join("");
+}
+
+function renderRangeDialog() {
+  const range = state.range;
+  if (!range) {
+    return;
+  }
+  const body = `
+    <div class="range-path"><strong># ${esc(range.topicTitle)}</strong>${icon("arrow")}<span>${esc(range.targetLabel)}</span></div>
+    <div class="range-label">源群消息范围</div>
+    <div class="modes" role="group" aria-label="回补方式">${renderRangeModeButtonsHtml()}</div>
+    <div id="rangeFields">${renderRangeFieldsHtml()}</div>
+    <p class="range-tip">仅回补该话题的消息。起止 ID 都包含在内，相册只取区间内的成员。</p>
+  `;
+  const disabled = range.loadingLatest || !range.latest;
+  const footer = `
+    <button type="button" class="outline" data-action="modal-close">取消</button>
+    <button type="button" class="primary" data-action="range-review" ${disabled ? "disabled" : ""}>核对范围</button>
+  `;
+  setModal({ title: "回补历史消息", body, footer });
+}
+
+function renderRangeReviewDialog() {
+  const range = state.range;
+  if (!range || !range.validated) {
+    renderRangeDialog();
+    return;
+  }
+  const { mode, start, end } = range.validated;
+  const startLabel = start === 0 ? "最早消息" : `#${start}`;
+  const rangeLabel = `${startLabel} 至 #${end}`;
+  const facts = [
+    ["源话题", `${range.groupTitle} / ${range.topicTitle}`],
+    ["目标频道", range.targetLabel],
+    ["消息范围", rangeLabel],
+    ["结束位置", mode === "range" ? "指定消息（含）" : "创建时固定，不追随后续新消息"],
+  ];
+  const lines = facts
+    .map(
+      ([label, value]) =>
+        `<div class="range-fact"><small>${esc(label)}</small><strong>${esc(value)}</strong></div>`
+    )
+    .join("");
+  const body = `${lines}<p class="notice" style="margin:16px 0 0">目标频道中已有的消息可能重复。消息 ID 可能不连续，实际条数以该话题为准。</p>`;
+  const footer = `<button type="button" class="outline" data-action="range-back">修改范围</button><button type="button" class="primary" data-action="range-submit">加入恢复队列</button>`;
+  setModal({ title: "确认回补范围", body, footer });
+}
+
+/* ---------- 更新中心进度 ---------- */
+
+function startUpdateProgressPolling() {
+  const timer = setInterval(async () => {
+    try {
+      const progress = await api("/api/update/progress");
+      state.updateProgress = progress;
+      const box = document.getElementById("updateProgressBox");
+      if (box) {
+        box.innerHTML = renderUpdateProgressHtml();
       }
-      if (fromEnv) {
-        details.push("该管理员来源为环境变量 ADMIN_IDS；重启后仍保持移除，重新添加可恢复。");
-      }
-      const confirmed = await askConfirm(
-        "删除 Bot 管理员",
-        `确认删除 Bot 管理员 ${userId} 吗？`,
-        details,
-        "确认删除",
-        "danger"
-      );
-      if (!confirmed) {
-        return;
-      }
+    } catch (error) {
+      // 应用重启期间接口不可用属于预期情况。
+    }
+  }, 600);
+  return () => clearInterval(timer);
+}
+
+function waitForRestartAndReload(expectedVersion, maxWaitMs = 90000) {
+  const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+  return (async () => {
+    await sleep(3500);
+    const startedAt = Date.now();
+    const expected = normalizeVersionText(expectedVersion);
+    while (Date.now() - startedAt < maxWaitMs) {
       try {
-        setButtonBusy(deleteBtn, true, "删除中...");
-        const result = await api(`/api/settings/bot-admins/${encodeURIComponent(userId)}`, {
-          method: "DELETE",
+        const response = await fetch("/api/update/status", {
+          credentials: "same-origin",
+          cache: "no-store",
         });
-        if (result && Array.isArray(result.admins)) {
-          renderBotAdmins(result);
-        } else {
-          await refreshBotAdmins();
-        }
-        if (result && result.removed === false) {
-          showToast("该用户已不是 Bot 管理员", "info");
-        } else {
-          showToast(`已删除 Bot 管理员 ${userId}`, "success");
+        if (response.ok) {
+          const status = await response.json();
+          const current = normalizeVersionText(status.current_version);
+          if (!expected || current === expected) {
+            toast("应用已重启并运行目标版本，正在刷新页面", "success");
+            setTimeout(() => window.location.reload(), 800);
+            return;
+          }
         }
       } catch (error) {
-        showError(error, "删除 Bot 管理员失败");
-        try {
-          await refreshBotAdmins();
-        } catch (refreshError) {
-          // 保留原始错误提示。
-        }
-      } finally {
-        setButtonBusy(deleteBtn, false);
+        // 服务重启期间连接失败属于预期情况，继续等待。
       }
+      await sleep(2000);
+    }
+    toast("应用重启时间较长，请稍后手动刷新页面", "warning");
+  })();
+}
+
+async function refreshUpdateStatus() {
+  const status = await api("/api/update/status");
+  state.updateStatus = status;
+  if (status && status.progress && !state.updateBusy) {
+    state.updateProgress = status.progress;
+  }
+  return status;
+}
+
+/* ---------- 事件处理 ---------- */
+
+function setAdminInputError(message) {
+  state.adminInputError = message || "";
+  const el = document.getElementById("adminError");
+  const input = document.getElementById("botAdminUid");
+  if (el) {
+    el.textContent = message || "";
+    el.classList.toggle("is-hidden", !message);
+  }
+  if (input) {
+    input.setAttribute("aria-invalid", message ? "true" : "false");
+  }
+}
+
+async function navTo(page, section = -1) {
+  state.page = page;
+  if (section >= 0) {
+    state.settingsOpen = section;
+  }
+  closeModal();
+  render();
+  window.scrollTo(0, 0);
+  await loadAll();
+  if (state.page === page && !document.getElementById("modal").open && !isEditingField()) {
+    render();
+  }
+}
+
+async function toggleGroup(groupId) {
+  if (state.query.trim()) {
+    state.query = "";
+    state.openedGroupId = Number(groupId);
+    render();
+    return;
+  }
+  state.openedGroupId =
+    Number(state.openedGroupId) === Number(groupId) ? null : Number(groupId);
+  render();
+}
+
+async function syncGroup(groupId, button) {
+  const group = findGroup(groupId);
+  if (!group) {
+    return;
+  }
+  try {
+    setBusy(button, true, "同步中...");
+    const result = await api(`/api/source-groups/${encodeURIComponent(groupId)}/sync-topics`, {
+      method: "POST",
     });
-    actions.appendChild(deleteBtn);
-
-    li.appendChild(main);
-    li.appendChild(actions);
-    container.appendChild(li);
+    closeModal();
+    await reloadAndRender();
+    const changed = Number(result.changed || 0);
+    toast(
+      `同步完成，共 ${Number(result.total ?? 0)} 个话题${changed ? `（标题变更 ${changed} 个）` : ""}`,
+      "success"
+    );
+  } catch (error) {
+    showError(error, "同步话题失败");
+    setBusy(button, false);
+    if (document.getElementById("modal").open) {
+      setModalError(errorMessage(error));
+    }
   }
 }
 
-async function refreshBotAdmins() {
-  const payload = await api("/api/settings/bot-admins");
-  renderBotAdmins(payload);
+async function toggleGroupEnabled(groupId, button) {
+  const group = findGroup(groupId);
+  if (!group) {
+    return;
+  }
+  const enabled = Number(group.enabled) !== 1;
+  try {
+    setBusy(button, true, enabled ? "启动中..." : "暂停中...");
+    await api(`/api/source-groups/${encodeURIComponent(groupId)}/enabled`, {
+      method: "POST",
+      body: JSON.stringify({ enabled }),
+    });
+    closeModal();
+    await reloadAndRender();
+    toast(enabled ? "任务组已启动" : "任务组已暂停", "success");
+  } catch (error) {
+    showError(error, "切换任务组状态失败");
+    setBusy(button, false);
+    if (document.getElementById("modal").open) {
+      setModalError(errorMessage(error));
+    }
+  }
 }
 
-async function addBotAdmin() {
-  const input = document.getElementById("bot-admin-user-id");
-  const button = document.getElementById("add-bot-admin-btn");
-  if (!input || !button || button.disabled) {
+async function deleteGroup(groupId) {
+  const group = findGroup(groupId);
+  if (!group) {
     return;
   }
-  const normalized = normalizeBotAdminUserId(input.value);
-  if (!normalized.ok) {
-    setBotAdminInputError(normalized.message);
+  const confirmed = await askConfirm({
+    title: "删除任务组？",
+    message: `将移除「${group.title || "未命名任务组"}」和关联的话题、绑定及恢复记录。`,
+    details: ["该操作不可撤销。"],
+    confirmText: "确认删除",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    openGroupOptions(groupId);
+    return;
+  }
+  try {
+    await api(`/api/source-groups/${encodeURIComponent(groupId)}`, { method: "DELETE" });
+    state.openedGroupId = null;
+    await reloadAndRender();
+    toast("已删除任务组", "success");
+  } catch (error) {
+    showError(error, "删除任务组失败");
+    openGroupOptions(groupId);
+    setModalError(errorMessage(error));
+  }
+}
+
+async function handleGroupMd5Change(select) {
+  const groupId = state.groupModalId;
+  if (!groupId) {
+    return;
+  }
+  const group = findGroup(groupId);
+  const previous = select.value;
+  let oldMode = "inherit";
+  if (group) {
+    if (group.md5_mutation_override === true || Number(group.md5_mutation_override) === 1) {
+      oldMode = "on";
+    } else if (group.md5_mutation_override === false || Number(group.md5_mutation_override) === 0) {
+      oldMode = "off";
+    }
+  }
+  select.disabled = true;
+  try {
+    await api(`/api/source-groups/${encodeURIComponent(groupId)}/md5-override`, {
+      method: "POST",
+      body: JSON.stringify({ mode: select.value }),
+    });
+    await loadAll();
+    render();
+    const label =
+      select.value === "on" ? "强制开启" : select.value === "off" ? "强制关闭" : "跟随全局";
+    toast(`MD5 策略已切换为：${label}`, "success");
+  } catch (error) {
+    select.value = oldMode || previous;
+    showError(error, "切换 MD5 策略失败");
+    setModalError(errorMessage(error));
+  } finally {
+    select.disabled = false;
+  }
+}
+
+async function toggleTopic(groupId, topicId, button) {
+  const topic = findTopic(groupId, topicId);
+  if (!topic) {
+    return;
+  }
+  if (!getBinding(groupId, topicId)) {
+    openTopicModal(groupId, topicId);
+    return;
+  }
+  const enabled = Number(topic.enabled) !== 1;
+  const title = String(topic.title || `话题 ${topic.topic_id}`);
+  button.disabled = true;
+  try {
+    await api(
+      `/api/topics/${encodeURIComponent(groupId)}/${encodeURIComponent(topicId)}/enabled`,
+      {
+        method: "POST",
+        body: JSON.stringify({ enabled }),
+      }
+    );
+    topic.enabled = enabled ? 1 : 0;
+    render();
+    toast(`${title} ${enabled ? "已启用" : "已暂停"}`, "success");
+  } catch (error) {
+    button.disabled = false;
+    showError(error, "切换话题启用状态失败");
+  }
+}
+
+async function saveTopic(button) {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const channelRef = String(tm.channelValue || "").trim();
+  if (!channelRef) {
+    setModalError("请填写目标频道");
+    const input = document.querySelector('#modal [data-input="topic-channel"]');
+    if (input) {
+      input.focus();
+    }
+    return;
+  }
+  const hadBinding = !!getBinding(tm.groupId, tm.topicId);
+  setBusy(button, true, "保存中...");
+  setModalError("");
+  try {
+    const result = await api("/api/bindings", {
+      method: "POST",
+      body: JSON.stringify({
+        source_group_id: tm.groupId,
+        topic_id: tm.topicId,
+        channel_ref: channelRef,
+      }),
+    });
+    const topic = findTopic(tm.groupId, tm.topicId);
+    if (topic && Number(topic.enabled) !== 1) {
+      await api(
+        `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/enabled`,
+        { method: "POST", body: JSON.stringify({ enabled: true }) }
+      );
+    }
+    state.topicModal = null;
+    closeModal();
+    await reloadAndRender();
+    const cleanup = (result && result.cleanup) || {};
+    const extras = [];
+    if (Number(cleanup.queue_deleted || 0) > 0) {
+      extras.push(`清理旧恢复任务 ${cleanup.queue_deleted} 个`);
+    }
+    if (Number(cleanup.running_marked_stopping || 0) > 0) {
+      extras.push(`标记停止运行中任务 ${cleanup.running_marked_stopping} 个`);
+    }
+    toast(
+      `${hadBinding ? "已保存话题绑定" : "已绑定并启用"}${extras.length ? `（${extras.join("，")}）` : ""}`,
+      "success"
+    );
+  } catch (error) {
+    showError(error, "保存话题失败");
+    setBusy(button, false);
+    setModalError(errorMessage(error));
+  }
+}
+
+async function uploadTopicAvatar(button) {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const input = document.getElementById("topic-photo");
+  const file = input && input.files && input.files.length ? input.files[0] : null;
+  if (!file) {
+    toast("请先选择头像图片", "warning");
+    if (input) {
+      input.focus();
+    }
+    return;
+  }
+  if (file.type && !file.type.startsWith("image/")) {
+    toast("请选择图片格式的文件作为头像", "warning");
     input.focus();
     return;
   }
-  setBotAdminInputError("");
-  const userId = normalized.userId;
-  if (botAdminUserIds.has(userId)) {
-    setBotAdminInputError("该 Telegram 用户 ID 已是 Bot 管理员");
+  if (file.size > 15 * 1024 * 1024) {
+    toast("头像文件过大，请控制在 15MB 内", "warning");
     input.focus();
     return;
   }
-  const confirmed = await askConfirm(
-    "添加 Bot 管理员",
-    `确认将 Telegram 用户 ${userId} 添加为 Bot 管理员吗？`,
-    ["添加后该用户可在 Telegram 私聊 Bot 登录并管理任务、更新。"],
-    "确认添加",
-    "primary"
+  try {
+    setBusy(button, true, "上传中...");
+    const formData = new FormData();
+    formData.append("avatar", file);
+    await api(
+      `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/avatar`,
+      { method: "POST", body: formData }
+    );
+    await loadAll();
+    render();
+    renderTopicModal();
+    toast("头像已保存，绑定或恢复频道时自动应用", "success");
+  } catch (error) {
+    showError(error, "上传头像失败");
+    setModalError(errorMessage(error));
+    setBusy(button, false);
+  }
+}
+
+async function clearTopicAvatar() {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "清空头像",
+    message: `确认清空话题 #${tm.topicId} 的头像配置吗？`,
+    details: ["已上传的头像文件会被删除，频道现有头像不会被立即修改。"],
+    confirmText: "清空头像",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    renderTopicModal();
+    return;
+  }
+  try {
+    await api(
+      `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/avatar`,
+      { method: "DELETE" }
+    );
+    await loadAll();
+    render();
+    renderTopicModal();
+    toast(`话题 #${tm.topicId} 的头像配置已清空`, "success");
+  } catch (error) {
+    showError(error, "清空头像失败");
+    renderTopicModal();
+    setModalError(errorMessage(error));
+  }
+}
+
+async function unbindTopic() {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const binding = getBinding(tm.groupId, tm.topicId);
+  if (!binding) {
+    return;
+  }
+  const topic = findTopic(tm.groupId, tm.topicId);
+  const title = String((topic && topic.title) || `话题 ${tm.topicId}`);
+  const target = bindingLabel(binding);
+  const confirmed = await askConfirm({
+    title: "解除绑定？",
+    message: `「${title}」将停止向「${target}」备份。`,
+    details: ["解除后会同时清理该话题相关的封禁记录与未执行恢复任务。"],
+    confirmText: "解除绑定",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    renderTopicModal();
+    return;
+  }
+  try {
+    const result = await api(
+      `/api/bindings/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}`,
+      { method: "DELETE" }
+    );
+    const cleanup = (result && result.cleanup) || {};
+    state.topicModal = null;
+    closeModal();
+    await reloadAndRender();
+    const extras = [];
+    if (Number(cleanup.banned_deleted || 0) > 0) {
+      extras.push(`清理封禁记录 ${cleanup.banned_deleted} 条`);
+    }
+    if (Number(cleanup.queue_deleted || 0) > 0) {
+      extras.push(`删除恢复任务 ${cleanup.queue_deleted} 个`);
+    }
+    toast(`已解除绑定${extras.length ? `（${extras.join("，")}）` : ""}`, "success");
+  } catch (error) {
+    showError(error, "解除绑定失败");
+    renderTopicModal();
+    setModalError(errorMessage(error));
+  }
+}
+
+async function startBackfillFromTopic() {
+  const tm = state.topicModal;
+  if (!tm) {
+    return;
+  }
+  const binding = getBinding(tm.groupId, tm.topicId);
+  if (!binding) {
+    return;
+  }
+  const boundRef = String(binding.channel_chat_id);
+  const currentRef = String(tm.channelValue || "").trim();
+  if (currentRef !== boundRef) {
+    setModalError("请先保存目标频道的变更，再回补历史消息。");
+    return;
+  }
+  const active = (state.queue || []).find(
+    (item) =>
+      Number(item.source_group_id) === Number(tm.groupId) &&
+      Number(item.topic_id) === Number(tm.topicId) &&
+      ACTIVE_QUEUE_STATUSES.has(String(item.status || ""))
   );
+  if (active) {
+    state.topicModal = null;
+    closeModal();
+    state.page = 2;
+    render();
+    toast("该话题已有恢复任务，请继续或删除原任务", "warning");
+    return;
+  }
+  const group = findGroup(tm.groupId);
+  const topic = findTopic(tm.groupId, tm.topicId);
+  state.range = {
+    groupId: tm.groupId,
+    topicId: tm.topicId,
+    groupTitle: String((group && group.title) || `任务组 #${tm.groupId}`),
+    topicTitle: String((topic && topic.title) || `话题 ${tm.topicId}`),
+    targetLabel: bindingLabel(binding) || boundRef,
+    mode: "all",
+    start: "",
+    end: "",
+    latest: null,
+    loadingLatest: true,
+    latestError: "",
+    validated: null,
+  };
+  state.topicModal = null;
+  renderRangeDialog();
+  const range = state.range;
+  try {
+    const result = await api(
+      `/api/queue/recovery/topic-latest?source_group_id=${encodeURIComponent(tm.groupId)}&topic_id=${encodeURIComponent(tm.topicId)}`
+    );
+    if (state.range !== range) {
+      return;
+    }
+    range.latest = Number(result.latest_message_id) || null;
+    range.loadingLatest = false;
+  } catch (error) {
+    if (state.range !== range) {
+      return;
+    }
+    range.loadingLatest = false;
+    range.latestError = errorMessage(error);
+  }
+  if (state.range === range && document.getElementById("modal")?.open) {
+    renderRangeDialog();
+    if (range.latestError) {
+      setModalError(range.latestError);
+    }
+  }
+}
+
+function parseRangeInput(raw, allowZeroOnly = false) {
+  const text = String(raw ?? "").trim();
+  if (!/^[0-9]+$/.test(text)) {
+    return null;
+  }
+  const value = Number(text);
+  if (!Number.isSafeInteger(value)) {
+    return null;
+  }
+  if (!allowZeroOnly && value < 0) {
+    return null;
+  }
+  return value;
+}
+
+function reviewRange() {
+  const range = state.range;
+  if (!range) {
+    return;
+  }
+  const latest = Number(range.latest || 0);
+  if (!latest) {
+    setModalError("尚未获取到话题最新消息，请稍后重试。");
+    return;
+  }
+  let start = 0;
+  let end = latest;
+  if (range.mode === "all") {
+    start = 0;
+    end = latest;
+  } else {
+    const parsedStart = parseRangeInput(range.start);
+    if (parsedStart === null) {
+      setModalError("起始 ID 请输入 0 或正整数。");
+      return;
+    }
+    start = parsedStart;
+    if (range.mode === "range") {
+      const parsedEnd = parseRangeInput(range.end);
+      if (parsedEnd === null || parsedEnd < 1) {
+        setModalError("结束 ID 请输入正整数。");
+        return;
+      }
+      end = parsedEnd;
+    } else {
+      end = latest;
+    }
+  }
+  if (start > end) {
+    setModalError("起始 ID 不能大于结束 ID。");
+    return;
+  }
+  if (end > latest) {
+    setModalError(`所选范围超过当前最新消息 #${latest}。`);
+    return;
+  }
+  range.validated = { mode: range.mode, start, end };
+  renderRangeReviewDialog();
+}
+
+async function submitRange(button) {
+  const range = state.range;
+  if (!range || !range.validated) {
+    return;
+  }
+  const { mode, start, end } = range.validated;
+  setBusy(button, true, "加入中...");
+  setModalError("");
+  try {
+    await api("/api/queue/recovery/backfill", {
+      method: "POST",
+      body: JSON.stringify({
+        source_group_id: range.groupId,
+        topic_id: range.topicId,
+        mode,
+        start_message_id: mode === "all" ? 0 : start,
+        end_message_id: mode === "range" ? end : null,
+      }),
+    });
+    state.range = null;
+    closeModal();
+    state.page = 2;
+    state.openedQueueId = null;
+    await reloadAndRender();
+    toast("已加入恢复队列", "success");
+  } catch (error) {
+    showError(error, "加入恢复队列失败");
+    setBusy(button, false);
+    setModalError(errorMessage(error));
+  }
+}
+
+async function wizardAdvance(button) {
+  const wizard = state.wizard;
+  if (!wizard) {
+    return;
+  }
+  if (wizard.step === 0) {
+    const sourceRef = String(wizard.sourceRef || "").trim();
+    if (!sourceRef) {
+      setModalError("请填写源超级群");
+      return;
+    }
+    setBusy(button, true, "同步中...");
+    setModalError("");
+    try {
+      const group = await api("/api/source-groups", {
+        method: "POST",
+        body: JSON.stringify({ chat_ref: sourceRef }),
+      });
+      const synced = await api(
+        `/api/source-groups/${encodeURIComponent(group.id)}/sync-topics`,
+        { method: "POST" }
+      );
+      wizard.groupId = group.id;
+      wizard.sourceTitle = String(group.title || sourceRef);
+      wizard.topics = Array.isArray(synced.topics) ? synced.topics : [];
+      wizard.selectedTopicId = null;
+      wizard.selectedTopicTitle = "";
+      wizard.step = 1;
+      renderWizardDialog();
+    } catch (error) {
+      showError(error, "添加任务组失败");
+      setModalError(errorMessage(error));
+      setBusy(button, false);
+    }
+    return;
+  }
+  if (wizard.step === 1) {
+    if (!wizard.selectedTopicId) {
+      setModalError("请先选择一个话题");
+      return;
+    }
+    wizard.step = 2;
+    renderWizardDialog();
+    return;
+  }
+  const channelRef = String(wizard.channelRef || "").trim();
+  if (!channelRef) {
+    setModalError("请填写目标频道");
+    return;
+  }
+  setBusy(button, true, "绑定中...");
+  setModalError("");
+  try {
+    await api("/api/bindings", {
+      method: "POST",
+      body: JSON.stringify({
+        source_group_id: wizard.groupId,
+        topic_id: wizard.selectedTopicId,
+        channel_ref: channelRef,
+      }),
+    });
+    await api(
+      `/api/topics/${encodeURIComponent(wizard.groupId)}/${encodeURIComponent(wizard.selectedTopicId)}/enabled`,
+      { method: "POST", body: JSON.stringify({ enabled: true }) }
+    );
+    const groupId = wizard.groupId;
+    const topicTitle = wizard.selectedTopicTitle;
+    state.wizard = null;
+    closeModal();
+    state.page = 0;
+    state.filter = 0;
+    state.query = "";
+    state.openedGroupId = Number(groupId);
+    await reloadAndRender();
+    toast(`已启用「${topicTitle}」备份`, "success");
+  } catch (error) {
+    showError(error, "绑定频道失败");
+    setModalError(errorMessage(error));
+    setBusy(button, false);
+  }
+}
+
+function wizardPrev() {
+  const wizard = state.wizard;
+  if (!wizard) {
+    return;
+  }
+  if (wizard.step > 0) {
+    wizard.step -= 1;
+  }
+  renderWizardDialog();
+}
+
+function openStandbyAdd() {
+  const body = `
+    <label class="field">每行填写一个频道<textarea id="standbyInput" rows="4" placeholder="@channel_name"></textarea></label>
+    <small>支持 -100 开头频道 ID、@用户名、t.me 链接或频道消息链接。</small>
+  `;
+  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="standby-submit">加入备用池</button>`;
+  setModal({ title: "添加备用频道", body, footer });
+}
+
+async function submitStandbyAdd(button) {
+  const input = document.getElementById("standbyInput");
+  const refsText = String((input && input.value) || "").trim();
+  if (!refsText) {
+    setModalError("请至少填写一个频道");
+    if (input) {
+      input.focus();
+    }
+    return;
+  }
+  try {
+    setBusy(button, true, "添加中...");
+    setModalError("");
+    const result = await api("/api/channels/standby/batch", {
+      method: "POST",
+      body: JSON.stringify({ refs_text: refsText }),
+    });
+    closeModal();
+    await reloadAndRender();
+    const failed = Array.isArray(result.failed) ? result.failed : [];
+    if (failed.length > 0) {
+      await showInfo({
+        title: "批量添加完成（部分失败）",
+        message: `新增 ${result.added ?? 0} 个，更新 ${result.updated ?? 0} 个，失败 ${failed.length} 个。`,
+        details: failed.slice(0, 8).map((item) => `${item.ref}：${item.error}`),
+      });
+    } else {
+      toast(
+        `已添加 ${result.added ?? 0} 个备用频道${Number(result.updated ?? 0) ? `，更新 ${result.updated} 个` : ""}`,
+        "success"
+      );
+    }
+  } catch (error) {
+    showError(error, "添加备用频道失败");
+    setModalError(errorMessage(error));
+    setBusy(button, false);
+  }
+}
+
+async function removeStandby(chatId) {
+  const confirmed = await askConfirm({
+    title: "移除备用频道？",
+    message: `将频道 ${chatId} 移出备用池。`,
+    details: [],
+    confirmText: "确认移除",
+    cancelText: "取消",
+    tone: "danger",
+  });
   if (!confirmed) {
     return;
   }
   try {
-    setButtonBusy(button, true, "添加中...");
-    const result = await api("/api/settings/bot-admins", {
-      method: "POST",
-      body: JSON.stringify({ user_id: userId }),
-    });
-    input.value = "";
-    setBotAdminInputError("");
-    if (result && Array.isArray(result.admins)) {
-      renderBotAdmins(result);
-    } else {
-      await refreshBotAdmins();
-    }
-    showToast(`已添加 Bot 管理员 ${userId}`, "success");
+    await api(`/api/channels/standby/${encodeURIComponent(chatId)}`, { method: "DELETE" });
+    state.standbySelected.delete(Number(chatId));
+    await reloadAndRender();
+    toast("已移除备用频道", "success");
   } catch (error) {
-    const errorMessage = error && error.message ? error.message : String(error || "未知错误");
-    if (errorMessage.includes("Telegram 用户 ID") || errorMessage.includes("已是 Bot 管理员")) {
-      setBotAdminInputError(errorMessage);
-      input.focus();
+    showError(error, "移除备用频道失败");
+  }
+}
+
+async function checkStandby(button) {
+  try {
+    setBusy(button, true, "检查中...");
+    const result = await api("/api/channels/refresh-standby", { method: "POST" });
+    await reloadAndRender();
+    if (result.warning) {
+      toast(result.warning, "warning");
     } else {
-      showError(error, "添加 Bot 管理员失败");
-    }
-    try {
-      await refreshBotAdmins();
-    } catch (refreshError) {
-      // 保留原始错误提示。
-    }
-  } finally {
-    setButtonBusy(button, false);
-  }
-}
-
-function renderEmptyState(container, text, tagName = "li") {
-  const item = document.createElement(tagName);
-  item.className = "empty-state";
-  item.textContent = text;
-  container.appendChild(item);
-}
-
-async function refreshSourceGroups() {
-  const [list, settings] = await Promise.all([
-    api("/api/source-groups"),
-    api("/api/settings/clone"),
-  ]);
-  const globalMd5 = !!settings.md5_mutation_enabled;
-  updateOverviewCount("overview-source-count", list.length);
-
-  const container = document.getElementById("source-group-list");
-  if (!container) {
-    return;
-  }
-  container.innerHTML = "";
-  if (list.length === 0) {
-    renderEmptyState(container, "暂无任务组，请在上方输入超级群并添加。");
-  }
-
-  const existingIds = new Set();
-  for (const item of list) {
-    existingIds.add(Number(item.id));
-    const override = item.md5_mutation_override;
-    let md5Text = `跟随全局（${globalMd5 ? "开" : "关"}）`;
-    let md5Tone = "muted";
-    let md5Next = "on";
-    if (override === null || typeof override === "undefined") {
-      md5Text = `跟随全局（${globalMd5 ? "开" : "关"}）`;
-      md5Tone = "muted";
-      md5Next = "on";
-    } else if (Number(override) === 1 || override === true) {
-      md5Text = "强制开启";
-      md5Tone = "warn";
-      md5Next = "off";
-    } else {
-      md5Text = "强制关闭";
-      md5Tone = "info";
-      md5Next = "inherit";
-    }
-
-    const isSelected = Number(currentSourceId) === Number(item.id);
-    const li = document.createElement("li");
-    li.className = `entity-card${isSelected ? " is-active" : ""}`;
-    li.innerHTML = `
-      <div class="entity-main">
-        <div class="entity-heading">
-          <strong class="entity-title">${escapeHtml(item.title || "未命名任务组")}</strong>
-          ${statusChip(item.enabled ? "启用中" : "已停用", item.enabled ? "ok" : "muted")}
-          ${statusChip(`MD5：${md5Text}`, md5Tone)}
-        </div>
-        <p class="entity-meta">群组 ID：${escapeHtml(item.chat_id)} · 记录 ID：${escapeHtml(item.id)}</p>
-      </div>
-      <div class="entity-actions">
-        <button type="button" class="btn-secondary btn-sm" data-action="select" data-id="${escapeHtml(item.id)}">${isSelected ? "已选择" : "选择"}</button>
-        <button type="button" class="btn-secondary btn-sm" data-action="sync" data-id="${escapeHtml(item.id)}">同步话题</button>
-        <button type="button" class="btn-secondary btn-sm" data-action="toggle" data-id="${escapeHtml(item.id)}" data-enabled="${item.enabled ? 0 : 1}">
-          ${item.enabled ? "停用" : "启用"}
-        </button>
-        <button type="button" class="btn-secondary btn-sm" data-action="md5" data-id="${escapeHtml(item.id)}" data-mode="${md5Next}">切换 MD5 策略</button>
-        <button type="button" class="btn-danger btn-sm" data-action="delete" data-id="${escapeHtml(item.id)}">删除</button>
-      </div>
-    `;
-    container.appendChild(li);
-  }
-
-  if (currentSourceId && !existingIds.has(Number(currentSourceId))) {
-    currentSourceId = null;
-    setText("current-source-id", "未选择");
-    const topicsBody = document.getElementById("topics-body");
-    if (topicsBody) {
-      topicsBody.innerHTML = "";
-    }
-    updateOverviewCount("overview-topic-count", 0);
-  }
-
-  container.querySelectorAll("button[data-action]").forEach((btn) => {
-    btn.addEventListener("click", async () => {
-      const id = Number(btn.dataset.id);
-      const action = btn.dataset.action;
-      try {
-        if (action === "select") {
-          currentSourceId = id;
-          setText("current-source-id", String(id));
-          await refreshTopics();
-          document.getElementById("section-topics-bindings")?.scrollIntoView({
-            behavior: "smooth",
-            block: "start",
-          });
-        } else if (action === "sync") {
-          setButtonBusy(btn, true, "同步中...");
-          const result = await api(`/api/source-groups/${id}/sync-topics`, { method: "POST" });
-          if (Number(currentSourceId) === id) {
-            await refreshTopics();
-          }
-          await refreshSourceGroups();
-          const summary = `共发现 ${result.total ?? 0} 个话题，标题变更 ${result.changed ?? 0} 个。`;
-          const samples = result.changed_samples || [];
-          if (samples.length > 0) {
-            const details = samples
-              .slice(0, 5)
-              .map((x) => `话题 #${x.topic_id}：${x.old_title || "（空）"} → ${x.new_title || "（空）"}`);
-            await showInfo("话题同步完成", summary, details);
-          } else {
-            showToast(summary, "success", "话题同步完成");
-          }
-        } else if (action === "toggle") {
-          const enabled = Number(btn.dataset.enabled) === 1;
-          setButtonBusy(btn, true, enabled ? "启用中..." : "停用中...");
-          await api(`/api/source-groups/${id}/enabled`, {
-            method: "POST",
-            body: JSON.stringify({ enabled }),
-          });
-          await refreshSourceGroups();
-          showToast(enabled ? "任务组已启用" : "任务组已停用", "success");
-        } else if (action === "md5") {
-          const mode = String(btn.dataset.mode || "inherit");
-          setButtonBusy(btn, true, "切换中...");
-          await api(`/api/source-groups/${id}/md5-override`, {
-            method: "POST",
-            body: JSON.stringify({ mode }),
-          });
-          await refreshSourceGroups();
-          const modeLabel = mode === "on" ? "强制开启" : mode === "off" ? "强制关闭" : "跟随全局";
-          showToast(`MD5 策略已切换为：${modeLabel}`, "success");
-        } else if (action === "delete") {
-          const confirmed = await askConfirm(
-            "删除任务组",
-            `确认删除任务组 #${id} 吗？该操作不可撤销。`,
-            ["将同时删除该任务组下的话题、频道绑定、封禁记录与恢复队列。"],
-            "确认删除",
-            "danger"
-          );
-          if (!confirmed) {
-            return;
-          }
-          setButtonBusy(btn, true, "删除中...");
-          const result = await api(`/api/source-groups/${id}`, { method: "DELETE" });
-          if (Number(currentSourceId) === id) {
-            currentSourceId = null;
-            setText("current-source-id", "未选择");
-            const topicsBody = document.getElementById("topics-body");
-            if (topicsBody) {
-              topicsBody.innerHTML = "";
-            }
-            updateOverviewCount("overview-topic-count", 0);
-          }
-          await Promise.all([
-            refreshSourceGroups(),
-            refreshBindings(),
-            refreshBanned(),
-            refreshQueue(),
-          ]);
-          await showInfo("任务组已删除", `任务组 #${id} 已删除。`, [
-            `已删除话题：${result.topics || 0} 个`,
-            `已删除绑定：${result.topic_bindings || 0} 个`,
-            `已删除封禁记录：${result.banned_channels || 0} 条`,
-            `已删除恢复任务：${result.recovery_queue || 0} 个`,
-          ]);
-        }
-      } catch (error) {
-        showError(error, "任务组操作失败");
-      } finally {
-        setButtonBusy(btn, false);
-      }
-    });
-  });
-}
-
-async function refreshTopics() {
-  const body = document.getElementById("topics-body");
-  if (!body) {
-    return;
-  }
-  body.innerHTML = "";
-  if (!currentSourceId) {
-    updateOverviewCount("overview-topic-count", 0);
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 5;
-    td.className = "empty-cell";
-    td.textContent = "请先在“超级群任务组”中选择一个任务组。";
-    tr.appendChild(td);
-    body.appendChild(tr);
-    return;
-  }
-
-  const [topics, bindings] = await Promise.all([
-    api(`/api/topics?source_group_id=${currentSourceId}`),
-    api(`/api/bindings?source_group_id=${currentSourceId}`),
-  ]);
-  updateOverviewCount("overview-topic-count", topics.length);
-
-  if (topics.length === 0) {
-    const tr = document.createElement("tr");
-    const td = document.createElement("td");
-    td.colSpan = 5;
-    td.className = "empty-cell";
-    td.textContent = "当前任务组暂无话题，请点击“同步当前任务组话题”。";
-    tr.appendChild(td);
-    body.appendChild(tr);
-    return;
-  }
-
-  const bindingMap = new Map();
-  for (const b of bindings) {
-    bindingMap.set(String(b.topic_id), b);
-  }
-
-  for (const topic of topics) {
-    const tr = document.createElement("tr");
-    const binding = bindingMap.get(String(topic.topic_id));
-    const avatarConfigured = !!(topic.avatar_path && String(topic.avatar_path).trim());
-    const avatarUrl = avatarConfigured
-      ? `/api/topics/${currentSourceId}/${topic.topic_id}/avatar?v=${encodeURIComponent(
-          topic.avatar_updated_at || topic.updated_at || ""
-        )}`
-      : "";
-    const channelValue = binding ? binding.channel_chat_id : "";
-    const bindingMeta = binding
-      ? `<small class="binding-meta">${statusChip(binding.active ? "生效中" : "已停用", binding.active ? "ok" : "muted")} ${escapeHtml(binding.channel_title || "")}</small>`
-      : "";
-
-    tr.innerHTML = `
-      <td class="cell-id">#${escapeHtml(topic.topic_id)}</td>
-      <td>${escapeHtml(topic.title)}</td>
-      <td>
-        <label class="switch-inline">
-          <input type="checkbox" ${topic.enabled ? "checked" : ""} data-topic-id="${escapeHtml(topic.topic_id)}" data-type="enabled" />
-          <span>${topic.enabled ? "启用" : "停用"}</span>
-        </label>
-      </td>
-      <td>
-        <div class="cell-form">
-          <input placeholder="频道 ID / @用户名 / 链接" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="channel" value="${escapeHtml(channelValue)}" />
-          <div class="table-actions">
-            <button type="button" class="btn-sm" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="bind">绑定</button>
-            <button type="button" class="btn-secondary btn-sm" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="unbind" ${binding ? "" : "disabled"}>解除绑定</button>
-            <button type="button" class="btn-secondary btn-sm" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="start-recovery">开始恢复</button>
-          </div>
-          ${bindingMeta}
-        </div>
-      </td>
-      <td>
-        <div class="cell-avatar">
-          <small>${avatarConfigured ? "已配置头像" : "未配置头像"}</small>
-          ${avatarConfigured ? `<img class="topic-avatar-preview" src="${escapeHtml(avatarUrl)}" alt="话题头像预览" />` : ""}
-          <input type="file" accept="image/*" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="avatar-file" aria-label="选择话题头像" />
-          <div class="table-actions">
-            <button type="button" class="btn-sm" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="upload-avatar">上传头像</button>
-            <button type="button" class="btn-secondary btn-sm" data-topic-id="${escapeHtml(topic.topic_id)}" data-type="clear-avatar" ${avatarConfigured ? "" : "disabled"}>清空头像</button>
-          </div>
-        </div>
-      </td>
-    `;
-
-    body.appendChild(tr);
-  }
-
-  body.querySelectorAll("input[data-type='enabled']").forEach((checkbox) => {
-    checkbox.addEventListener("change", async () => {
-      const topicId = Number(checkbox.dataset.topicId);
-      const enabled = checkbox.checked;
-      checkbox.disabled = true;
-      try {
-        await api(`/api/topics/${currentSourceId}/${topicId}/enabled`, {
-          method: "POST",
-          body: JSON.stringify({ enabled }),
-        });
-        const label = checkbox.parentElement?.querySelector("span");
-        if (label) {
-          label.textContent = enabled ? "启用" : "停用";
-        }
-        showToast(`话题 #${topicId} 已${enabled ? "启用" : "停用"}`, "success");
-      } catch (error) {
-        checkbox.checked = !enabled;
-        showError(error, "切换话题启用状态失败");
-      } finally {
-        checkbox.disabled = false;
-      }
-    });
-  });
-
-  body.querySelectorAll("button[data-type='bind']").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const topicId = Number(button.dataset.topicId);
-      const input = body.querySelector(`input[data-type='channel'][data-topic-id='${topicId}']`);
-      const channelRef = ((input && input.value) || "").trim();
-      if (!requireText(channelRef, "请输入频道 ID、@用户名或链接", input)) {
-        return;
-      }
-      try {
-        setButtonBusy(button, true, "绑定中...");
-        const result = await api("/api/bindings", {
-          method: "POST",
-          body: JSON.stringify({
-            source_group_id: currentSourceId,
-            topic_id: topicId,
-            channel_ref: channelRef,
-          }),
-        });
-        await refreshBindings();
-        await refreshTopics();
-        const cleanup = result.cleanup || {};
-        const queueDeleted = Number(cleanup.queue_deleted || 0);
-        const runningStopped = Number(cleanup.running_marked_stopping || 0);
-        if (queueDeleted > 0 || runningStopped > 0) {
-          await showInfo("绑定成功", `话题 #${topicId} 已绑定到目标频道。`, [
-            `已清理旧恢复任务：${queueDeleted} 个`,
-            `已标记停止的运行中任务：${runningStopped} 个`,
-          ]);
-        } else {
-          showToast(`话题 #${topicId} 绑定成功`, "success");
-        }
-      } catch (error) {
-        showError(error, "绑定频道失败");
-      } finally {
-        setButtonBusy(button, false);
-      }
-    });
-  });
-
-  body.querySelectorAll("button[data-type='start-recovery']").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const topicId = Number(button.dataset.topicId);
-      const input = body.querySelector(`input[data-type='channel'][data-topic-id='${topicId}']`);
-      const channelRef = ((input && input.value) || "").trim();
-      if (!requireText(channelRef, "请先输入并绑定频道 ID、@用户名或链接", input)) {
-        return;
-      }
-      const confirmed = await askConfirm(
-        "开始恢复任务",
-        `确认为话题 #${topicId} 创建恢复任务吗？`,
-        [`目标频道：${channelRef}`, "任务创建后将由后台自动执行。"],
-        "开始恢复",
-        "primary"
+      const removed = Number(result.removed || 0);
+      toast(
+        `可用频道 ${Number(result.standby_count ?? result.discovered ?? 0)} 个${removed ? `，移除失效 ${removed} 个` : ""}`,
+        "success"
       );
-      if (!confirmed) {
-        return;
-      }
-      try {
-        setButtonBusy(button, true, "创建中...");
-        await api("/api/queue/recovery/manual-start", {
-          method: "POST",
-          body: JSON.stringify({
-            source_group_id: currentSourceId,
-            topic_id: topicId,
-            channel_ref: channelRef,
-            run_now: false,
-          }),
-        });
-        await refreshQueue();
-        await refreshBindings();
-        await refreshStandby();
-        await refreshTopics();
-        showToast(`已为话题 #${topicId} 创建恢复任务，后台将自动执行`, "success");
-      } catch (error) {
-        showError(error, "创建恢复任务失败");
-      } finally {
-        setButtonBusy(button, false);
-      }
-    });
-  });
-
-  body.querySelectorAll("button[data-type='unbind']").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const topicId = Number(button.dataset.topicId);
-      const confirmed = await askConfirm(
-        "解除绑定",
-        `确认解除话题 #${topicId} 的频道绑定吗？`,
-        ["解除后会同时清理该话题相关的封禁记录与未执行恢复任务。"],
-        "解除绑定",
-        "danger"
-      );
-      if (!confirmed) {
-        return;
-      }
-      try {
-        setButtonBusy(button, true, "解除中...");
-        const result = await api(`/api/bindings/${currentSourceId}/${topicId}`, {
-          method: "DELETE",
-        });
-        await refreshQueue();
-        await refreshBanned();
-        await refreshBindings();
-        await refreshTopics();
-
-        const removed = result.removed || {};
-        const cleanup = result.cleanup || {};
-        await showInfo("解除绑定成功", `话题 #${topicId} 已解除频道绑定。`, [
-          `原频道：${removed.channel_chat_id || "-"}`,
-          `清理封禁记录：${Number(cleanup.banned_deleted || 0)} 条`,
-          `删除恢复任务：${Number(cleanup.queue_deleted || 0)} 个`,
-          `停止运行中任务：${Number(cleanup.running_marked_stopping || 0)} 个`,
-        ]);
-      } catch (error) {
-        showError(error, "解除绑定失败");
-      } finally {
-        setButtonBusy(button, false);
-      }
-    });
-  });
-
-  body.querySelectorAll("button[data-type='upload-avatar']").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const topicId = Number(button.dataset.topicId);
-      const input = body.querySelector(`input[data-type='avatar-file'][data-topic-id='${topicId}']`);
-      const file = input && input.files && input.files.length > 0 ? input.files[0] : null;
-      if (!file) {
-        showToast("请先选择头像图片", "warning");
-        if (input) {
-          input.focus();
-        }
-        return;
-      }
-      if (file.type && !file.type.startsWith("image/")) {
-        showToast("请选择图片格式的文件作为头像", "warning");
-        input.focus();
-        return;
-      }
-      if (file.size > 15 * 1024 * 1024) {
-        showToast("头像文件过大，请控制在 15MB 内", "warning");
-        input.focus();
-        return;
-      }
-
-      try {
-        setButtonBusy(button, true, "上传中...");
-        const formData = new FormData();
-        formData.append("avatar", file);
-        await api(`/api/topics/${currentSourceId}/${topicId}/avatar`, {
-          method: "POST",
-          body: formData,
-        });
-        showToast("头像已保存，绑定或恢复频道时自动应用", "success");
-        await refreshTopics();
-      } catch (error) {
-        showError(error, "上传头像失败");
-      } finally {
-        setButtonBusy(button, false);
-      }
-    });
-  });
-
-  body.querySelectorAll("button[data-type='clear-avatar']").forEach((button) => {
-    button.addEventListener("click", async () => {
-      const topicId = Number(button.dataset.topicId);
-      const confirmed = await askConfirm(
-        "清空头像",
-        `确认清空话题 #${topicId} 的头像配置吗？`,
-        ["已上传的头像文件会被删除，频道现有头像不会被立即修改。"],
-        "清空头像",
-        "danger"
-      );
-      if (!confirmed) {
-        return;
-      }
-      try {
-        setButtonBusy(button, true, "清空中...");
-        await api(`/api/topics/${currentSourceId}/${topicId}/avatar`, { method: "DELETE" });
-        await refreshTopics();
-        showToast(`话题 #${topicId} 的头像配置已清空`, "success");
-      } catch (error) {
-        showError(error, "清空头像失败");
-      } finally {
-        setButtonBusy(button, false);
-      }
-    });
-  });
-}
-
-async function refreshStandby() {
-  const list = await api("/api/channels/standby");
-  updateOverviewCount("overview-standby-count", list.length);
-
-  const container = document.getElementById("standby-list");
-  if (!container) {
-    return;
-  }
-  container.innerHTML = "";
-  const validIds = new Set(list.map((item) => Number(item.chat_id)));
-
-  for (const chatId of Array.from(selectedStandbyIds)) {
-    if (!validIds.has(chatId)) {
-      selectedStandbyIds.delete(chatId);
     }
+  } catch (error) {
+    showError(error, "检查备用频道失败");
+    setBusy(button, false);
   }
+}
 
-  if (list.length === 0) {
-    renderEmptyState(container, "备用频道池为空，可在上方批量添加频道。");
+function openStandbyOrganize() {
+  const list = state.standby || [];
+  if (!list.length) {
+    toast("暂无可整理的频道", "info");
+    return;
   }
+  const choices = list
+    .map(
+      (item) =>
+        `<label class="choice"><input type="checkbox" data-change="standby-select" data-chat-id="${esc(item.chat_id)}" ${
+          state.standbySelected.has(Number(item.chat_id)) ? "checked" : ""
+        } />${esc(item.title || `频道 ${item.chat_id}`)}</label>`
+    )
+    .join("");
+  const body = `${choices}<div class="line" style="margin-top:14px"><button type="button" class="red sm" data-action="standby-clear">清空备用池</button></div>`;
+  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="danger" data-action="standby-bulk-remove">移除所选</button>`;
+  setModal({ title: "批量整理", body, footer });
+}
 
-  for (const item of list) {
-    const chatId = Number(item.chat_id);
-    const li = document.createElement("li");
-    li.className = "entity-card";
-
-    const label = document.createElement("label");
-    label.className = "check-inline standby-check";
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.checked = selectedStandbyIds.has(chatId);
-    checkbox.setAttribute("aria-label", `选择备用频道 ${chatId}`);
-    checkbox.addEventListener("change", () => {
-      if (checkbox.checked) {
-        selectedStandbyIds.add(chatId);
-      } else {
-        selectedStandbyIds.delete(chatId);
-      }
-      updateStandbySelectedCount();
+async function bulkRemoveStandby() {
+  const ids = Array.from(state.standbySelected);
+  if (!ids.length) {
+    setModalError("请选择要移除的频道");
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "移除所选频道？",
+    message: `将从备用池移除 ${ids.length} 个频道。`,
+    details: [],
+    confirmText: "确认移除",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    openStandbyOrganize();
+    return;
+  }
+  try {
+    const result = await api("/api/channels/standby/delete", {
+      method: "POST",
+      body: JSON.stringify({ chat_ids: ids }),
     });
-    const titleSpan = document.createElement("strong");
-    titleSpan.className = "entity-title";
-    titleSpan.textContent = item.title || `频道 ${chatId}`;
-    label.appendChild(checkbox);
-    label.appendChild(titleSpan);
-
-    const main = document.createElement("div");
-    main.className = "entity-main";
-    main.appendChild(label);
-    const meta = document.createElement("p");
-    meta.className = "entity-meta";
-    meta.textContent = `频道 ID：${chatId}`;
-    main.appendChild(meta);
-
-    const actions = document.createElement("div");
-    actions.className = "entity-actions";
-    const deleteBtn = document.createElement("button");
-    deleteBtn.type = "button";
-    deleteBtn.className = "btn-danger btn-sm";
-    deleteBtn.textContent = "删除";
-    deleteBtn.addEventListener("click", async () => {
-      const confirmed = await askConfirm(
-        "删除备用频道",
-        `确认删除备用频道 ${chatId} 吗？`,
-        [],
-        "确认删除",
-        "danger"
-      );
-      if (!confirmed) {
-        return;
-      }
-      try {
-        setButtonBusy(deleteBtn, true, "删除中...");
-        await api(`/api/channels/standby/${chatId}`, { method: "DELETE" });
-        selectedStandbyIds.delete(chatId);
-        await refreshStandby();
-        showToast("备用频道已删除", "success");
-      } catch (error) {
-        showError(error, "删除备用频道失败");
-      } finally {
-        setButtonBusy(deleteBtn, false);
-      }
-    });
-    actions.appendChild(deleteBtn);
-
-    li.appendChild(main);
-    li.appendChild(actions);
-    container.appendChild(li);
-  }
-
-  updateStandbySelectedCount();
-}
-
-async function refreshBindings() {
-  const list = await api("/api/bindings");
-  updateOverviewCount("overview-binding-count", list.length);
-
-  const container = document.getElementById("binding-list");
-  if (!container) {
-    return;
-  }
-  container.innerHTML = "";
-  if (list.length === 0) {
-    renderEmptyState(container, "暂无频道绑定。");
-    return;
-  }
-  for (const item of list) {
-    const li = document.createElement("li");
-    li.className = "entity-card";
-    li.innerHTML = `
-      <div class="entity-main">
-        <div class="entity-heading">
-          <strong class="entity-title">${escapeHtml(item.topic_title || `话题 #${item.topic_id}`)}</strong>
-          ${statusChip(item.active ? "生效中" : "已停用", item.active ? "ok" : "muted")}
-        </div>
-        <p class="entity-meta">任务组：${escapeHtml(item.source_title || item.source_group_id)} · 频道：${escapeHtml(item.channel_title || "未知频道")}（${escapeHtml(item.channel_chat_id)}）</p>
-      </div>
-    `;
-    container.appendChild(li);
+    state.standbySelected.clear();
+    await reloadAndRender();
+    const failedCount = Array.isArray(result.failed) ? result.failed.length : 0;
+    toast(
+      `已移除 ${result.removed ?? 0} 个频道${failedCount ? `，失败 ${failedCount} 个` : ""}`,
+      "success"
+    );
+  } catch (error) {
+    showError(error, "移除所选频道失败");
+    openStandbyOrganize();
+    setModalError(errorMessage(error));
   }
 }
 
-async function refreshBanned() {
-  const list = await api("/api/channels/banned");
-  updateOverviewCount("overview-banned-count", list.length);
-
-  const container = document.getElementById("banned-list");
-  if (!container) {
+async function clearStandby() {
+  const confirmed = await askConfirm({
+    title: "清空备用频道池",
+    message: "确认清空整个备用频道池吗？",
+    details: ["正在绑定使用的频道不会被删除。"],
+    confirmText: "确认清空",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    openStandbyOrganize();
     return;
   }
-  container.innerHTML = "";
-  if (list.length === 0) {
-    renderEmptyState(container, "暂无封禁频道记录。");
-    return;
-  }
-  for (const item of list) {
-    const li = document.createElement("li");
-    li.className = "entity-card";
-    const sourceLabel = item.source_title || `任务组 #${item.source_group_id}`;
-    const topicLabel = item.topic_title || `话题 #${item.topic_id}`;
-    const channelLabel = item.channel_title || "未知频道";
-    li.innerHTML = `
-      <div class="entity-main">
-        <div class="entity-heading">
-          <strong class="entity-title">${escapeHtml(channelLabel)}</strong>
-          ${statusChip("已封禁", "error")}
-        </div>
-        <p class="entity-meta">任务组：${escapeHtml(sourceLabel)} · 话题：${escapeHtml(topicLabel)} · 频道 ID：${escapeHtml(item.channel_chat_id)}</p>
-        <p class="entity-meta">检测时间：${escapeHtml(formatDateTime(item.detected_at))}</p>
-        <p class="entity-error">原因：${escapeHtml(item.reason || "频道不可访问")}</p>
-      </div>
-    `;
-    container.appendChild(li);
+  try {
+    const result = await api("/api/channels/standby/clear", { method: "POST" });
+    state.standbySelected.clear();
+    await reloadAndRender();
+    toast(`已清空备用池，删除 ${result.cleared ?? 0} 个频道`, "success");
+  } catch (error) {
+    showError(error, "清空备用频道池失败");
+    openStandbyOrganize();
+    setModalError(errorMessage(error));
   }
 }
 
-async function runQueueAction(item, action, button) {
-  const id = Number(item.id);
+function outcomeToast(result) {
+  const outcome = String((result && result.outcome) || "");
+  const map = {
+    done: ["恢复任务已完成", "success"],
+    stopped: ["恢复任务已停止", "warning"],
+    failed_retry: ["恢复任务失败，将自动重试", "error"],
+    failed_final: ["恢复任务失败，已达最大重试次数", "error"],
+    waiting_standby: ["没有可用备用频道，任务等待中", "warning"],
+    none: ["没有可处理的恢复任务", "info"],
+    not_run: ["任务已入队，等待后台执行", "info"],
+  };
+  const [fallback, tone] = map[outcome] || ["操作完成", "success"];
+  toast((result && result.message) || fallback, tone);
+}
+
+async function runQueueAction(action, queueId, button) {
+  const id = Number(queueId);
+  const job = state.queue.find((item) => Number(item.id) === id);
   if (!id) {
     return;
   }
-
   let path = "";
   let options = { method: "POST" };
-  let successMessage = "";
   if (action === "run") {
-    path = `/api/queue/recovery/${id}/run-once`;
-    successMessage = `任务 #${id} 已执行`;
+    path = `/api/queue/recovery/${encodeURIComponent(id)}/run-once`;
   } else if (action === "continue") {
-    path = `/api/queue/recovery/${id}/continue`;
+    const confirmed = await askConfirm({
+      title: "继续回补",
+      message: `确认从断点继续执行恢复任务 #${id} 吗？`,
+      details: [
+        job && job.last_cloned_message_id
+          ? `将从断点 #${job.last_cloned_message_id} 之后继续，不超过原范围终点。`
+          : "当前没有断点，将从原范围起点开始。",
+      ],
+      confirmText: "继续执行",
+      cancelText: "取消",
+      tone: "primary",
+    });
+    if (!confirmed) {
+      return;
+    }
+    path = `/api/queue/recovery/${encodeURIComponent(id)}/continue`;
     options.body = JSON.stringify({ run_now: true });
-    successMessage = `任务 #${id} 已从断点继续执行`;
   } else if (action === "restart") {
-    const confirmed = await askConfirm(
-      "从头重新执行任务",
-      `确认从头重新执行恢复任务 #${id} 吗？`,
-      ["该操作会忽略已有断点，可能产生重复克隆。"],
-      "从头重跑",
-      "danger"
-    );
+    const rangeText = recoveryRangeLabel(job || {});
+    const confirmed = await askConfirm({
+      title: "按原范围重跑？",
+      message: `将清除断点并重新回补 ${rangeText}，已发送的消息可能重复。`,
+      details: ["原回补范围保持不变。"],
+      confirmText: "确认重跑",
+      cancelText: "取消",
+      tone: "danger",
+    });
     if (!confirmed) {
       return;
     }
-    path = `/api/queue/recovery/${id}/restart`;
+    path = `/api/queue/recovery/${encodeURIComponent(id)}/restart`;
     options.body = JSON.stringify({ run_now: true });
-    successMessage = `任务 #${id} 已从头开始执行`;
   } else if (action === "stop") {
-    const confirmed = await askConfirm(
-      "停止恢复任务",
-      `确认停止恢复任务 #${id} 吗？`,
-      ["停止后会保留当前断点，可稍后继续执行。"],
-      "停止任务",
-      "danger"
-    );
+    const confirmed = await askConfirm({
+      title: "停止恢复任务",
+      message: `确认停止恢复任务 #${id} 吗？`,
+      details: ["停止后会保留当前断点，可稍后继续执行。"],
+      confirmText: "停止任务",
+      cancelText: "取消",
+      tone: "danger",
+    });
     if (!confirmed) {
       return;
     }
-    path = `/api/queue/recovery/${id}/stop`;
-    successMessage = `已请求停止任务 #${id}`;
+    path = `/api/queue/recovery/${encodeURIComponent(id)}/stop`;
   } else if (action === "delete") {
-    const confirmed = await askConfirm(
-      "删除恢复任务",
-      `确认删除恢复任务 #${id} 吗？`,
-      ["删除后无法恢复该任务的执行进度。"],
-      "确认删除",
-      "danger"
-    );
+    const confirmed = await askConfirm({
+      title: "删除恢复任务？",
+      message: `将移除恢复任务 #${id} 的记录与断点。`,
+      details: ["删除后无法恢复该任务的执行进度。"],
+      confirmText: "确认删除",
+      cancelText: "取消",
+      tone: "danger",
+    });
     if (!confirmed) {
       return;
     }
-    path = `/api/queue/recovery/${id}`;
+    path = `/api/queue/recovery/${encodeURIComponent(id)}`;
     options = { method: "DELETE" };
-    successMessage = `任务 #${id} 已删除`;
   } else {
     return;
   }
 
   try {
-    setButtonBusy(button, true, "处理中...");
+    setBusy(button, true, "处理中...");
     const result = await api(path, options);
-    await refreshQueue();
-    await refreshBindings();
-    await refreshStandby();
-    if (currentSourceId) {
-      await refreshTopics();
-    }
-    const outcome = result && result.outcome ? String(result.outcome) : "";
-    if (outcome) {
-      const toastTypeMap = {
-        done: "success",
-        stopped: "warning",
-        failed_retry: "error",
-        failed_final: "error",
-        waiting_standby: "warning",
-        none: "warning",
-        not_run: "info",
-      };
-      showToast(result.message || successMessage, toastTypeMap[outcome] || "success");
+    await reloadAndRender();
+    if (action === "stop") {
+      toast(`已请求停止任务 #${id}`, "success");
+    } else if (action === "delete") {
+      toast(`任务 #${id} 已删除`, "success");
     } else {
-      showToast((result && result.message) || successMessage, "success");
+      outcomeToast(result);
     }
   } catch (error) {
     showError(error, "恢复任务操作失败");
-  } finally {
-    setButtonBusy(button, false);
+    setBusy(button, false);
   }
 }
 
-async function refreshQueue() {
-  const list = await api("/api/queue/recovery");
-  updateOverviewCount("overview-queue-count", list.length);
-
-  const container = document.getElementById("queue-list");
-  if (!container) {
-    return;
-  }
-  container.innerHTML = "";
-  if (list.length === 0) {
-    renderEmptyState(container, "恢复队列为空。");
-    return;
-  }
-
-  for (const item of list) {
-    const li = document.createElement("li");
-    li.className = "entity-card queue-card";
-
-    const status = String(item.status || "");
-    const meta = QUEUE_STATUS_META[status] || { label: status || "未知状态", tone: "muted" };
-    const canContinue = ["failed", "pending", "stopped", "waiting_standby"].includes(status);
-    const canRun = ["pending", "waiting_standby"].includes(status);
-    const canStop = ["running", "pending", "stopping", "waiting_standby"].includes(status);
-    const canDelete = !["running", "stopping"].includes(status);
-    const canRestart = !["done", "running", "stopping"].includes(status);
-
-    const newChannelText = item.new_channel_chat_id
-      ? `${item.new_channel_title || "未知频道"}（${item.new_channel_chat_id}）`
-      : "未分配";
-    const oldChannelText = `${item.old_channel_title || "未知频道"}（${item.old_channel_chat_id}）`;
-
-    li.innerHTML = `
-      <div class="entity-main">
-        <div class="entity-heading">
-          <strong class="entity-title">恢复任务 #${escapeHtml(item.id)}</strong>
-          ${statusChip(meta.label, meta.tone)}
-        </div>
-        <dl class="meta-list queue-meta">
-          <div><dt>任务组</dt><dd>${escapeHtml(item.source_title || `#${item.source_group_id}`)}</dd></div>
-          <div><dt>话题</dt><dd>${escapeHtml(item.topic_title || `#${item.topic_id}`)}</dd></div>
-          <div><dt>旧频道</dt><dd>${escapeHtml(oldChannelText)}</dd></div>
-          <div><dt>新频道</dt><dd>${escapeHtml(newChannelText)}</dd></div>
-          <div><dt>重试次数</dt><dd>${escapeHtml(item.retry_count ?? 0)}</dd></div>
-          <div><dt>克隆断点</dt><dd>${escapeHtml(item.last_cloned_message_id || 0)}</dd></div>
-        </dl>
-        <p class="entity-meta">创建时间：${escapeHtml(formatDateTime(item.created_at))} · 更新时间：${escapeHtml(formatDateTime(item.updated_at))}</p>
-        ${item.last_error ? `<p class="entity-error">最近信息：${escapeHtml(item.last_error)}</p>` : ""}
-      </div>
-    `;
-
-    const actions = document.createElement("div");
-    actions.className = "entity-actions";
-
-    const buttonDefs = [
-      { action: "run", label: "执行该任务", className: "", disabled: !canRun },
-      { action: "continue", label: "继续（断点）", className: "btn-secondary btn-sm", disabled: !canContinue },
-      { action: "restart", label: "重跑（从头）", className: "btn-secondary btn-sm", disabled: !canRestart },
-      { action: "stop", label: "停止", className: "btn-secondary btn-sm", disabled: !canStop },
-      { action: "delete", label: "删除", className: "btn-danger btn-sm", disabled: !canDelete },
-    ];
-    for (const def of buttonDefs) {
-      const btn = document.createElement("button");
-      btn.type = "button";
-      btn.textContent = def.label;
-      btn.className = def.className || "btn-sm";
-      btn.disabled = def.disabled;
-      btn.addEventListener("click", async () => {
-        await runQueueAction(item, def.action, btn);
-      });
-      actions.appendChild(btn);
-    }
-
-    li.appendChild(actions);
-    container.appendChild(li);
-  }
-}
-
-async function refreshAll(options = {}) {
-  const { notifyErrors = false } = options;
-  const tasks = [
-    refreshAuthStatus,
-    refreshUpdateStatus,
-    refreshCloneSettings,
-    refreshBotAdmins,
-    refreshSourceGroups,
-    refreshStandby,
-    refreshBindings,
-    refreshBanned,
-    refreshQueue,
-  ];
-  const results = await Promise.allSettled(tasks.map((task) => task()));
-  if (currentSourceId) {
-    try {
-      await refreshTopics();
-    } catch (error) {
-      results.push({ status: "rejected", reason: error });
-    }
-  }
-  if (notifyErrors) {
-    const failed = results.find((result) => result.status === "rejected");
-    if (failed) {
-      showError(failed.reason, "刷新数据失败");
-    }
-  }
-}
-
-async function safeRefreshAll(notifyErrors = false) {
-  if (refreshBusy) {
-    return;
-  }
-  refreshBusy = true;
+async function runMonitorOnce(button) {
   try {
-    await refreshAll({ notifyErrors });
-  } finally {
-    refreshBusy = false;
+    setBusy(button, true, "巡检中...");
+    const result = await api("/api/queue/monitor/run-once", { method: "POST" });
+    await reloadAndRender();
+    const elapsedSeconds = Number(result.elapsed_ms || 0) / 1000;
+    const summary =
+      `扫描 ${result.scanned ?? 0} 个频道，不可访问 ${result.unavailable ?? 0} 个，` +
+      `新增入队 ${result.enqueued ?? 0} 个，已在队列 ${result.already_queued ?? 0} 个，` +
+      `临时错误 ${result.transient_errors ?? 0} 个，跳过停用任务组 ${result.skipped_source_disabled ?? 0} 个`;
+    toast(`巡检完成（${elapsedSeconds.toFixed(1)} 秒）：${summary}`, "success");
+  } catch (error) {
+    showError(error, "手动巡检失败");
+    setBusy(button, false);
   }
 }
 
-async function silentPollBackend() {
-  const paths = [
-    "/api/auth/status",
-    "/api/update/status",
-    "/api/queue/recovery",
-    "/api/channels/banned",
-  ];
-  await Promise.allSettled(paths.map((path) => api(path)));
+async function runNextQueueJob(button) {
+  try {
+    setBusy(button, true, "执行中...");
+    const result = await api("/api/queue/recovery/run-once", { method: "POST" });
+    await reloadAndRender();
+    outcomeToast(result);
+  } catch (error) {
+    showError(error, "执行恢复任务失败");
+    setBusy(button, false);
+  }
 }
 
-function setAutoPollingEnabled(enabled) {
-  if (autoRefreshTimer) {
-    clearInterval(autoRefreshTimer);
-    autoRefreshTimer = null;
-  }
-  localStorage.setItem(AUTO_REFRESH_KEY, enabled ? "1" : "0");
-  if (!enabled) {
-    return;
-  }
-  autoRefreshTimer = setInterval(async () => {
-    try {
-      await silentPollBackend();
-    } catch (error) {
-      console.error(error);
-    }
-  }, POLL_INTERVAL_MS);
-}
-
-function initAutoPollingToggle() {
-  const toggle = document.getElementById("auto-polling-toggle");
-  if (!toggle) {
-    return;
-  }
-  const saved = localStorage.getItem(AUTO_REFRESH_KEY);
-  toggle.checked = saved !== "0";
-  setAutoPollingEnabled(toggle.checked);
-  toggle.addEventListener("change", () => {
-    setAutoPollingEnabled(toggle.checked);
+async function resetRunningQueue() {
+  const confirmed = await askConfirm({
+    title: "重置运行中任务",
+    message: "确认把所有运行中的恢复任务重置为待执行吗？",
+    details: ["仅在任务异常卡住时使用；重置后任务可能被重新领取执行。"],
+    confirmText: "确认重置",
+    cancelText: "取消",
+    tone: "danger",
   });
-}
-
-function initSectionNav() {
-  const nav = document.getElementById("side-nav");
-  if (!nav) {
+  if (!confirmed) {
     return;
   }
+  try {
+    const result = await api("/api/queue/recovery/reset-running", { method: "POST" });
+    await reloadAndRender();
+    toast(`已重置 ${result.reset_count ?? 0} 个运行中任务`, "success");
+  } catch (error) {
+    showError(error, "重置运行中任务失败");
+  }
+}
 
-  const buttons = Array.from(nav.querySelectorAll(".nav-item"));
-  const sections = buttons
-    .map((button) => document.getElementById(String(button.dataset.target || "")))
-    .filter((x) => x);
-
-  for (const button of buttons) {
-    button.addEventListener("click", () => {
-      const targetId = button.dataset.target;
-      const target = document.getElementById(String(targetId || ""));
-      if (!target) {
-        return;
-      }
-      target.scrollIntoView({ behavior: "smooth", block: "start" });
+async function clearPendingQueue() {
+  const confirmed = await askConfirm({
+    title: "清空待处理任务？",
+    message: "确认清空恢复队列中的待处理任务吗？",
+    details: ["执行中的任务会被保留。"],
+    confirmText: "确认清空",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    return;
+  }
+  try {
+    const result = await api("/api/queue/recovery/clear", {
+      method: "POST",
+      body: JSON.stringify({ include_running: false }),
     });
-  }
-
-  if (typeof IntersectionObserver === "undefined") {
-    return;
-  }
-
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) {
-          continue;
-        }
-        const id = entry.target.id;
-        for (const button of buttons) {
-          button.classList.toggle("active", button.dataset.target === id);
-        }
-      }
-    },
-    {
-      rootMargin: "-30% 0px -50% 0px",
-      threshold: 0,
-    }
-  );
-
-  for (const section of sections) {
-    observer.observe(section);
+    await reloadAndRender();
+    toast(
+      `已删除 ${result.deleted ?? 0} 个任务，保留运行中任务 ${result.skipped_running ?? 0} 个`,
+      "success"
+    );
+  } catch (error) {
+    showError(error, "清空待处理任务失败");
   }
 }
 
-function wireActions() {
-  document.getElementById("panel-logout-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    try {
-      setButtonBusy(button, true, "正在退出...");
-      await api("/api/panel-auth/logout", { method: "POST" });
-      window.location.href = "/login";
-    } catch (error) {
-      showError(error, "退出后台失败");
-      setButtonBusy(button, false);
-    }
+async function clearBanned() {
+  const confirmed = await askConfirm({
+    title: "清空封禁列表",
+    message: "确认清空全部封禁频道记录吗？",
+    details: [],
+    confirmText: "确认清空",
+    cancelText: "取消",
+    tone: "danger",
   });
+  if (!confirmed) {
+    return;
+  }
+  try {
+    const result = await api("/api/channels/banned/clear", { method: "POST" });
+    await reloadAndRender();
+    toast(`已清空封禁列表 ${result.cleared ?? 0} 条`, "success");
+  } catch (error) {
+    showError(error, "清空封禁列表失败");
+  }
+}
 
-  document.getElementById("send-code-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const input = document.getElementById("phone");
-    const phone = input.value.trim();
-    if (!requireText(phone, "请输入手机号，例如 +8613800000000", input)) {
-      return;
-    }
-    if (phone.replace(/\D/g, "").length < 6) {
-      showToast("手机号格式不正确，请输入包含国家区号的完整号码", "warning");
+async function sendLoginCode(button) {
+  const login = state.login;
+  if (!login) {
+    return;
+  }
+  const phone = String(login.phone || "").trim();
+  const input = document.getElementById("loginPhone");
+  if (!phone) {
+    toast("请输入手机号，例如 +8613800000000", "warning");
+    if (input) {
       input.focus();
-      return;
     }
-    try {
-      setButtonBusy(button, true, "发送中...");
-      await api("/api/auth/phone/send", {
-        method: "POST",
-        body: JSON.stringify({ phone }),
-      });
-      showToast("验证码已发送，请查看 Telegram 消息", "success");
-    } catch (error) {
-      showError(error, "发送验证码失败");
-    } finally {
-      setButtonBusy(button, false);
+    return;
+  }
+  if (phone.replace(/\D/g, "").length < 6) {
+    toast("手机号格式不正确，请输入包含国家区号的完整号码", "warning");
+    if (input) {
+      input.focus();
     }
-  });
+    return;
+  }
+  try {
+    setBusy(button, true, "发送中...");
+    setModalError("");
+    await api("/api/auth/phone/send", {
+      method: "POST",
+      body: JSON.stringify({ phone }),
+    });
+    toast("验证码已发送，请查看 Telegram 消息", "success");
+    setBusy(button, false);
+  } catch (error) {
+    showError(error, "发送验证码失败");
+    setModalError(errorMessage(error));
+    setBusy(button, false);
+  }
+}
 
-  document.getElementById("login-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const phoneInput = document.getElementById("phone");
-    const codeInput = document.getElementById("code");
-    const phone = phoneInput.value.trim();
-    const code = codeInput.value.trim();
-    const password = document.getElementById("password").value.trim();
-    if (!requireText(phone, "请输入手机号", phoneInput) || !requireText(code, "请输入验证码", codeInput)) {
-      return;
-    }
-    try {
-      setButtonBusy(button, true, "登录中...");
-      const result = await api("/api/auth/phone/login", {
-        method: "POST",
-        body: JSON.stringify({ phone, code, password: password || null }),
-      });
-      if (result.ok) {
-        showToast("手机号登录成功", "success");
-        document.getElementById("password").value = "";
-      } else if (result.error) {
-        showToast(result.error, result.need_password ? "warning" : "error");
-        if (result.need_password) {
-          const passwordInput = document.getElementById("password");
-          if (passwordInput) {
-            passwordInput.focus();
-          }
-        }
-      } else {
-        showToast("登录未完成，请检查验证码或账号状态", "warning");
-      }
-      await refreshAuthStatus();
-    } catch (error) {
-      showError(error, "手机号登录失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("create-qr-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const qrImage = document.getElementById("qr-image");
-    try {
-      setButtonBusy(button, true, "生成中...");
-      setText("qr-status", "正在生成登录二维码...");
-      const result = await api("/api/auth/qr/create", { method: "POST" });
-      currentQrSessionId = result.session_id;
-      qrImage.src = `data:image/png;base64,${result.qr_image_base64}`;
-      setText(
-        "qr-status",
-        "二维码已生成，请使用 Telegram 扫码；扫码后可直接提交二级密码，系统会自动等待最多 20 秒确认。"
-      );
-    } catch (error) {
-      setText("qr-status", "生成二维码失败，请重试。");
-      showError(error, "生成二维码失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("poll-qr-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    if (!currentQrSessionId) {
-      showToast("请先生成登录二维码", "warning");
-      return;
-    }
-    try {
-      setButtonBusy(button, true, "检查中...");
-      const result = await api(`/api/auth/qr/poll/${currentQrSessionId}`);
-      const statusMap = {
-        pending: "等待扫码确认",
-        authorized: "已扫码并确认登录",
-        need_password: "已扫码，需要输入二步验证密码",
-        expired: "二维码已过期，请重新生成",
-        failed: "扫码登录失败，请重新生成二维码",
-      };
-      const statusLabel = statusMap[result.status] || result.status || "未知状态";
-      setText("qr-status", `扫码状态：${statusLabel}`);
-      if (result.status === "authorized") {
-        showToast("扫码登录成功", "success");
-        await refreshAuthStatus();
-      } else if (result.error && result.status !== "pending") {
-        showToast(result.error, result.status === "failed" || result.status === "expired" ? "error" : "warning");
-      }
-    } catch (error) {
-      showError(error, "检查扫码状态失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("qr-password-login-btn").addEventListener("click", async (event) => {
-    const btn = event.currentTarget;
-    if (!currentQrSessionId) {
-      showToast("请先生成二维码并完成扫码", "warning");
-      return;
-    }
-
-    const password = document.getElementById("password").value.trim();
-    if (!password) {
-      showToast("请输入二步验证密码", "warning");
-      document.getElementById("password").focus();
-      return;
-    }
-
-    try {
-      setButtonBusy(btn, true, "处理中...");
-      setText("qr-status", "正在处理：自动等待扫码确认（最多 20 秒）...");
-      const result = await api("/api/auth/password/login", {
-        method: "POST",
-        body: JSON.stringify({ password, session_id: currentQrSessionId }),
-      });
-
-      if (result.ok) {
-        setText("qr-status", "扫码状态：已通过二步验证密码完成登录");
-        currentQrSessionId = null;
-        showToast("扫码登录成功", "success");
-        await refreshAuthStatus();
-        return;
-      }
-      showToast(result.error || "二步验证密码登录失败", "error");
-    } catch (error) {
-      showError(error, "二步验证密码登录失败");
-    } finally {
-      setButtonBusy(btn, false);
-    }
-  });
-
-  document.getElementById("add-source-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const input = document.getElementById("source-chat-ref");
-    const chatRef = input.value.trim();
-    if (!requireText(chatRef, "请输入超级群 ID、@用户名或 t.me 链接", input)) {
-      return;
-    }
-    try {
-      setButtonBusy(button, true, "添加中...");
-      await api("/api/source-groups", {
-        method: "POST",
-        body: JSON.stringify({ chat_ref: chatRef }),
-      });
-      input.value = "";
-      await refreshSourceGroups();
-      showToast("任务组已添加", "success");
-    } catch (error) {
-      showError(error, "添加任务组失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("check-update-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    try {
-      setButtonBusy(button, true, "检查中...");
-      const result = await api("/api/update/check", { method: "POST" });
-      renderUpdateStatus(result);
-      if (!result.ok) {
-        showToast(result.error || "更新检查失败", "error", "检查更新失败");
-      } else if (result.has_update) {
-        showToast(
-          `当前版本 ${result.current_version || "-"}，最新版本 ${result.latest_tag || "-"}`,
-          "warning",
-          "检测到新版本"
-        );
-      } else {
-        showToast(result.message || "当前已是最新版本", "success");
-      }
-    } catch (error) {
-      showError(error, "检查更新失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("confirm-update-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    if (updateBusy) {
-      return;
-    }
-    const confirmed = await askConfirm(
-      "下载更新并重启",
-      "确认下载更新包并重启应用吗？",
-      ["系统会先下载并部署到持久目录，再请求容器重启。", "部署前会保留当前版本，可在更新中心回退。"],
-      "开始更新",
-      "primary"
-    );
-    if (!confirmed) {
-      return;
-    }
-    let stopPolling = () => {};
-    try {
-      updateBusy = true;
-      setButtonBusy(button, true, "正在更新...");
-      renderUpdateProgress({
-        active: true,
-        stage: "preparing",
-        message: "正在准备下载更新包...",
-        downloaded_bytes: 0,
-        total_bytes: 0,
-        percent: 0,
-      });
-      stopPolling = startUpdateProgressPolling();
-      const result = await api("/api/update/confirm", { method: "POST" });
-      if (result.triggered) {
-        renderUpdateProgress({
-          active: true,
-          stage: "restarting",
-          message: "更新已部署，正在重启应用...",
-          downloaded_bytes: 100,
-          total_bytes: 100,
-          percent: 100,
-        });
-        showToast("更新包已部署，应用即将重启", "success", "更新完成");
-        stopPolling();
-        stopPolling = () => {};
-        await waitForRestartAndReload(result.latest_tag);
-      } else {
-        await refreshUpdateStatus();
-        showToast(result.message || "当前已是最新版本", "info");
-      }
-    } catch (error) {
-      showError(error, "更新失败");
+async function submitPhoneLogin(button) {
+  const login = state.login;
+  if (!login) {
+    return;
+  }
+  const phone = String(login.phone || "").trim();
+  const code = String(login.code || "").trim();
+  const password = String(login.password || "").trim();
+  if (!phone) {
+    toast("请输入手机号", "warning");
+    document.getElementById("loginPhone")?.focus();
+    return;
+  }
+  if (!code) {
+    toast("请输入验证码", "warning");
+    document.getElementById("loginCode")?.focus();
+    return;
+  }
+  try {
+    setBusy(button, true, "登录中...");
+    setModalError("");
+    const result = await api("/api/auth/phone/login", {
+      method: "POST",
+      body: JSON.stringify({ phone, code, password: password || null }),
+    });
+    if (result.ok) {
+      login.password = "";
+      state.login = null;
+      closeModal();
       try {
-        await refreshUpdateStatus();
-      } catch (refreshError) {
-        // 忽略状态刷新失败，保留原始错误提示。
-      }
-    } finally {
-      stopPolling();
-      updateBusy = false;
-      setButtonBusy(button, false);
-      try {
-        await refreshUpdateStatus();
+        state.authStatus = await api("/api/auth/status");
       } catch (error) {
-        // 重启期间允许状态接口暂时失败。
+        // 忽略状态刷新失败
       }
-    }
-  });
-
-  document.getElementById("rollback-update-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    if (updateBusy) {
+      render();
+      toast("手机号登录成功", "success");
       return;
     }
-    const rollbackTarget = (button.textContent || "").replace(/^回退到\s*/, "") || "上一版本";
-    const confirmed = await askConfirm(
-      "回退到上一版本",
-      `确认回退到“${rollbackTarget}”并重启应用吗？`,
-      ["当前版本会被替换为上一次更新前保留的备份版本。"],
-      "确认回退",
-      "danger"
-    );
-    if (!confirmed) {
-      return;
+    const message = result.error || "登录未完成，请检查验证码或账号状态";
+    if (result.need_password) {
+      toast(message, "warning");
+      setModalError(message);
+      document.getElementById("loginPassword")?.focus();
+    } else {
+      toast(message, "error");
+      setModalError(message);
     }
-    let stopPolling = () => {};
     try {
-      updateBusy = true;
-      setButtonBusy(button, true, "正在回退...");
-      renderUpdateProgress({
-        active: true,
-        stage: "rollback",
-        message: `正在回退到 ${rollbackTarget}...`,
-        downloaded_bytes: 100,
-        total_bytes: 100,
-        percent: 100,
-      });
-      stopPolling = startUpdateProgressPolling();
-      const result = await api("/api/update/rollback", { method: "POST" });
-      const rolledBackTo = result.rolled_back_to || rollbackTarget;
-      renderUpdateProgress({
+      state.authStatus = await api("/api/auth/status");
+      render();
+    } catch (error) {
+      // 忽略状态刷新失败
+    }
+    setBusy(button, false);
+  } catch (error) {
+    showError(error, "手机号登录失败");
+    setModalError(errorMessage(error));
+    setBusy(button, false);
+  }
+}
+
+async function createQrLogin(button) {
+  const login = state.login;
+  if (!login) {
+    return;
+  }
+  try {
+    setBusy(button, true, "生成中...");
+    setModalError("");
+    login.qrStatus = "正在生成登录二维码...";
+    const statusEl = document.getElementById("loginQrStatus");
+    if (statusEl) {
+      statusEl.textContent = login.qrStatus;
+    }
+    const result = await api("/api/auth/qr/create", { method: "POST" });
+    login.qrSessionId = result.session_id;
+    login.qrImage = `data:image/png;base64,${result.qr_image_base64}`;
+    login.qrStatus =
+      "二维码已生成，请使用 Telegram 扫码；扫码后可直接提交二级密码，系统会自动等待最多 20 秒确认。";
+    renderLoginDialog();
+  } catch (error) {
+    login.qrStatus = "生成二维码失败，请重试。";
+    renderLoginDialog();
+    setModalError(errorMessage(error));
+    showError(error, "生成二维码失败");
+  }
+}
+
+async function pollQrLogin(button) {
+  const login = state.login;
+  if (!login || !login.qrSessionId) {
+    toast("请先生成登录二维码", "warning");
+    return;
+  }
+  try {
+    setBusy(button, true, "检查中...");
+    const result = await api(
+      `/api/auth/qr/poll/${encodeURIComponent(login.qrSessionId)}`
+    );
+    const statusMap = {
+      pending: "等待扫码确认",
+      authorized: "已扫码并确认登录",
+      need_password: "已扫码，需要输入二步验证密码",
+      expired: "二维码已过期，请重新生成",
+      failed: "扫码登录失败，请重新生成二维码",
+    };
+    const statusLabel = statusMap[result.status] || result.status || "未知状态";
+    login.qrStatus = `扫码状态：${statusLabel}`;
+    if (result.status === "authorized") {
+      state.login = null;
+      closeModal();
+      try {
+        state.authStatus = await api("/api/auth/status");
+      } catch (error) {
+        // 忽略状态刷新失败
+      }
+      render();
+      toast("扫码登录成功", "success");
+      return;
+    }
+    renderLoginDialog();
+    if (result.error && result.status !== "pending") {
+      toast(
+        result.error,
+        result.status === "failed" || result.status === "expired" ? "error" : "warning"
+      );
+      setModalError(result.error);
+    }
+  } catch (error) {
+    showError(error, "检查扫码状态失败");
+    setBusy(button, false);
+  }
+}
+
+async function submitQrPassword(button) {
+  const login = state.login;
+  if (!login || !login.qrSessionId) {
+    toast("请先生成二维码并完成扫码", "warning");
+    return;
+  }
+  const password = String(login.qrPassword || "").trim();
+  if (!password) {
+    toast("请输入二步验证密码", "warning");
+    document.getElementById("loginQrPassword")?.focus();
+    return;
+  }
+  try {
+    setBusy(button, true, "处理中...");
+    login.qrStatus = "正在处理：自动等待扫码确认（最多 20 秒）...";
+    const statusEl = document.getElementById("loginQrStatus");
+    if (statusEl) {
+      statusEl.textContent = login.qrStatus;
+    }
+    const result = await api("/api/auth/password/login", {
+      method: "POST",
+      body: JSON.stringify({
+        password: password,
+        session_id: login.qrSessionId,
+      }),
+    });
+    if (result.ok) {
+      state.login = null;
+      closeModal();
+      try {
+        state.authStatus = await api("/api/auth/status");
+      } catch (error) {
+        // 忽略状态刷新失败
+      }
+      render();
+      toast("扫码登录成功", "success");
+      return;
+    }
+    login.qrStatus = `扫码状态：${result.error || "二步验证密码登录失败"}`;
+    renderLoginDialog();
+    toast(result.error || "二步验证密码登录失败", "error");
+    setModalError(result.error || "二步验证密码登录失败");
+  } catch (error) {
+    showError(error, "二步验证密码登录失败");
+    if (state.login) {
+      renderLoginDialog();
+      setModalError(errorMessage(error));
+    } else {
+      setBusy(button, false);
+    }
+  }
+}
+
+async function addBotAdmin(button) {
+  const input = document.getElementById("botAdminUid");
+  const raw = input ? input.value : state.adminUidInput;
+  const normalized = normalizeBotAdminUserId(raw);
+  if (!normalized.ok) {
+    state.adminUidInput = String(raw || "");
+    setAdminInputError(normalized.message);
+    if (input) {
+      input.focus();
+    }
+    return;
+  }
+  const userId = normalized.userId;
+  const admins = (state.adminData && state.adminData.admins) || [];
+  if (admins.some((item) => String(item.user_id) === userId)) {
+    state.adminUidInput = String(raw || "");
+    setAdminInputError("该用户已经是管理员");
+    if (input) {
+      input.focus();
+    }
+    return;
+  }
+  state.adminUidInput = String(raw || "");
+  setAdminInputError("");
+  const confirmed = await askConfirm({
+    title: "添加 Bot 管理员？",
+    message: `用户 ${userId} 将获得 Bot 管理权限。`,
+    details: ["添加后该用户可在 Telegram 私聊 Bot 登录并管理任务、更新。"],
+    confirmText: "确认添加",
+    cancelText: "取消",
+    tone: "primary",
+  });
+  if (!confirmed) {
+    return;
+  }
+  try {
+    setBusy(button, true, "添加中...");
+    const result = await api("/api/settings/bot-admins", {
+      method: "POST",
+      body: JSON.stringify({ user_id: userId }),
+    });
+    state.adminData = {
+      admins: Array.isArray(result.admins) ? result.admins : state.adminData.admins,
+      count: Number.isFinite(Number(result.count))
+        ? Number(result.count)
+        : (result.admins || []).length,
+    };
+    state.adminUidInput = "";
+    state.adminInputError = "";
+    render();
+    toast(`已添加 Bot 管理员 ${userId}`, "success");
+  } catch (error) {
+    const message = errorMessage(error);
+    if (
+      message.includes("Telegram 用户 ID") ||
+      message.includes("已是 Bot 管理员") ||
+      message.includes("已经是管理员")
+    ) {
+      setAdminInputError(message);
+      document.getElementById("botAdminUid")?.focus();
+    } else {
+      showError(error, "添加 Bot 管理员失败");
+    }
+    setBusy(button, false);
+  }
+}
+
+async function deleteBotAdmin(userId, fromEnv) {
+  const admins = (state.adminData && state.adminData.admins) || [];
+  const isLast = admins.length <= 1;
+  const details = ["删除后该用户将立即失去 Bot 管理权限，正在进行的登录或扫码流程会被取消。"];
+  if (fromEnv) {
+    details.push("该管理员来源为环境变量 ADMIN_IDS；重启后仍保持移除，重新添加可恢复。");
+  }
+  if (isLast) {
+    details.push("这是最后一位管理员，之后可在面板里重新添加。");
+  }
+  const confirmed = await askConfirm({
+    title: "删除 Bot 管理员？",
+    message: `用户 ${userId} 将失去管理权限。`,
+    details,
+    confirmText: "确认删除",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    return;
+  }
+  try {
+    const result = await api(`/api/settings/bot-admins/${encodeURIComponent(userId)}`, {
+      method: "DELETE",
+    });
+    if (result && Array.isArray(result.admins)) {
+      state.adminData = {
+        admins: result.admins,
+        count: Number.isFinite(Number(result.count))
+          ? Number(result.count)
+          : result.admins.length,
+      };
+    } else {
+      state.adminData = await api("/api/settings/bot-admins");
+    }
+    render();
+    if (result && result.removed === false) {
+      toast("该用户已不是 Bot 管理员", "info");
+    } else {
+      toast(`已删除 Bot 管理员 ${userId}`, "success");
+    }
+  } catch (error) {
+    showError(error, "删除 Bot 管理员失败");
+    try {
+      state.adminData = await api("/api/settings/bot-admins");
+      render();
+    } catch (refreshError) {
+      // 保留原始错误提示
+    }
+  }
+}
+
+function setPerfLevel(level) {
+  if (!state.perf.draft) {
+    return;
+  }
+  const profile = PERF_PROFILES[level];
+  if (!profile) {
+    return;
+  }
+  state.perf.draft.level = level;
+  state.perf.draft.values = [...profile.values];
+  updatePerformanceView();
+}
+
+function restorePerfDefault() {
+  if (!state.perf.draft) {
+    return;
+  }
+  state.perf.draft.level = 1;
+  state.perf.draft.values = [...PERF_PROFILES[1].values];
+  state.perf.draft.cleanup = 24;
+  updatePerformanceView();
+  toast("已恢复均衡档和默认清理时间，MD5 开关独立设置", "info");
+}
+
+function undoPerfChanges() {
+  if (!state.perf.saved) {
+    return;
+  }
+  state.perf.draft = clonePerf(state.perf.saved);
+  updatePerformanceView();
+}
+
+async function savePerfSettings(button) {
+  if (state.perf.saving || !state.perf.draft) {
+    return;
+  }
+  if (!perfDirty()) {
+    toast("当前设置已保存", "info");
+    return;
+  }
+  const draft = state.perf.draft;
+  state.perf.saving = true;
+  updatePerformanceView();
+  try {
+    const result = await api("/api/settings/performance", {
+      method: "PUT",
+      body: JSON.stringify({
+        values: {
+          history_download: Number(draft.values[0]),
+          realtime_retransfer: Number(draft.values[1]),
+          md5_mutation: Number(draft.values[2]),
+          upload_connections: Number(draft.values[3]),
+        },
+        cleanup_hours: Number(draft.cleanup),
+        md5_mutation_enabled: !!draft.md5,
+        base_profile: PERF_PROFILES[draft.level].key,
+      }),
+    });
+    state.perf.saving = false;
+    applyPerfFromApi(result, true);
+    updatePerformanceView();
+    const name = perfIsProfileMatch(state.perf.saved)
+      ? perfBaseName(state.perf.saved)
+      : "自定义";
+    toast(`已保存 · ${name}`, "success");
+  } catch (error) {
+    state.perf.saving = false;
+    updatePerformanceView();
+    showError(error, "保存性能设置失败");
+  }
+}
+
+async function checkUpdate(button) {
+  try {
+    setBusy(button, true, "检查中...");
+    const result = await api("/api/update/check", { method: "POST" });
+    state.updateStatus = result;
+    if (result.progress) {
+      state.updateProgress = result.progress;
+    }
+    refreshUpdatePanelDom();
+    if (!result.ok) {
+      toast(result.error || "更新检查失败", "error");
+    } else if (result.has_update) {
+      toast(
+        `当前版本 ${result.current_version || "-"}，最新版本 ${result.latest_tag || "-"}`,
+        "warning"
+      );
+    } else {
+      toast(result.message || "当前已是最新版本", "success");
+    }
+    setBusy(button, false);
+  } catch (error) {
+    showError(error, "检查更新失败");
+    setBusy(button, false);
+  }
+}
+
+async function applyUpdate() {
+  if (state.updateBusy) {
+    return;
+  }
+  const confirmed = await askConfirm({
+    title: "下载更新并重启",
+    message: "确认下载更新包并重启应用吗？",
+    details: [
+      "系统会先下载并部署到持久目录，再请求容器重启。",
+      "部署前会保留当前版本，可在更新中心回退。",
+    ],
+    confirmText: "开始更新",
+    cancelText: "取消",
+    tone: "primary",
+  });
+  if (!confirmed) {
+    return;
+  }
+  let stopPolling = () => {};
+  try {
+    state.updateBusy = true;
+    state.updateProgress = {
+      active: true,
+      stage: "preparing",
+      message: "正在准备下载更新包...",
+      downloaded_bytes: 0,
+      total_bytes: 0,
+      percent: 0,
+    };
+    refreshUpdatePanelDom();
+    stopPolling = startUpdateProgressPolling();
+    const result = await api("/api/update/confirm", { method: "POST" });
+    if (result.triggered) {
+      state.updateProgress = {
         active: true,
         stage: "restarting",
-        message: `已回退到 ${rolledBackTo}，正在重启应用...`,
+        message: "更新已部署，正在重启应用...",
         downloaded_bytes: 100,
         total_bytes: 100,
         percent: 100,
-      });
-      showToast(`已回退到 ${rolledBackTo}，应用即将重启`, "success", "回退完成");
+      };
+      refreshUpdatePanelDom();
+      toast("更新包已部署，应用即将重启", "success");
       stopPolling();
       stopPolling = () => {};
-      await waitForRestartAndReload(rolledBackTo);
-    } catch (error) {
-      showError(error, "回退失败");
-      try {
-        await refreshUpdateStatus();
-      } catch (refreshError) {
-        // 忽略状态刷新失败，保留原始错误提示。
-      }
-    } finally {
-      stopPolling();
-      updateBusy = false;
-      setButtonBusy(button, false);
-      try {
-        await refreshUpdateStatus();
-      } catch (error) {
-        // 重启期间允许状态接口暂时失败。
-      }
+      await waitForRestartAndReload(result.latest_tag);
+    } else {
+      await refreshUpdateStatus();
+      refreshUpdatePanelDom();
+      toast(result.message || "当前已是最新版本", "info");
     }
-  });
-
-  document.getElementById("save-clone-settings-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const md5Toggle = document.getElementById("md5-mutation-enabled");
-    const concurrencyInput = document.getElementById("download-group-concurrency");
-    const downloadGroupConcurrency = Number(concurrencyInput.value);
-    if (!Number.isInteger(downloadGroupConcurrency) || downloadGroupConcurrency < 1 || downloadGroupConcurrency > 5) {
-      showToast("下载组并发必须是 1 到 5 之间的整数", "warning");
-      concurrencyInput.focus();
-      return;
-    }
+  } catch (error) {
+    showError(error, "更新失败");
     try {
-      setButtonBusy(button, true, "保存中...");
-      await api("/api/settings/clone", {
-        method: "POST",
-        body: JSON.stringify({
-          md5_mutation_enabled: !!md5Toggle.checked,
-          download_group_concurrency: downloadGroupConcurrency,
-        }),
-      });
-      await refreshCloneSettings();
-      showToast("克隆设置已保存并立即生效", "success");
-    } catch (error) {
-      showError(error, "保存克隆设置失败");
-    } finally {
-      setButtonBusy(button, false);
+      await refreshUpdateStatus();
+    } catch (refreshError) {
+      // 保留原始错误提示
     }
-  });
-
-  const addBotAdminBtn = document.getElementById("add-bot-admin-btn");
-  if (addBotAdminBtn) {
-    addBotAdminBtn.addEventListener("click", () => {
-      addBotAdmin();
-    });
+  } finally {
+    stopPolling();
+    state.updateBusy = false;
+    try {
+      await refreshUpdateStatus();
+    } catch (error) {
+      // 重启期间允许状态接口暂时失败
+    }
+    refreshUpdatePanelDom();
   }
-  const botAdminInput = document.getElementById("bot-admin-user-id");
-  if (botAdminInput) {
-    botAdminInput.addEventListener("input", () => {
-      setBotAdminInputError("");
-    });
-    botAdminInput.addEventListener("keydown", (event) => {
-      if (event.key === "Enter") {
-        event.preventDefault();
-        addBotAdmin();
-      }
-    });
+}
+
+async function rollbackUpdate() {
+  if (state.updateBusy) {
+    return;
   }
-
-  document.getElementById("sync-topics-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    if (!currentSourceId) {
-      showToast("请先选择一个任务组", "warning");
-      return;
-    }
+  const status = state.updateStatus || {};
+  const target = status.rollback_version || "上一版本";
+  const confirmed = await askConfirm({
+    title: "回退到上一版本",
+    message: `确认回退到“${target}”并重启应用吗？`,
+    details: ["当前版本会被替换为上一次更新前保留的备份版本。"],
+    confirmText: "确认回退",
+    cancelText: "取消",
+    tone: "danger",
+  });
+  if (!confirmed) {
+    return;
+  }
+  let stopPolling = () => {};
+  try {
+    state.updateBusy = true;
+    state.updateProgress = {
+      active: true,
+      stage: "rollback",
+      message: `正在回退到 ${target}...`,
+      downloaded_bytes: 100,
+      total_bytes: 100,
+      percent: 100,
+    };
+    refreshUpdatePanelDom();
+    stopPolling = startUpdateProgressPolling();
+    const result = await api("/api/update/rollback", { method: "POST" });
+    const rolledBackTo = result.rolled_back_to || target;
+    state.updateProgress = {
+      active: true,
+      stage: "restarting",
+      message: `已回退到 ${rolledBackTo}，正在重启应用...`,
+      downloaded_bytes: 100,
+      total_bytes: 100,
+      percent: 100,
+    };
+    refreshUpdatePanelDom();
+    toast(`已回退到 ${rolledBackTo}，应用即将重启`, "success");
+    stopPolling();
+    stopPolling = () => {};
+    await waitForRestartAndReload(rolledBackTo);
+  } catch (error) {
+    showError(error, "回退失败");
     try {
-      setButtonBusy(button, true, "同步中...");
-      const result = await api(`/api/source-groups/${currentSourceId}/sync-topics`, { method: "POST" });
-      await refreshTopics();
-      let message = `共发现 ${result.total ?? 0} 个话题，标题变更 ${result.changed ?? 0} 个。`;
-      const details = [];
-      const samples = result.changed_samples || [];
-      if (samples.length > 0) {
-        for (const x of samples.slice(0, 5)) {
-          details.push(`话题 #${x.topic_id}：${x.old_title || "（空）"} → ${x.new_title || "（空）"}`);
-        }
-      }
-      if (details.length > 0) {
-        await showInfo("话题同步完成", message, details);
+      await refreshUpdateStatus();
+    } catch (refreshError) {
+      // 保留原始错误提示
+    }
+  } finally {
+    stopPolling();
+    state.updateBusy = false;
+    try {
+      await refreshUpdateStatus();
+    } catch (error) {
+      // 重试期间允许状态接口暂时失败
+    }
+    refreshUpdatePanelDom();
+  }
+}
+
+async function logout() {
+  try {
+    const button = document.querySelector('[data-action="logout"]');
+    setBusy(button, true, "正在退出...");
+    await api("/api/panel-auth/logout", { method: "POST" });
+    window.location.href = "/login";
+  } catch (error) {
+    showError(error, "退出登录失败");
+    const button = document.querySelector('[data-action="logout"]');
+    setBusy(button, false);
+  }
+}
+
+async function handleAction(action, el) {
+  switch (action) {
+    case "modal-close":
+      if (modalResolver) {
+        resolveModal(false);
       } else {
-        showToast(message, "success", "话题同步完成");
+        closeModal();
       }
-    } catch (error) {
-      showError(error, "同步话题失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("refresh-standby-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    try {
-      setButtonBusy(button, true, "刷新中...");
-      await api("/api/channels/refresh-standby", { method: "POST" });
-      await refreshStandby();
-      await refreshBindings();
-      showToast("备用频道池已刷新", "success");
-    } catch (error) {
-      showError(error, "刷新备用频道池失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("delete-selected-standby-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const chatIds = Array.from(selectedStandbyIds);
-    if (chatIds.length === 0) {
-      showToast("请先勾选要删除的备用频道", "warning");
       return;
-    }
-    const confirmed = await askConfirm(
-      "批量删除备用频道",
-      `确认删除选中的 ${chatIds.length} 个备用频道吗？`,
-      [],
-      "确认删除",
-      "danger"
-    );
-    if (!confirmed) {
+    case "modal-confirm":
+      resolveModal(true);
       return;
-    }
-    try {
-      setButtonBusy(button, true, "删除中...");
-      const result = await api("/api/channels/standby/delete", {
-        method: "POST",
-        body: JSON.stringify({ chat_ids: chatIds }),
-      });
-      selectedStandbyIds.clear();
-      await refreshStandby();
-      const failedCount = (result.failed || []).length;
-      showToast(`批量删除完成：成功 ${result.removed ?? 0} 个，失败 ${failedCount} 个`, "success");
-    } catch (error) {
-      showError(error, "批量删除备用频道失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("clear-standby-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const confirmed = await askConfirm(
-      "清空备用频道池",
-      "确认清空整个备用频道池吗？",
-      ["正在绑定使用的频道不会被删除。"],
-      "确认清空",
-      "danger"
-    );
-    if (!confirmed) {
+    case "modal-cancel":
+      resolveModal(false);
       return;
-    }
-    try {
-      setButtonBusy(button, true, "清空中...");
-      const result = await api("/api/channels/standby/clear", { method: "POST" });
-      selectedStandbyIds.clear();
-      await refreshStandby();
-      showToast(`已清空备用池，删除 ${result.cleared ?? 0} 个频道`, "success");
-    } catch (error) {
-      showError(error, "清空备用频道池失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("add-standby-batch-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const input = document.getElementById("standby-batch-input");
-    const refsText = input.value.trim();
-    if (!requireText(refsText, "请输入要添加的频道，一行一个", input)) {
+    case "nav":
+      await navTo(Number(el.dataset.page || 0));
       return;
-    }
-    try {
-      setButtonBusy(button, true, "添加中...");
-      const result = await api("/api/channels/standby/batch", {
-        method: "POST",
-        body: JSON.stringify({ refs_text: refsText }),
-      });
-
-      const failed = result.failed || [];
-      const summary = `新增 ${result.added ?? 0} 个，更新 ${result.updated ?? 0} 个，失败 ${failed.length} 个，备用池总数 ${result.standby_count ?? 0} 个。`;
-      if (failed.length > 0) {
-        const details = failed.slice(0, 8).map((x) => `${x.ref}：${x.error}`);
-        await showInfo("批量添加完成（部分失败）", summary, details);
-      } else {
-        input.value = "";
-        showToast(summary, "success", "批量添加完成");
+    case "footer-telegram":
+      await navTo(3, 0);
+      return;
+    case "footer-version":
+      await navTo(3, 3);
+      return;
+    case "open-profile":
+      openProfileDialog();
+      return;
+    case "profile-go":
+      await navTo(3, Number(el.dataset.section || 0));
+      return;
+    case "logout":
+      await logout();
+      return;
+    case "task-filter":
+      state.filter = Number(el.dataset.filter || 0);
+      render();
+      return;
+    case "toggle-group":
+      await toggleGroup(el.dataset.groupId);
+      return;
+    case "group-options":
+      openGroupOptions(Number(el.dataset.groupId));
+      return;
+    case "sync-group":
+      await syncGroup(Number(el.dataset.groupId || state.groupModalId), el);
+      return;
+    case "toggle-group-enabled":
+      await toggleGroupEnabled(Number(el.dataset.groupId || state.groupModalId), el);
+      return;
+    case "delete-group":
+      await deleteGroup(Number(el.dataset.groupId || state.groupModalId));
+      return;
+    case "toggle-topic":
+      await toggleTopic(Number(el.dataset.groupId), Number(el.dataset.topicId), el);
+      return;
+    case "topic-open":
+      openTopicModal(Number(el.dataset.groupId), Number(el.dataset.topicId));
+      return;
+    case "topic-save":
+      await saveTopic(el);
+      return;
+    case "topic-upload-avatar":
+      await uploadTopicAvatar(el);
+      return;
+    case "topic-clear-avatar":
+      await clearTopicAvatar();
+      return;
+    case "topic-unbind":
+      await unbindTopic();
+      return;
+    case "topic-backfill":
+      await startBackfillFromTopic();
+      return;
+    case "wizard-open":
+      openWizard();
+      return;
+    case "wizard-next":
+      await wizardAdvance(el);
+      return;
+    case "wizard-prev":
+      wizardPrev();
+      return;
+    case "wizard-cancel": {
+      const hadGroup = !!(state.wizard && state.wizard.groupId);
+      state.wizard = null;
+      closeModal();
+      if (hadGroup) {
+        await reloadAndRender();
       }
-      await refreshStandby();
-      await refreshBindings();
-    } catch (error) {
-      showError(error, "批量添加备用频道失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("clear-banned-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const confirmed = await askConfirm(
-      "清空封禁列表",
-      "确认清空全部封禁频道记录吗？",
-      [],
-      "确认清空",
-      "danger"
-    );
-    if (!confirmed) {
       return;
     }
-    try {
-      setButtonBusy(button, true, "清空中...");
-      const result = await api("/api/channels/banned/clear", { method: "POST" });
-      await refreshBanned();
-      showToast(`已清空封禁列表 ${result.cleared ?? 0} 条`, "success");
-    } catch (error) {
-      showError(error, "清空封禁列表失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("run-monitor-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    try {
-      setButtonBusy(button, true, "巡检中...");
-      setRecoveryActionStatus("正在执行手动巡检，请稍候...", "busy");
-
-      const result = await api("/api/queue/monitor/run-once", { method: "POST" });
-      await refreshBanned();
-      await refreshQueue();
-
-      const elapsedSeconds = Number(result.elapsed_ms || 0) / 1000;
-      const summary =
-        `扫描 ${result.scanned ?? 0} 个频道，不可访问 ${result.unavailable ?? 0} 个，` +
-        `新增入队 ${result.enqueued ?? 0} 个，已在队列 ${result.already_queued ?? 0} 个，` +
-        `临时错误 ${result.transient_errors ?? 0} 个，跳过停用任务组 ${result.skipped_source_disabled ?? 0} 个`;
-      setRecoveryActionStatus(`手动巡检完成（${elapsedSeconds.toFixed(1)} 秒）：${summary}`, "ok");
-      showToast(summary, "success", `手动巡检完成（${elapsedSeconds.toFixed(1)} 秒）`);
-    } catch (error) {
-      setRecoveryActionStatus(`手动巡检失败：${error.message}`, "error");
-      showError(error, "手动巡检失败");
-    } finally {
-      setButtonBusy(button, false);
-    }
-  });
-
-  document.getElementById("run-recovery-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    try {
-      setButtonBusy(button, true, "执行中...");
-      setRecoveryActionStatus("正在执行一个恢复任务...", "busy");
-
-      const result = await api("/api/queue/recovery/run-once", { method: "POST" });
-      await refreshQueue();
-      await refreshBindings();
-      await refreshStandby();
-      if (currentSourceId) {
-        await refreshTopics();
+    case "range-mode":
+      if (state.range) {
+        state.range.mode = String(el.dataset.mode || "all");
+        state.range.validated = null;
+        renderRangeDialog();
       }
+      return;
+    case "range-review":
+      reviewRange();
+      return;
+    case "range-back":
+      renderRangeDialog();
+      return;
+    case "range-submit":
+      await submitRange(el);
+      return;
+    case "standby-add":
+      openStandbyAdd();
+      return;
+    case "standby-submit":
+      await submitStandbyAdd(el);
+      return;
+    case "standby-remove":
+      await removeStandby(Number(el.dataset.chatId));
+      return;
+    case "standby-check":
+      await checkStandby(el);
+      return;
+    case "standby-organize":
+      openStandbyOrganize();
+      return;
+    case "standby-bulk-remove":
+      await bulkRemoveStandby();
+      return;
+    case "standby-clear":
+      await clearStandby();
+      return;
+    case "queue-run":
+      await runQueueAction("run", Number(el.dataset.id), el);
+      return;
+    case "queue-continue":
+      await runQueueAction("continue", Number(el.dataset.id), el);
+      return;
+    case "queue-restart":
+      await runQueueAction("restart", Number(el.dataset.id), el);
+      return;
+    case "queue-stop":
+      await runQueueAction("stop", Number(el.dataset.id), el);
+      return;
+    case "queue-delete":
+      await runQueueAction("delete", Number(el.dataset.id), el);
+      return;
+    case "monitor-run":
+      await runMonitorOnce(el);
+      return;
+    case "queue-run-next":
+      await runNextQueueJob(el);
+      return;
+    case "queue-reset-running":
+      await resetRunningQueue();
+      return;
+    case "queue-clear-pending":
+      await clearPendingQueue();
+      return;
+    case "banned-clear":
+      await clearBanned();
+      return;
+    case "open-login":
+      openLoginDialog("choose");
+      return;
+    case "login-phone":
+      if (state.login) {
+        state.login.step = "phone";
+        renderLoginDialog();
+      }
+      return;
+    case "login-qr":
+      if (state.login) {
+        state.login.step = "qr";
+        renderLoginDialog();
+      }
+      return;
+    case "login-back":
+      if (state.login) {
+        state.login.step = "choose";
+        renderLoginDialog();
+      }
+      return;
+    case "login-send-code":
+      await sendLoginCode(el);
+      return;
+    case "login-phone-submit":
+      await submitPhoneLogin(el);
+      return;
+    case "login-qr-create":
+      await createQrLogin(el);
+      return;
+    case "login-qr-poll":
+      await pollQrLogin(el);
+      return;
+    case "login-qr-submit":
+      await submitQrPassword(el);
+      return;
+    case "admin-add":
+      await addBotAdmin(el);
+      return;
+    case "admin-delete":
+      await deleteBotAdmin(String(el.dataset.userId || ""), el.dataset.fromEnv === "1");
+      return;
+    case "perf-tick":
+      setPerfLevel(Number(el.dataset.level));
+      return;
+    case "perf-restore":
+      restorePerfDefault();
+      return;
+    case "perf-undo":
+      undoPerfChanges();
+      return;
+    case "perf-save":
+      await savePerfSettings(el);
+      return;
+    case "update-check":
+      await checkUpdate(el);
+      return;
+    case "update-apply":
+      await applyUpdate();
+      return;
+    case "update-rollback":
+      await rollbackUpdate();
+      return;
+    default:
+      return;
+  }
+}
 
-      const outcome = String(result.outcome || "");
-      const outcomeTextMap = {
-        done: "恢复任务已完成。",
-        stopped: "恢复任务已停止。",
-        failed_retry: "恢复任务失败，将自动重试。",
-        failed_final: "恢复任务失败，已达最大重试次数。",
-        waiting_standby: "没有可用备用频道，任务等待中。",
-        none: "当前没有可处理的恢复任务。",
-      };
-      const outcomeTypeMap = {
-        done: "success",
-        stopped: "warning",
-        failed_retry: "error",
-        failed_final: "error",
-        waiting_standby: "warning",
-        none: "info",
-      };
-      const messageText = result.message || outcomeTextMap[outcome] || "恢复任务操作完成。";
-      const toastType = outcomeTypeMap[outcome] || (result.processed ? "success" : "info");
-      const statusLevel = outcome === "failed_retry" || outcome === "failed_final" ? "error" : "ok";
-      setRecoveryActionStatus(messageText, statusLevel);
-      showToast(messageText, toastType);
-    } catch (error) {
-      setRecoveryActionStatus(`执行恢复任务失败：${error.message}`, "error");
-      showError(error, "执行恢复任务失败");
-    } finally {
-      setButtonBusy(button, false);
+function handleInputEvent(event) {
+  const el = event.target;
+  if (!el || !el.dataset) {
+    return;
+  }
+  const type = el.dataset.input;
+  if (type === "search") {
+    state.query = el.value;
+    const container = document.getElementById("groups");
+    if (container) {
+      container.innerHTML = renderGroupCards();
     }
-  });
-
-  document.getElementById("reset-running-queue-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const confirmed = await askConfirm(
-      "重置运行中任务",
-      "确认把所有运行中的恢复任务重置为待执行吗？",
-      ["仅在任务异常卡住时使用；重置后任务可能被重新领取执行。"],
-      "确认重置",
-      "danger"
-    );
-    if (!confirmed) {
+    return;
+  }
+  if (type === "admin-uid") {
+    state.adminUidInput = el.value;
+    if (state.adminInputError) {
+      setAdminInputError("");
+    }
+    return;
+  }
+  if (type === "topic-channel") {
+    if (state.topicModal) {
+      state.topicModal.channelValue = el.value;
+    }
+    return;
+  }
+  if (type === "wizard-source") {
+    if (state.wizard) {
+      state.wizard.sourceRef = el.value;
+    }
+    return;
+  }
+  if (type === "wizard-channel") {
+    if (state.wizard) {
+      state.wizard.channelRef = el.value;
+    }
+    return;
+  }
+  if (type === "range-start") {
+    if (state.range) {
+      state.range.start = el.value;
+      state.range.validated = null;
+      setModalError("");
+    }
+    return;
+  }
+  if (type === "range-end") {
+    if (state.range) {
+      state.range.end = el.value;
+      state.range.validated = null;
+      setModalError("");
+    }
+    return;
+  }
+  if (type === "login-phone") {
+    if (state.login) {
+      state.login.phone = el.value;
+    }
+    return;
+  }
+  if (type === "login-code") {
+    if (state.login) {
+      state.login.code = el.value;
+    }
+    return;
+  }
+  if (type === "login-password") {
+    if (state.login) {
+      state.login.password = el.value;
+    }
+    return;
+  }
+  if (type === "login-qr-password") {
+    if (state.login) {
+      state.login.qrPassword = el.value;
+    }
+    return;
+  }
+  if (type === "perf-level") {
+    setPerfLevel(Number(el.value));
+    return;
+  }
+  if (type === "perf-value") {
+    if (!state.perf.draft) {
       return;
     }
-    try {
-      setButtonBusy(button, true, "重置中...");
-      const result = await api("/api/queue/recovery/reset-running", { method: "POST" });
-      await refreshQueue();
-      showToast(`已重置 ${result.reset_count ?? 0} 个运行中任务`, "success");
-    } catch (error) {
-      showError(error, "重置运行中任务失败");
-    } finally {
-      setButtonBusy(button, false);
+    const index = Number(el.dataset.index);
+    const value = Number(el.value);
+    if (Number.isInteger(index) && index >= 0 && index < 4 && Number.isFinite(value)) {
+      state.perf.draft.values[index] = value;
+      updatePerformanceView();
     }
-  });
+  }
+}
 
-  document.getElementById("clear-recovery-queue-btn").addEventListener("click", async (event) => {
-    const button = event.currentTarget;
-    const confirmed = await askConfirm(
-      "清空恢复队列",
-      "确认清空恢复队列中的任务吗？",
-      ["运行中和停止中的任务会被保留。"],
-      "确认清空",
-      "danger"
-    );
-    if (!confirmed) {
+async function handleChangeEvent(event) {
+  const el = event.target;
+  if (!el || !el.dataset) {
+    return;
+  }
+  const type = el.dataset.change;
+  if (type === "group-md5") {
+    await handleGroupMd5Change(el);
+    return;
+  }
+  if (type === "standby-select") {
+    const chatId = Number(el.dataset.chatId);
+    if (el.checked) {
+      state.standbySelected.add(chatId);
+    } else {
+      state.standbySelected.delete(chatId);
+    }
+    return;
+  }
+  if (type === "wizard-topic") {
+    if (state.wizard) {
+      state.wizard.selectedTopicId = Number(el.value);
+      const topic = state.wizard.topics.find(
+        (item) => Number(item.topic_id) === Number(el.value)
+      );
+      state.wizard.selectedTopicTitle = String(
+        (topic && topic.title) || `话题 ${el.value}`
+      );
+      const nextBtn = document.querySelector('#modal [data-action="wizard-next"]');
+      if (nextBtn) {
+        nextBtn.disabled = !state.wizard.selectedTopicId;
+      }
+    }
+    return;
+  }
+  if (type === "perf-cleanup") {
+    if (state.perf.draft) {
+      state.perf.draft.cleanup = Number(el.value);
+      updatePerformanceView();
+    }
+    return;
+  }
+  if (type === "perf-md5") {
+    if (state.perf.draft) {
+      state.perf.draft.md5 = !!el.checked;
+      updatePerformanceView();
+    }
+  }
+}
+
+function initModal() {
+  const modal = document.getElementById("modal");
+  if (!modal) {
+    return;
+  }
+  modal.addEventListener("click", (event) => {
+    if (event.target !== modal) {
       return;
     }
-    try {
-      setButtonBusy(button, true, "清空中...");
-      const result = await api("/api/queue/recovery/clear", {
-        method: "POST",
-        body: JSON.stringify({ include_running: false }),
-      });
-      await refreshQueue();
-      await refreshBanned();
-      showToast(`已删除 ${result.deleted ?? 0} 个任务，保留运行中任务 ${result.skipped_running ?? 0} 个`, "success");
-    } catch (error) {
-      showError(error, "清空恢复队列失败");
-    } finally {
-      setButtonBusy(button, false);
+    const rect = modal.getBoundingClientRect();
+    if (
+      event.clientX < rect.left ||
+      event.clientX > rect.right ||
+      event.clientY < rect.top ||
+      event.clientY > rect.bottom
+    ) {
+      modalDismiss();
     }
+  });
+  modal.addEventListener("cancel", (event) => {
+    event.preventDefault();
+    modalDismiss();
+  });
+}
+
+function initEvents() {
+  document.addEventListener("click", async (event) => {
+    const el = event.target.closest("[data-action]");
+    if (!el || el.disabled || el.dataset.busy === "1") {
+      return;
+    }
+    event.preventDefault();
+    try {
+      await handleAction(el.dataset.action, el);
+    } catch (error) {
+      showError(error, "操作失败");
+    }
+  });
+  document.addEventListener("input", handleInputEvent);
+  document.addEventListener("change", (event) => {
+    handleChangeEvent(event).catch((error) => showError(error, "操作失败"));
   });
 }
 
 (async function bootstrap() {
-  initDialog();
-  wireActions();
-  initAutoPollingToggle();
-  initSectionNav();
-  await safeRefreshAll(true);
+  initModal();
+  initEvents();
+  const error = await loadAll();
+  if (error) {
+    showError(error, "加载数据失败");
+  }
+  render();
 })();
