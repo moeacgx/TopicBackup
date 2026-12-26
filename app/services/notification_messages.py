@@ -47,6 +47,21 @@ def _message_block(title: str, fields: list[tuple[str, str]], footer: str = "") 
     return "\n".join(lines)
 
 
+def html_text(value: object, default: str = "-") -> str:
+    """将任意文本安全转义为 Telegram HTML 文本。"""
+    return _text(value, default)
+
+
+def html_code(value: object, default: str = "-") -> str:
+    """将任意文本安全转义后包裹为 Telegram HTML 行内代码。"""
+    return _code(value, default)
+
+
+def format_message(title: str, fields: list[tuple[str, str]], footer: str = "") -> str:
+    """生成与通知一致的「标题 + 字段 + 结语」HTML 消息。"""
+    return _message_block(title, fields, footer)
+
+
 def channel_invalid_notice(
     *,
     trigger: str,

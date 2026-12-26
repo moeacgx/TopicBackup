@@ -1,5 +1,6 @@
 from functools import lru_cache
 import os
+import re
 from pathlib import Path
 
 from pydantic import Field, model_validator
@@ -54,6 +55,8 @@ class Settings(BaseSettings):
     monitor_interval_seconds: int = Field(default=60, alias="MONITOR_INTERVAL_SECONDS")
     standby_refresh_seconds: int = Field(default=120, alias="STANDBY_REFRESH_SECONDS")
     recovery_max_retry: int = Field(default=3, alias="RECOVERY_MAX_RETRY")
+    admin_ids: str = Field(default="", alias="ADMIN_IDS")
+    bot_login_timeout_seconds: int = Field(default=600, alias="BOT_LOGIN_TIMEOUT_SECONDS")
 
     app_version: str = Field(default_factory=lambda: _read_app_version())
     update_repo: str = Field(default="moeacgx/TopicBackup", alias="UPDATE_REPO")
@@ -94,6 +97,8 @@ class Settings(BaseSettings):
             raise ValueError("UPDATE_HTTP_TIMEOUT_SECONDS 必须大于 0")
         if self.self_update_restart_delay_seconds <= 0:
             raise ValueError("SELF_UPDATE_RESTART_DELAY_SECONDS 必须大于 0")
+        if self.bot_login_timeout_seconds < 30:
+            raise ValueError("BOT_LOGIN_TIMEOUT_SECONDS 必须大于等于 30")
         legacy_repo = self.legacy_update_repository.strip()
         if legacy_repo and self.update_repo.strip() == "moeacgx/TopicBackup":
             self.update_repo = legacy_repo
@@ -106,6 +111,14 @@ class Settings(BaseSettings):
         if str(self.self_update_work_dir or "").strip():
             self.self_update_work_dir = _resolve_data_path(self.self_update_work_dir, base_dir)
         return self
+
+    def get_admin_ids(self) -> set[int]:
+        ids: set[int] = set()
+        for part in re.split(r"[\s,;]+", str(self.admin_ids or "")):
+            value = part.strip()
+            if value.isdigit():
+                ids.add(int(value))
+        return ids
 
 
 @lru_cache

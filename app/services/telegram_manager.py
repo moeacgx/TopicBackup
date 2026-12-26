@@ -402,6 +402,17 @@ class TelegramManager:
             await self.user_client.connect()
             self._user_connect_error = None
 
+    async def logout_user_session(self) -> None:
+        """退出当前 Telegram 用户会话，使用与面板共用的本地会话清理逻辑。"""
+        await self.reset_user_session()
+
+    async def cancel_qr_login(self, session_id: str | None = None) -> None:
+        """取消指定或全部待处理的扫码登录会话。"""
+        if session_id:
+            await self._drop_pending_qr(session_id)
+        else:
+            await self._clear_pending_qr()
+
     async def create_qr_login(self) -> dict[str, Any]:
         # 每次重新生成二维码都自动重置旧 user 会话，避免手动删除 session 文件。
         await self.reset_user_session()

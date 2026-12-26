@@ -13,6 +13,7 @@ from app.config import get_settings
 from app.db import Database
 from app.routers import auth, bindings, channels, dashboard, panel_auth, queue, settings, source_groups, topics, update
 from app.services.app_restart_service import AppRestartService
+from app.services.bot_admin_service import BotAdminService
 from app.services.panel_auth_service import PanelAuthService
 from app.services.channel_service import ChannelService
 from app.services.clone_settings_service import CloneSettingsService
@@ -63,6 +64,15 @@ async def lifespan(app: FastAPI):
     restart_service = AppRestartService()
     update_service = UpdateService(db, settings_obj, telegram, restart_service)
     panel_auth_service = PanelAuthService(settings_obj)
+    bot_admin_service = BotAdminService(
+        db=db,
+        settings=settings_obj,
+        telegram=telegram,
+        topic_service=topic_service,
+        clone_settings_service=clone_settings_service,
+        recovery_worker=recovery_worker,
+        update_service=update_service,
+    )
 
     app_root = _resolve_app_root()
     templates = Jinja2Templates(directory=str(app_root / "app" / "templates"))
@@ -81,6 +91,7 @@ async def lifespan(app: FastAPI):
     app.state.app_restart_service = restart_service
     app.state.update_service = update_service
     app.state.panel_auth = panel_auth_service
+    app.state.bot_admin_service = bot_admin_service
     app.state.templates = templates
     app.state.asset_version = str(int(time.time()))
 
@@ -117,7 +128,10 @@ async def lifespan(app: FastAPI):
     async def bot_updates_loop():
         while True:
             try:
-                result = await bot_channel_sync_service.sync_once(timeout_seconds=20)
+                result = await bot_channel_sync_service.sync_once(
+                    timeout_seconds=20,
+                    admin_service=bot_admin_service,
+                )
                 if result.get("warning"):
                     await asyncio.sleep(5)
                     continue
@@ -162,6 +176,7 @@ async def lifespan(app: FastAPI):
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        await bot_admin_service.stop()
         await listener_service.stop()
         await telegram.stop()
 

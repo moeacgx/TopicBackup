@@ -1,0 +1,216 @@
+import asyncio
+import json
+import logging
+import uuid
+from typing import Any
+from urllib import error as url_error
+from urllib import request as url_request
+
+logger = logging.getLogger(__name__)
+
+
+class BotApiError(RuntimeError):
+    """Telegram Bot API 调用失败。"""
+
+
+class BotApiClient:
+    """基于标准库的 Telegram Bot API 异步封装，供 Bot 管理交互使用。"""
+
+    def __init__(self, token: str):
+        self._token = str(token or "").strip()
+
+    @property
+    def enabled(self) -> bool:
+        return bool(self._token)
+
+    def _url(self, method: str) -> str:
+        return f"https://api.telegram.org/bot{self._token}/{method}"
+
+    @staticmethod
+    def _http_error_text(exc: url_error.HTTPError) -> str:
+        try:
+            raw = exc.read().decode("utf-8", errors="ignore")
+            payload = json.loads(raw)
+            description = str(payload.get("description") or "").strip()
+            if description:
+                return description
+        except Exception:
+            pass
+        code = int(getattr(exc, "code", 0) or 0)
+        reason = str(getattr(exc, "reason", "") or "").strip()
+        if code and reason:
+            return f"HTTP {code}: {reason}"
+        if code:
+            return f"HTTP {code}"
+        return str(exc)
+
+    def _request_sync(
+        self,
+        method: str,
+        body: bytes,
+        content_type: str,
+        timeout_seconds: int,
+    ) -> Any:
+        if not self._token:
+            raise BotApiError("BOT_TOKEN 未配置")
+        request = url_request.Request(
+            self._url(method),
+            data=body,
+            headers={"Content-Type": content_type},
+            method="POST",
+        )
+        try:
+            with url_request.urlopen(request, timeout=timeout_seconds) as response:
+                raw = response.read().decode("utf-8", errors="ignore")
+        except url_error.HTTPError as exc:
+            raise BotApiError(self._http_error_text(exc)) from exc
+        except Exception as exc:
+            raise BotApiError(f"Bot 接口请求失败：{exc}") from exc
+
+        try:
+            payload = json.loads(raw)
+        except Exception as exc:
+            raise BotApiError("Bot 接口返回格式异常") from exc
+        if not payload.get("ok"):
+            raise BotApiError(str(payload.get("description") or "Bot 接口调用失败"))
+        return payload.get("result")
+
+    async def call(
+        self,
+        method: str,
+        payload: dict[str, Any] | None = None,
+        *,
+        timeout_seconds: int = 15,
+    ) -> Any:
+        body = json.dumps(payload or {}, ensure_ascii=False).encode("utf-8")
+        return await asyncio.to_thread(
+            self._request_sync,
+            method,
+            body,
+            "application/json",
+            timeout_seconds,
+        )
+
+    async def send_message(
+        self,
+        chat_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str = "HTML",
+    ) -> Any:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "text": str(text),
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        return await self.call("sendMessage", payload)
+
+    async def edit_message_text(
+        self,
+        chat_id: int,
+        message_id: int,
+        text: str,
+        *,
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str = "HTML",
+    ) -> Any:
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "message_id": int(message_id),
+            "text": str(text),
+            "parse_mode": parse_mode,
+            "disable_web_page_preview": True,
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            return await self.call("editMessageText", payload)
+        except BotApiError as exc:
+            if "message is not modified" in str(exc).lower():
+                return True
+            raise
+
+    async def answer_callback_query(
+        self,
+        callback_query_id: str,
+        text: str = "",
+        *,
+        show_alert: bool = False,
+    ) -> None:
+        payload: dict[str, Any] = {"callback_query_id": str(callback_query_id)}
+        if text:
+            payload["text"] = str(text)[:190]
+        if show_alert:
+            payload["show_alert"] = True
+        try:
+            await self.call("answerCallbackQuery", payload, timeout_seconds=10)
+        except Exception as exc:
+            logger.warning("回答 Bot 回调失败(callback_id=%s): %s", callback_query_id, exc)
+
+    async def delete_message(self, chat_id: int, message_id: int) -> bool:
+        try:
+            await self.call(
+                "deleteMessage",
+                {"chat_id": int(chat_id), "message_id": int(message_id)},
+                timeout_seconds=10,
+            )
+            return True
+        except Exception as exc:
+            logger.warning(
+                "删除 Bot 消息失败(chat_id=%s message_id=%s): %s",
+                chat_id,
+                message_id,
+                exc,
+            )
+            return False
+
+    async def send_photo(
+        self,
+        chat_id: int,
+        photo_bytes: bytes,
+        *,
+        caption: str = "",
+        reply_markup: dict[str, Any] | None = None,
+        parse_mode: str = "HTML",
+        filename: str = "qr.png",
+    ) -> Any:
+        boundary = f"----TopicBackup{uuid.uuid4().hex}"
+        chunks: list[bytes] = []
+
+        def add_field(name: str, value: str) -> None:
+            chunks.append(
+                (
+                    f"--{boundary}\r\n"
+                    f'Content-Disposition: form-data; name="{name}"\r\n\r\n'
+                    f"{value}\r\n"
+                ).encode("utf-8")
+            )
+
+        add_field("chat_id", str(int(chat_id)))
+        if caption:
+            add_field("caption", str(caption))
+            add_field("parse_mode", parse_mode)
+        if reply_markup:
+            add_field("reply_markup", json.dumps(reply_markup, ensure_ascii=False))
+        chunks.append(
+            (
+                f"--{boundary}\r\n"
+                f'Content-Disposition: form-data; name="photo"; filename="{filename}"\r\n'
+                "Content-Type: image/png\r\n\r\n"
+            ).encode("utf-8")
+        )
+        chunks.append(photo_bytes)
+        chunks.append(f"\r\n--{boundary}--\r\n".encode("utf-8"))
+        body = b"".join(chunks)
+        content_type = f"multipart/form-data; boundary={boundary}"
+        return await asyncio.to_thread(
+            self._request_sync,
+            "sendPhoto",
+            body,
+            content_type,
+            20,
+        )
