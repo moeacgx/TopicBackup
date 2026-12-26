@@ -10,6 +10,7 @@ from app.services.notification_messages import (
     recovery_failed_notice,
     recovery_stopped_notice,
 )
+from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -32,16 +33,20 @@ class RecoveryWorker:
         # 单实例内全局串行锁：确保恢复任务严格按队列一个一个执行。
         self._run_lock = asyncio.Lock()
 
-    async def _get_channel_title(self, channel_chat_id: int) -> str:
+    async def _get_channel_identity(self, channel_chat_id: int) -> tuple[str, str]:
         row = await self.db.get_channel(channel_chat_id)
         title = str((row or {}).get("title") or "").strip()
+        username = str((row or {}).get("username") or "").strip().lstrip("@")
         if title:
-            return title
+            return title, username
         try:
             entity = await self.telegram.bot_client.get_entity(channel_chat_id)
-            return str(getattr(entity, "title", channel_chat_id))
+            return (
+                str(getattr(entity, "title", channel_chat_id)),
+                extract_public_username(entity) or username,
+            )
         except Exception:
-            return str(channel_chat_id)
+            return str(channel_chat_id), username
 
     async def run_once(self, queue_id: int | None = None) -> bool:
         async with self._run_lock:
@@ -104,8 +109,8 @@ class RecoveryWorker:
                         new_channel_id,
                     )
 
-                old_channel_title = await self._get_channel_title(old_channel_id)
-                new_channel_title = await self._get_channel_title(new_channel_id)
+                old_channel_title, old_channel_username = await self._get_channel_identity(old_channel_id)
+                new_channel_title, new_channel_username = await self._get_channel_identity(new_channel_id)
 
                 async def check_should_stop() -> bool:
                     return await self.db.is_recovery_stop_requested(queue_id)
@@ -142,12 +147,16 @@ class RecoveryWorker:
                         queue_id=queue_id,
                         source_title=source_title,
                         source_group_id=source_group_id,
+                        source_chat_id=source_group.get("chat_id"),
+                        source_username=source_group.get("username"),
                         topic_title=topic_title,
                         topic_id=topic_id,
                         old_channel_title=old_channel_title,
                         old_channel_id=old_channel_id,
+                        old_channel_username=old_channel_username,
                         new_channel_title=new_channel_title,
                         new_channel_id=new_channel_id,
+                        new_channel_username=new_channel_username,
                         clone_stats=clone_stats,
                         resumed_from=resumed_from,
                         last_message_id=last_cloned_message_id,
@@ -180,9 +189,12 @@ class RecoveryWorker:
                             queue_id=queue_id,
                             source_title=source_title,
                             source_group_id=job["source_group_id"],
+                            source_chat_id=(source_group or {}).get("chat_id"),
+                            source_username=(source_group or {}).get("username"),
                             topic_title=topic_title,
                             topic_id=job["topic_id"],
                             checkpoint=last_id,
+                            reason=error_text,
                         )
                     )
                     return True
@@ -225,6 +237,8 @@ class RecoveryWorker:
                             queue_id=queue_id,
                             source_title=source_title,
                             source_group_id=job["source_group_id"],
+                            source_chat_id=(source_group or {}).get("chat_id"),
+                            source_username=(source_group or {}).get("username"),
                             topic_title=topic_title,
                             topic_id=job["topic_id"],
                             error_text=error_text,

@@ -525,6 +525,7 @@ class UpdateService:
                         latest_tag=release.tag_name,
                         repository=repository,
                         release_url=release.html_url,
+                        notes=release.body,
                     )
                 )
                 await self.db.set_setting(self.KEY_LAST_NOTIFIED_TAG, release.tag_name)

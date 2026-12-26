@@ -15,6 +15,8 @@ from telethon import errors as tg_errors
 from telethon.sessions import SQLiteSession
 
 from app.config import Settings
+from app.services.bot_api_client import BotApiClient
+from app.services.notification_messages import BotNotification
 
 logger = logging.getLogger(__name__)
 
@@ -49,6 +51,7 @@ class TelegramManager:
             settings.api_id,
             settings.api_hash,
         )
+        self._bot_api = BotApiClient(settings.bot_token)
 
         self._pending_phone_hash: dict[str, str] = {}
         self._pending_qr: dict[str, PendingQRLogin] = {}
@@ -530,20 +533,21 @@ class TelegramManager:
         await self.ensure_bot_connected()
         return await self.bot_client.get_entity(normalized)
 
-    async def send_notification(self, message: str) -> None:
+    async def send_notification(self, message: str | BotNotification) -> None:
         if not self.settings.notify_chat_id:
             return
         text = str(message or "").strip()
         if not text:
             return
-        await self.ensure_bot_connected()
         try:
-            await self.bot_client.send_message(
-                self.settings.notify_chat_id,
-                text,
-                parse_mode="html",
-                link_preview=False,
-            )
+            if isinstance(message, BotNotification):
+                await self._bot_api.send_rich_message(
+                    int(self.settings.notify_chat_id),
+                    message.rich_html,
+                    fallback_html=message.fallback_html,
+                )
+            else:
+                await self._bot_api.send_message(int(self.settings.notify_chat_id), text)
         except Exception as exc:
             logger.error("发送通知失败: %s", exc)
 

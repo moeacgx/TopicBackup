@@ -4,6 +4,7 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.deps import get_state
+from app.services.telegram_links import extract_public_username
 
 router = APIRouter(prefix="/api/bindings", tags=["bindings"])
 
@@ -53,6 +54,7 @@ async def bind_topic(payload: BindRequest, request: Request):
         raise HTTPException(status_code=400, detail="仅支持绑定频道")
 
     channel_chat_id = int(get_peer_id(entity))
+    channel_username = extract_public_username(entity)
 
     ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)
     if not ok:
@@ -73,6 +75,7 @@ async def bind_topic(payload: BindRequest, request: Request):
         title=topic_title,
         is_standby=False,
         in_use=True,
+        username=channel_username or None,
     )
     binding = await state.db.upsert_binding(
         source_group_id=payload.source_group_id,

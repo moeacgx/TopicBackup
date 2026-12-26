@@ -7,6 +7,7 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.deps import get_state
+from app.services.telegram_links import extract_public_username
 
 router = APIRouter(prefix="/api/queue", tags=["queue"])
 logger = logging.getLogger(__name__)
@@ -71,6 +72,7 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
 
     channel_chat_id = int(get_peer_id(entity))
     channel_title = (getattr(entity, "title", None) or str(channel_chat_id)).strip()
+    channel_username = extract_public_username(entity)
 
     ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)
     if not ok:
@@ -98,6 +100,7 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
         title=str(topic.get("title") or channel_title),
         is_standby=False,
         in_use=True,
+        username=channel_username or None,
     )
     await state.db.upsert_binding(
         source_group_id=payload.source_group_id,

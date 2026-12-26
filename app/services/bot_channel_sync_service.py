@@ -87,6 +87,7 @@ class BotChannelSyncService:
             return False
 
         title = (chat.get("title") or str(chat_id)).strip()
+        username = str(chat.get("username") or "").strip().lstrip("@")
         status = ((payload.get("new_chat_member") or {}).get("status") or "").lower()
         active_bindings = await self.db.get_binding_by_channel(chat_id)
         is_admin = status in {"administrator", "creator"}
@@ -103,6 +104,7 @@ class BotChannelSyncService:
             is_standby=is_admin and not bool(active_bindings),
             in_use=bool(active_bindings),
             admin_check_at=now_iso,
+            username=username or None,
         )
         return True
 

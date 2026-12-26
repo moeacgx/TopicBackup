@@ -109,6 +109,52 @@ class BotApiClient:
             payload["reply_markup"] = reply_markup
         return await self.call("sendMessage", payload)
 
+    @staticmethod
+    def _should_fallback_from_rich_message(exc: Exception) -> bool:
+        text = str(exc).lower()
+        if "chat not found" in text:
+            return False
+        markers = (
+            "method not found",
+            "unknown method",
+            "unsupported",
+            "not supported",
+            "not implemented",
+            "sendrichmessage",
+            "rich message",
+            "rich_message",
+            "404",
+        )
+        return any(marker in text for marker in markers)
+
+    async def send_rich_message(
+        self,
+        chat_id: int,
+        rich_html: str,
+        *,
+        fallback_html: str | None = None,
+        reply_markup: dict[str, Any] | None = None,
+    ) -> Any:
+        """发送富文本消息；接口不可用时降级为 sendMessage(parse_mode=HTML)。"""
+        payload: dict[str, Any] = {
+            "chat_id": int(chat_id),
+            "rich_message": {"html": str(rich_html)},
+        }
+        if reply_markup:
+            payload["reply_markup"] = reply_markup
+        try:
+            return await self.call("sendRichMessage", payload, timeout_seconds=20)
+        except BotApiError as exc:
+            if not self._should_fallback_from_rich_message(exc):
+                raise
+            logger.warning("sendRichMessage 不可用，降级为 sendMessage 发送：%s", exc)
+            return await self.send_message(
+                chat_id,
+                fallback_html if fallback_html is not None else rich_html,
+                reply_markup=reply_markup,
+                parse_mode="HTML",
+            )
+
     async def edit_message_text(
         self,
         chat_id: int,

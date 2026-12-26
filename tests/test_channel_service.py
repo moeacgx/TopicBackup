@@ -15,7 +15,12 @@ class FakeDB:
     def __init__(self) -> None:
         self.marked: list[tuple[int, str | None]] = []
 
-    async def mark_channel_last_seen(self, chat_id: int, title: str | None = None) -> None:
+    async def mark_channel_last_seen(
+        self,
+        chat_id: int,
+        title: str | None = None,
+        username: str | None = None,
+    ) -> None:
         self.marked.append((chat_id, title))
 
 

@@ -110,10 +110,13 @@ class ListenerService:
                         trigger="实时克隆",
                         source_title=source_group.get("title", source_group_id),
                         source_group_id=source_group_id,
+                        source_chat_id=source_group.get("chat_id"),
+                        source_username=source_group.get("username"),
                         topic_title=topic.get("title", topic_id),
                         topic_id=topic_id,
                         channel_title=channel_title,
                         channel_chat_id=binding["channel_chat_id"],
+                        channel_username=(channel_row or {}).get("username"),
                         queue_id=queue_id,
                     )
                 )

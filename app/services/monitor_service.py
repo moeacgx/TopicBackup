@@ -109,10 +109,13 @@ class MonitorService:
                     trigger="定时巡检",
                     source_title=source_title,
                     source_group_id=binding["source_group_id"],
+                    source_chat_id=binding.get("source_chat_id"),
+                    source_username=binding.get("source_username"),
                     topic_title=topic_title,
                     topic_id=binding["topic_id"],
                     channel_title=channel_title,
                     channel_chat_id=binding["channel_chat_id"],
+                    channel_username=binding.get("channel_username"),
                     queue_id=queue_id,
                 )
             )
