@@ -3,6 +3,7 @@ import base64
 import logging
 import re
 import time
+import weakref
 from dataclasses import dataclass
 from typing import Any
 
@@ -80,7 +81,7 @@ class BotAdminService:
         self.update_service = update_service
         self.bot_api = BotApiClient(getattr(settings, "bot_token", ""))
         self.admin_registry = admin_registry
-        self._user_locks: dict[int, asyncio.Lock] = {}
+        self._user_locks: weakref.WeakValueDictionary[int, asyncio.Lock] = weakref.WeakValueDictionary()
         self._login_timeout_seconds = max(
             30,
             int(getattr(settings, "bot_login_timeout_seconds", 600) or 600),
