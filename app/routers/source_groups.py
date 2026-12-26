@@ -1,9 +1,13 @@
-﻿from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 
-router = APIRouter(prefix="/api/source-groups", tags=["source-groups"])
+router = APIRouter(
+    prefix="/api/source-groups",
+    tags=["source-groups"],
+    dependencies=[Depends(require_panel_auth)],
+)
 
 
 class AddSourceGroupRequest(BaseModel):

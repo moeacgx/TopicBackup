@@ -1,9 +1,9 @@
-﻿from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 
-router = APIRouter(prefix="/api/auth", tags=["auth"])
+router = APIRouter(prefix="/api/auth", tags=["auth"], dependencies=[Depends(require_panel_auth)])
 
 
 class PhoneCodeRequest(BaseModel):

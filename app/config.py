@@ -99,11 +99,28 @@ class Settings(BaseSettings):
             raise ValueError("SELF_UPDATE_RESTART_DELAY_SECONDS 必须大于 0")
         if self.bot_login_timeout_seconds < 30:
             raise ValueError("BOT_LOGIN_TIMEOUT_SECONDS 必须大于等于 30")
+        fields_set = set(self.model_fields_set)
         legacy_repo = self.legacy_update_repository.strip()
-        if legacy_repo and self.update_repo.strip() == "moeacgx/TopicBackup":
-            self.update_repo = legacy_repo
+        if "update_repo" not in fields_set:
+            if legacy_repo and legacy_repo.lower() != "moeacgx/telegramautoclone":
+                self.update_repo = legacy_repo
+        legacy_update_names = {
+            "telegram-auto-clone",
+            "telegram_auto_clone",
+            "telegramautoclone",
+        }
+        if self.self_update_executable_name.strip().lower() in legacy_update_names:
+            self.self_update_executable_name = "topicbackup"
+        if self.self_update_asset_prefix.strip().lower() in legacy_update_names:
+            self.self_update_asset_prefix = "topicbackup"
         base_dir = _detect_base_dir()
+        explicit_database_path = "database_path" in fields_set
         self.database_path = _resolve_data_path(self.database_path, base_dir)
+        if not explicit_database_path:
+            new_db_path = Path(self.database_path)
+            legacy_db_path = Path(_resolve_data_path("data/telegram_auto_clone.db", base_dir))
+            if not new_db_path.exists() and legacy_db_path.exists():
+                self.database_path = str(legacy_db_path)
         self.topic_avatar_dir = _resolve_data_path(self.topic_avatar_dir, base_dir)
         self.sessions_dir = _resolve_data_path(self.sessions_dir, base_dir)
         if str(self.clone_download_temp_dir or "").strip():

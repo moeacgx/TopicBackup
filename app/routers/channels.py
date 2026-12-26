@@ -1,9 +1,9 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 
-router = APIRouter(prefix="/api/channels", tags=["channels"])
+router = APIRouter(prefix="/api/channels", tags=["channels"], dependencies=[Depends(require_panel_auth)])
 
 
 class BatchStandbyRequest(BaseModel):

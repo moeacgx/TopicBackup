@@ -1,12 +1,12 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 from app.services.telegram_links import extract_public_username
 
-router = APIRouter(prefix="/api/bindings", tags=["bindings"])
+router = APIRouter(prefix="/api/bindings", tags=["bindings"], dependencies=[Depends(require_panel_auth)])
 
 
 class BindRequest(BaseModel):
@@ -76,6 +76,7 @@ async def bind_topic(payload: BindRequest, request: Request):
         is_standby=False,
         in_use=True,
         username=channel_username or None,
+        username_checked=True,
     )
     binding = await state.db.upsert_binding(
         source_group_id=payload.source_group_id,

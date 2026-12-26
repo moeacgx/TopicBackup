@@ -1,8 +1,8 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 
 router = APIRouter(prefix="/api/panel-auth", tags=["panel-auth"])
 
@@ -24,7 +24,7 @@ async def panel_login(payload: PanelLoginRequest, request: Request):
     return response
 
 
-@router.post("/logout")
+@router.post("/logout", dependencies=[Depends(require_panel_auth)])
 async def panel_logout(request: Request):
     state = get_state(request)
     service = state.panel_auth

@@ -1,8 +1,8 @@
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, Depends, HTTPException, Request
 
-from app.deps import get_state
+from app.deps import get_state, require_panel_auth
 
-router = APIRouter(prefix="/api/update", tags=["update"])
+router = APIRouter(prefix="/api/update", tags=["update"], dependencies=[Depends(require_panel_auth)])
 
 
 @router.get("/status")
