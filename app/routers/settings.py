@@ -1,8 +1,7 @@
 import logging
-from typing import Any
 
-from fastapi import APIRouter, Body, Depends, HTTPException, Request
-from pydantic import BaseModel, Field
+from fastapi import APIRouter, Depends, HTTPException, Request
+from pydantic import BaseModel, Field, StrictStr
 
 from app.deps import get_state, require_panel_auth
 
@@ -16,12 +15,8 @@ class CloneSettingsPayload(BaseModel):
     download_group_concurrency: int = Field(default=2, ge=1, le=5)
 
 
-def _extract_user_id(payload: Any) -> object:
-    if not isinstance(payload, dict):
-        raise ValueError("请求体必须是包含 user_id 的 JSON 对象")
-    if "user_id" not in payload:
-        raise ValueError("请求体缺少 user_id")
-    return payload["user_id"]
+class AddBotAdminPayload(BaseModel):
+    user_id: StrictStr
 
 
 @router.get("/clone")
@@ -54,18 +49,14 @@ async def update_clone_settings(payload: CloneSettingsPayload, request: Request)
 @router.get("/bot-admins")
 async def get_bot_admins(request: Request):
     state = get_state(request)
-    try:
-        return await state.bot_admin_registry.list_admins()
-    except Exception as exc:
-        logger.exception("读取 Bot 管理员列表失败")
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    return state.bot_admin_registry.list_admins()
 
 
 @router.post("/bot-admins")
-async def add_bot_admin(request: Request, payload: Any = Body(...)):
+async def add_bot_admin(payload: AddBotAdminPayload, request: Request):
     state = get_state(request)
     try:
-        result = await state.bot_admin_registry.add_admin(_extract_user_id(payload))
+        result = await state.bot_admin_registry.add_admin(payload.user_id)
         return {"ok": True, **result}
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc

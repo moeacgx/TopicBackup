@@ -80,6 +80,7 @@ async def lifespan(app: FastAPI):
     )
     panel_auth_service = PanelAuthService(settings_obj)
     bot_admin_registry = BotAdminRegistry(db, settings_obj)
+    await bot_admin_registry.load()
     bot_admin_service = BotAdminService(
         db=db,
         settings=settings_obj,

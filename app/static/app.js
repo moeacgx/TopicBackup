@@ -4,6 +4,7 @@ let autoRefreshTimer = null;
 let refreshBusy = false;
 let updateBusy = false;
 let botAdminCount = 0;
+const botAdminUserIds = new Set();
 const selectedStandbyIds = new Set();
 const AUTO_REFRESH_KEY = "auto_refresh_enabled";
 const POLL_INTERVAL_MS = 10000;
@@ -605,9 +606,21 @@ async function refreshCloneSettings() {
   }
 }
 
+function setBotAdminInputError(message = "") {
+  const el = document.getElementById("bot-admin-input-error");
+  const input = document.getElementById("bot-admin-user-id");
+  if (el) {
+    el.textContent = message;
+    el.classList.toggle("is-hidden", !message);
+  }
+  if (input) {
+    input.setAttribute("aria-invalid", message ? "true" : "false");
+  }
+}
+
 function normalizeBotAdminUserId(raw) {
   const text = String(raw ?? "").trim();
-  if (!/^[1-9]\d{0,15}$/.test(text)) {
+  if (!/^[1-9][0-9]{0,15}$/.test(text)) {
     return {
       ok: false,
       message: "Telegram 用户 ID 必须是正整数，不能包含符号、小数点、科学计数法或其他字符",
@@ -633,6 +646,7 @@ function renderBotAdmins(payload) {
     return;
   }
   container.innerHTML = "";
+  botAdminUserIds.clear();
   if (admins.length === 0) {
     renderEmptyState(container, "暂无 Bot 管理员，可在环境变量 ADMIN_IDS 中配置或在上方添加。");
     return;
@@ -640,6 +654,9 @@ function renderBotAdmins(payload) {
 
   for (const item of admins) {
     const userId = String(item && item.user_id ? item.user_id : "");
+    if (userId) {
+      botAdminUserIds.add(userId);
+    }
     const fromEnv = !!(item && (item.from_env || item.source === "env"));
     const sourceLabel = fromEnv ? "环境变量" : "面板添加";
     const sourceTone = fromEnv ? "info" : "ok";
@@ -657,10 +674,6 @@ function renderBotAdmins(payload) {
     heading.appendChild(title);
     heading.insertAdjacentHTML("beforeend", statusChip(sourceLabel, sourceTone));
     main.appendChild(heading);
-    const meta = document.createElement("p");
-    meta.className = "entity-meta";
-    meta.textContent = `Telegram 用户 ID · 来源：${sourceLabel}`;
-    main.appendChild(meta);
 
     const actions = document.createElement("div");
     actions.className = "entity-actions";
@@ -675,6 +688,9 @@ function renderBotAdmins(payload) {
       ];
       if (isLastAdmin) {
         details.push("这是最后一位 Bot 管理员；仍可从 Web 面板重新添加恢复。");
+      }
+      if (fromEnv) {
+        details.push("该管理员来源为环境变量 ADMIN_IDS；重启后仍保持移除，重新添加可恢复。");
       }
       const confirmed = await askConfirm(
         "删除 Bot 管理员",
@@ -733,11 +749,17 @@ async function addBotAdmin() {
   }
   const normalized = normalizeBotAdminUserId(input.value);
   if (!normalized.ok) {
-    showToast(normalized.message, "warning");
+    setBotAdminInputError(normalized.message);
     input.focus();
     return;
   }
+  setBotAdminInputError("");
   const userId = normalized.userId;
+  if (botAdminUserIds.has(userId)) {
+    setBotAdminInputError("该 Telegram 用户 ID 已是 Bot 管理员");
+    input.focus();
+    return;
+  }
   const confirmed = await askConfirm(
     "添加 Bot 管理员",
     `确认将 Telegram 用户 ${userId} 添加为 Bot 管理员吗？`,
@@ -755,6 +777,7 @@ async function addBotAdmin() {
       body: JSON.stringify({ user_id: userId }),
     });
     input.value = "";
+    setBotAdminInputError("");
     if (result && Array.isArray(result.admins)) {
       renderBotAdmins(result);
     } else {
@@ -762,7 +785,13 @@ async function addBotAdmin() {
     }
     showToast(`已添加 Bot 管理员 ${userId}`, "success");
   } catch (error) {
-    showError(error, "添加 Bot 管理员失败");
+    const errorMessage = error && error.message ? error.message : String(error || "未知错误");
+    if (errorMessage.includes("Telegram 用户 ID") || errorMessage.includes("已是 Bot 管理员")) {
+      setBotAdminInputError(errorMessage);
+      input.focus();
+    } else {
+      showError(error, "添加 Bot 管理员失败");
+    }
     try {
       await refreshBotAdmins();
     } catch (refreshError) {
@@ -2080,6 +2109,9 @@ function wireActions() {
   }
   const botAdminInput = document.getElementById("bot-admin-user-id");
   if (botAdminInput) {
+    botAdminInput.addEventListener("input", () => {
+      setBotAdminInputError("");
+    });
     botAdminInput.addEventListener("keydown", (event) => {
       if (event.key === "Enter") {
         event.preventDefault();
