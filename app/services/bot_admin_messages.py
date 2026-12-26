@@ -502,9 +502,9 @@ def queue_detail_keyboard(item: dict) -> dict:
     rows: list[list[tuple[str, str]]] = []
     if status in {"pending", "waiting_standby"}:
         rows.append([("▶️ 执行任务", f"queue:run:{item_id}")])
-    if status in {"failed", "running", "pending", "stopped", "waiting_standby"}:
+    if status in {"failed", "pending", "stopped", "waiting_standby"}:
         rows.append([("⏯ 继续（断点）", f"queue:continue:{item_id}")])
-    if status != "done":
+    if status not in {"done", "running", "stopping"}:
         rows.append([("🔄 重跑（从头）", f"queue:restart_confirm:{item_id}")])
     if status in {"running", "pending", "stopping", "waiting_standby"}:
         rows.append([("⏹ 停止任务", f"queue:stop:{item_id}")])

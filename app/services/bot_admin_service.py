@@ -23,6 +23,22 @@ STAGE_AWAITING_CODE = "awaiting_code"
 STAGE_AWAITING_TWO_FACTOR = "awaiting_two_factor"
 STAGE_AWAITING_QR = "awaiting_qr"
 STAGE_AWAITING_QR_TWO_FACTOR = "awaiting_qr_two_factor"
+SENSITIVE_LOGIN_STAGES = {
+    STAGE_AWAITING_CODE,
+    STAGE_AWAITING_TWO_FACTOR,
+    STAGE_AWAITING_QR_TWO_FACTOR,
+}
+KNOWN_COMMANDS = {
+    "/start",
+    "/menu",
+    "/cancel",
+    "/help",
+    "/login",
+    "/logout",
+    "/status",
+    "/account",
+    "/update",
+}
 
 
 @dataclass
@@ -36,6 +52,8 @@ class LoginFlowState:
     qr_message_id: int | None = None
     qr_refresh_count: int = 0
     qr_task: asyncio.Task | None = None
+    timeout_task: asyncio.Task | None = None
+    login_owner: str = ""
 
 
 class BotAdminService:
@@ -65,6 +83,7 @@ class BotAdminService:
             int(getattr(settings, "bot_login_timeout_seconds", 600) or 600),
         )
         self._states: dict[int, LoginFlowState] = {}
+        self._expired_sensitive_inputs: dict[int, float] = {}
         self._background_tasks: set[asyncio.Task] = set()
         if not self._admin_ids:
             logger.warning("未配置 ADMIN_IDS，Bot 管理功能将对所有用户禁用")
@@ -81,6 +100,18 @@ class BotAdminService:
 
     def is_admin(self, user_id: int) -> bool:
         return int(user_id) in self._admin_ids
+
+    @staticmethod
+    def _login_owner(user_id: int) -> str:
+        return f"bot:{int(user_id)}"
+
+    @staticmethod
+    def _extract_known_command(text: str) -> str:
+        stripped = str(text or "").strip()
+        if not stripped.startswith("/"):
+            return ""
+        token = stripped.split()[0].split("@", 1)[0].lower()
+        return token if token in KNOWN_COMMANDS else ""
 
     @staticmethod
     def normalize_login_code(raw: str) -> str:
@@ -135,9 +166,10 @@ class BotAdminService:
         for state in list(self._states.values()):
             if state.qr_session_id:
                 session_ids.append(state.qr_session_id)
-            if state.qr_task and not state.qr_task.done():
-                state.qr_task.cancel()
-                tasks.append(state.qr_task)
+            for task in (state.qr_task, state.timeout_task):
+                if task and not task.done():
+                    task.cancel()
+                    tasks.append(task)
         self._states.clear()
         for session_id in session_ids:
             await self.telegram.cancel_qr_login(session_id)
@@ -187,21 +219,24 @@ class BotAdminService:
     async def handle_update(self, update: dict[str, Any]) -> None:
         if not isinstance(update, dict):
             return
-        await self._prune_expired_states()
         callback_query = update.get("callback_query")
         if isinstance(callback_query, dict):
+            await self._prune_expired_states()
             await self._handle_callback_query(callback_query)
             return
         message = update.get("message")
         if isinstance(message, dict):
+            from_user = message.get("from") if isinstance(message.get("from"), dict) else {}
+            sender_id = int(from_user.get("id") or 0)
+            await self._prune_expired_states(exclude_user_id=sender_id)
             await self._handle_message(message)
 
-    async def _prune_expired_states(self) -> None:
+    async def _prune_expired_states(self, exclude_user_id: int | None = None) -> None:
         now = time.monotonic()
         expired = [
             user_id
             for user_id, state in self._states.items()
-            if state.expires_at <= now
+            if state.expires_at <= now and user_id != exclude_user_id
         ]
         for user_id in expired:
             state = self._states.get(user_id)
@@ -210,21 +245,56 @@ class BotAdminService:
 
     async def _reset_login_state(self, user_id: int) -> None:
         state = self._states.pop(user_id, None)
-        if state is None:
-            return
         current = asyncio.current_task()
-        if state.qr_task and not state.qr_task.done() and state.qr_task is not current:
-            state.qr_task.cancel()
-        if state.qr_session_id:
-            try:
-                await self.telegram.cancel_qr_login(state.qr_session_id)
-            except Exception as exc:
-                logger.warning("取消二维码登录会话失败(session=%s): %s", state.qr_session_id, exc)
+        if state is not None:
+            for task in (state.qr_task, state.timeout_task):
+                if task and not task.done() and task is not current:
+                    task.cancel()
+            if state.qr_session_id:
+                try:
+                    await self.telegram.cancel_qr_login(state.qr_session_id)
+                except Exception as exc:
+                    logger.warning("取消二维码登录会话失败(session=%s): %s", state.qr_session_id, exc)
+        try:
+            await self.telegram.release_login_flow(self._login_owner(user_id))
+        except Exception as exc:
+            logger.warning("释放登录流程所有权失败(user_id=%s): %s", user_id, exc)
 
-    async def _handle_login_timeout(self, user_id: int, state: LoginFlowState) -> None:
+    def _schedule_login_timeout(self, user_id: int, state: LoginFlowState) -> None:
+        if state.timeout_task and not state.timeout_task.done():
+            state.timeout_task.cancel()
+        state.timeout_task = self._spawn(
+            self._watch_login_timeout(user_id, state),
+            name=f"bot-login-timeout-{user_id}",
+        )
+
+    async def _watch_login_timeout(self, user_id: int, state: LoginFlowState) -> None:
+        try:
+            while True:
+                if self._states.get(user_id) is not state:
+                    return
+                now = time.monotonic()
+                if now >= state.expires_at:
+                    await self._handle_login_timeout(user_id, state)
+                    return
+                await asyncio.sleep(max(0.2, min(state.expires_at - now, 30.0)))
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            logger.exception("登录状态超时监听异常(user_id=%s): %s", user_id, exc)
+
+    async def _handle_login_timeout(
+        self,
+        user_id: int,
+        state: LoginFlowState,
+        *,
+        remember_sensitive: bool = True,
+    ) -> None:
         if self._states.get(user_id) is not state:
             return
         chat_id = state.chat_id
+        if remember_sensitive and state.stage in SENSITIVE_LOGIN_STAGES:
+            self._expired_sensitive_inputs[user_id] = time.monotonic() + 300
         await self._reset_login_state(user_id)
         await self._send_text(
             chat_id,
@@ -245,11 +315,36 @@ class BotAdminService:
             await self._send_text(chat_id, messages.no_permission_text())
             return
 
-        text = str(message.get("text") or "").strip()
+        raw_text = str(message.get("text") or "")
+        text = raw_text.strip()
         message_id = int(message.get("message_id") or 0)
-        command = ""
-        if text.startswith("/"):
-            command = text.split()[0].split("@", 1)[0].lower()
+        command = self._extract_known_command(text)
+
+        expired_sensitive_until = self._expired_sensitive_inputs.get(user_id)
+        if expired_sensitive_until is not None:
+            if expired_sensitive_until < time.monotonic():
+                self._expired_sensitive_inputs.pop(user_id, None)
+            elif user_id not in self._states:
+                self._expired_sensitive_inputs.pop(user_id, None)
+                if not command:
+                    await self._delete_message(chat_id, message_id)
+                    await self._send_text(
+                        chat_id,
+                        messages.login_timeout_text(),
+                        messages.main_menu_keyboard(),
+                    )
+                    return
+
+        state = self._states.get(user_id)
+        if state is not None and state.expires_at <= time.monotonic():
+            if state.stage in SENSITIVE_LOGIN_STAGES and not command:
+                await self._delete_message(chat_id, message_id)
+                await self._handle_login_timeout(user_id, state, remember_sensitive=False)
+                return
+            await self._handle_login_timeout(user_id, state, remember_sensitive=False)
+            state = None
+            if not command:
+                return
 
         if command == "/cancel":
             had_state = user_id in self._states
@@ -302,7 +397,6 @@ class BotAdminService:
             )
             return
 
-        state = self._states.get(user_id)
         if state is not None:
             if command in {"/status", "/account", "/update"}:
                 await self._send_text(
@@ -320,7 +414,7 @@ class BotAdminService:
                         messages.login_cancel_keyboard(),
                     )
                     return
-                await self._handle_phone_input(user_id, state, chat_id, text)
+                await self._handle_phone_input(user_id, state, chat_id, raw_text)
                 return
 
             if state.stage == STAGE_AWAITING_CODE:
@@ -332,7 +426,7 @@ class BotAdminService:
                     )
                     return
                 await self._delete_message(chat_id, message_id)
-                await self._handle_code_input(user_id, state, chat_id, text)
+                await self._handle_code_input(user_id, state, chat_id, raw_text)
                 return
 
             if state.stage == STAGE_AWAITING_TWO_FACTOR:
@@ -344,7 +438,7 @@ class BotAdminService:
                     )
                     return
                 await self._delete_message(chat_id, message_id)
-                await self._handle_phone_two_factor_input(user_id, state, chat_id, text)
+                await self._handle_phone_two_factor_input(user_id, state, chat_id, raw_text)
                 return
 
             if state.stage == STAGE_AWAITING_QR:
@@ -364,7 +458,7 @@ class BotAdminService:
                     )
                     return
                 await self._delete_message(chat_id, message_id)
-                await self._handle_qr_two_factor_input(user_id, state, chat_id, text)
+                await self._handle_qr_two_factor_input(user_id, state, chat_id, raw_text)
                 return
 
         if command in {"/status", "/account", "/update"}:
@@ -474,6 +568,7 @@ class BotAdminService:
             return
 
         if data == "login:menu":
+            self._expired_sensitive_inputs.pop(user_id, None)
             await self._reset_login_state(user_id)
             await self._edit_or_send(
                 chat_id,
@@ -484,12 +579,27 @@ class BotAdminService:
             return
 
         if data == "login:phone":
+            self._expired_sensitive_inputs.pop(user_id, None)
             await self._reset_login_state(user_id)
-            self._states[user_id] = LoginFlowState(
+            owner = self._login_owner(user_id)
+            try:
+                await self.telegram.claim_login_flow(owner)
+            except Exception as exc:
+                await self._edit_or_send(
+                    chat_id,
+                    message_id,
+                    messages.login_failed_text(str(exc)),
+                    messages.login_menu_keyboard(),
+                )
+                return
+            state = LoginFlowState(
                 stage=STAGE_AWAITING_PHONE,
                 chat_id=chat_id,
                 expires_at=time.monotonic() + self._login_timeout_seconds,
+                login_owner=owner,
             )
+            self._states[user_id] = state
+            self._schedule_login_timeout(user_id, state)
             await self._edit_or_send(
                 chat_id,
                 message_id,
@@ -499,6 +609,7 @@ class BotAdminService:
             return
 
         if data == "login:qr":
+            self._expired_sensitive_inputs.pop(user_id, None)
             await self._start_qr_login(user_id, chat_id, progress_message_id=message_id)
             return
 
@@ -658,8 +769,16 @@ class BotAdminService:
             )
             return
         try:
-            await self.telegram.send_phone_code(phone)
+            await self.telegram.send_phone_code(phone, login_owner=self._login_owner(user_id))
         except Exception as exc:
+            if "已有其他登录流程" in str(exc):
+                await self._reset_login_state(user_id)
+                await self._send_text(
+                    chat_id,
+                    messages.login_failed_text(str(exc)),
+                    messages.login_menu_keyboard(),
+                )
+                return
             await self._send_text(
                 chat_id,
                 messages.login_failed_text(f"发送验证码失败：{exc}"),
@@ -691,7 +810,11 @@ class BotAdminService:
             )
             return
         try:
-            result = await self.telegram.sign_in_with_code(state.phone, code)
+            result = await self.telegram.sign_in_with_code(
+                state.phone,
+                code,
+                login_owner=self._login_owner(user_id),
+            )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
         if not isinstance(result, dict):
@@ -733,8 +856,8 @@ class BotAdminService:
         chat_id: int,
         text: str,
     ) -> None:
-        password = text.strip()
-        if not password:
+        password = text
+        if not password.strip():
             await self._send_text(
                 chat_id,
                 messages.login_two_factor_prompt_text(),
@@ -742,7 +865,12 @@ class BotAdminService:
             )
             return
         try:
-            result = await self.telegram.sign_in_with_code(state.phone, state.code, password)
+            result = await self.telegram.sign_in_with_code(
+                state.phone,
+                state.code,
+                password,
+                login_owner=self._login_owner(user_id),
+            )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
         if not isinstance(result, dict):
@@ -781,8 +909,10 @@ class BotAdminService:
             stage=STAGE_AWAITING_QR,
             chat_id=chat_id,
             expires_at=time.monotonic() + self._login_timeout_seconds,
+            login_owner=self._login_owner(user_id),
         )
         self._states[user_id] = state
+        self._schedule_login_timeout(user_id, state)
         if show_progress:
             text = messages.qr_generating_text()
             keyboard = messages.login_cancel_keyboard()
@@ -813,7 +943,7 @@ class BotAdminService:
         *,
         refreshed: bool,
     ) -> None:
-        result = await self.telegram.create_qr_login()
+        result = await self.telegram.create_qr_login(login_owner=state.login_owner)
         session_id = str(result.get("session_id") or "").strip()
         qr_base64 = str(result.get("qr_image_base64") or "").strip()
         if not session_id or not qr_base64:
@@ -881,6 +1011,14 @@ class BotAdminService:
                         await self._create_and_send_qr(state, refreshed=True)
                     except Exception as exc:
                         logger.warning("自动刷新登录二维码失败: %s", exc)
+                        if "已有其他登录流程" in str(exc):
+                            await self._reset_login_state(user_id)
+                            await self._send_text(
+                                state.chat_id,
+                                messages.login_failed_text(str(exc)),
+                                messages.login_menu_keyboard(),
+                            )
+                            return
                         await asyncio.sleep(3)
                     continue
         except asyncio.CancelledError:
@@ -970,8 +1108,8 @@ class BotAdminService:
         chat_id: int,
         text: str,
     ) -> None:
-        password = text.strip()
-        if not password:
+        password = text
+        if not password.strip():
             await self._send_text(
                 chat_id,
                 messages.login_two_factor_prompt_text(from_qr=True),
@@ -982,6 +1120,7 @@ class BotAdminService:
             result = await self.telegram.sign_in_with_password_only(
                 password,
                 state.qr_session_id,
+                login_owner=self._login_owner(user_id),
             )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
@@ -1352,6 +1491,20 @@ class BotAdminService:
                     messages.queue_detail_keyboard(item),
                 )
                 return
+            if action in {"continue", "restart"} and str(item.get("status") or "") in {"running", "stopping"}:
+                await self._edit_or_send(
+                    chat_id,
+                    message_id,
+                    messages.action_result_text(
+                        "⚠️ 任务正在执行中",
+                        [
+                            ("任务编号", f"#{queue_id}"),
+                            ("说明", "请等待任务结束，或先停止任务后再操作。"),
+                        ],
+                    ),
+                    messages.queue_detail_keyboard(item),
+                )
+                return
             action_label = {"run": "执行", "continue": "继续（断点）", "restart": "从头重跑"}[action]
             await self._edit_or_send(
                 chat_id,
@@ -1470,7 +1623,7 @@ class BotAdminService:
                 task = await self.db.requeue_recovery_task(queue_id=queue_id, restart=True)
                 if task is None:
                     raise RuntimeError(f"任务 #{queue_id} 不存在")
-            processed = await self.recovery_worker.run_once(queue_id=queue_id)
+            result = await self.recovery_worker.run_once_detailed(queue_id=queue_id)
         except Exception as exc:
             await self._edit_or_send(
                 chat_id,
@@ -1480,12 +1633,16 @@ class BotAdminService:
             )
             return
 
-        if processed:
-            title = "✅ 恢复任务已执行完成"
-            detail = f"任务 #{queue_id} 已处理完成。"
-        else:
-            title = "ℹ️ 恢复任务未执行"
-            detail = f"任务 #{queue_id} 当前状态不满足执行条件，或已有任务正在执行。"
+        result_titles = {
+            "done": "✅ 恢复任务已完成",
+            "stopped": "⏹ 恢复任务已停止",
+            "failed_retry": "⚠️ 恢复任务失败，将自动重试",
+            "failed_final": "❌ 恢复任务失败",
+            "waiting_standby": "⏳ 恢复任务等待备用频道",
+            "none": "ℹ️ 恢复任务未执行",
+        }
+        title = result_titles.get(result.outcome, "ℹ️ 恢复任务状态")
+        detail = result.message or f"任务 #{queue_id} 当前状态不满足执行条件。"
         await self._edit_or_send(
             chat_id,
             message_id,

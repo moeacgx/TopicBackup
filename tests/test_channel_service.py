@@ -20,6 +20,7 @@ class FakeDB:
         chat_id: int,
         title: str | None = None,
         username: str | None = None,
+        username_checked: bool = False,
     ) -> None:
         self.marked.append((chat_id, title))
 

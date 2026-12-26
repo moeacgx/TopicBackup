@@ -12,6 +12,18 @@ logger = logging.getLogger(__name__)
 class BotApiError(RuntimeError):
     """Telegram Bot API 调用失败。"""
 
+    def __init__(
+        self,
+        description: str,
+        *,
+        http_status: int | None = None,
+        telegram_error_code: int | None = None,
+    ):
+        super().__init__(description)
+        self.description = str(description)
+        self.http_status = http_status
+        self.telegram_error_code = telegram_error_code
+
 
 class BotApiClient:
     """基于标准库的 Telegram Bot API 异步封装，供 Bot 管理交互使用。"""
@@ -27,22 +39,30 @@ class BotApiClient:
         return f"https://api.telegram.org/bot{self._token}/{method}"
 
     @staticmethod
-    def _http_error_text(exc: url_error.HTTPError) -> str:
+    def _http_error_info(
+        exc: url_error.HTTPError,
+    ) -> tuple[str, int | None, int | None]:
+        http_status = int(getattr(exc, "code", 0) or 0) or None
+        description = ""
+        telegram_error_code: int | None = None
         try:
             raw = exc.read().decode("utf-8", errors="ignore")
             payload = json.loads(raw)
             description = str(payload.get("description") or "").strip()
-            if description:
-                return description
+            raw_code = int(payload.get("error_code") or 0)
+            if raw_code:
+                telegram_error_code = raw_code
         except Exception:
             pass
-        code = int(getattr(exc, "code", 0) or 0)
-        reason = str(getattr(exc, "reason", "") or "").strip()
-        if code and reason:
-            return f"HTTP {code}: {reason}"
-        if code:
-            return f"HTTP {code}"
-        return str(exc)
+        if not description:
+            reason = str(getattr(exc, "reason", "") or "").strip()
+            if http_status and reason:
+                description = f"HTTP {http_status}: {reason}"
+            elif http_status:
+                description = f"HTTP {http_status}"
+            else:
+                description = str(exc)
+        return description, http_status, telegram_error_code
 
     def _request_sync(
         self,
@@ -63,7 +83,12 @@ class BotApiClient:
             with url_request.urlopen(request, timeout=timeout_seconds) as response:
                 raw = response.read().decode("utf-8", errors="ignore")
         except url_error.HTTPError as exc:
-            raise BotApiError(self._http_error_text(exc)) from exc
+            description, http_status, telegram_error_code = self._http_error_info(exc)
+            raise BotApiError(
+                description,
+                http_status=http_status,
+                telegram_error_code=telegram_error_code,
+            ) from exc
         except Exception as exc:
             raise BotApiError(f"Bot 接口请求失败：{exc}") from exc
 
@@ -72,7 +97,12 @@ class BotApiClient:
         except Exception as exc:
             raise BotApiError("Bot 接口返回格式异常") from exc
         if not payload.get("ok"):
-            raise BotApiError(str(payload.get("description") or "Bot 接口调用失败"))
+            raw_code = int(payload.get("error_code") or 0)
+            raise BotApiError(
+                str(payload.get("description") or "Bot 接口调用失败"),
+                http_status=200,
+                telegram_error_code=raw_code or None,
+            )
         return payload.get("result")
 
     async def call(
@@ -111,9 +141,14 @@ class BotApiClient:
 
     @staticmethod
     def _should_fallback_from_rich_message(exc: Exception) -> bool:
+        if isinstance(exc, BotApiError):
+            if exc.http_status == 404 or exc.telegram_error_code == 404:
+                return True
         text = str(exc).lower()
         if "chat not found" in text:
             return False
+        if text.strip() == "not found":
+            return True
         markers = (
             "method not found",
             "unknown method",
@@ -123,7 +158,6 @@ class BotApiClient:
             "sendrichmessage",
             "rich message",
             "rich_message",
-            "404",
         )
         return any(marker in text for marker in markers)
 

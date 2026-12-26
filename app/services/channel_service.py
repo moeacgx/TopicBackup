@@ -28,16 +28,20 @@ class ChannelService:
         self.telegram = telegram
 
     async def _is_bot_admin(self, chat_id: int) -> bool:
-        is_admin, _username = await self._get_bot_channel_info(chat_id)
+        is_admin, _username, _resolved = await self._get_bot_channel_info(chat_id)
         return is_admin
 
-    async def _get_bot_channel_info(self, chat_id: int) -> tuple[bool, str]:
+    async def _get_bot_channel_info(self, chat_id: int) -> tuple[bool, str, bool]:
         try:
             bot_entity = await self.telegram.bot_client.get_entity(chat_id)
             permissions = await self.telegram.bot_client.get_permissions(bot_entity, "me")
-            return bool(permissions and permissions.is_admin), extract_public_username(bot_entity)
+            return (
+                bool(permissions and permissions.is_admin),
+                extract_public_username(bot_entity),
+                True,
+            )
         except Exception:
-            return False, ""
+            return False, "", False
 
     async def refresh_standby_channels(self) -> dict[str, Any]:
         if not await self.telegram.is_bot_authorized():
@@ -64,7 +68,7 @@ class ChannelService:
             chat_id = int(channel_row["chat_id"])
             title = str(channel_row.get("title") or chat_id)
             checked_permissions += 1
-            is_admin, username = await self._get_bot_channel_info(chat_id)
+            is_admin, username, identity_resolved = await self._get_bot_channel_info(chat_id)
 
             active_bindings = await self.db.get_binding_by_channel(chat_id)
             if not is_admin:
@@ -76,6 +80,7 @@ class ChannelService:
                         in_use=True,
                         admin_check_at=now_iso,
                         username=username or None,
+                        username_checked=identity_resolved,
                     )
                 else:
                     await self.db.delete_channel(chat_id)
@@ -89,6 +94,7 @@ class ChannelService:
                 in_use=bool(active_bindings),
                 admin_check_at=now_iso,
                 username=username or None,
+                username_checked=identity_resolved,
             )
 
         return {
@@ -146,6 +152,7 @@ class ChannelService:
                     in_use=bool(active_bindings),
                     admin_check_at=now_iso,
                     username=username or None,
+                    username_checked=True,
                 )
                 if existed:
                     updated += 1
@@ -582,6 +589,7 @@ class ChannelService:
                 channel_chat_id,
                 title=bot_title,
                 username=bot_username,
+                username_checked=True,
             )
         else:
             await self.db.mark_channel_last_seen(channel_chat_id)

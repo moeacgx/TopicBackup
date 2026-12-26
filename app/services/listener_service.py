@@ -18,23 +18,49 @@ class ListenerService:
         self.clone_service = clone_service
         self._registered = False
         self._handler_ref = None
+        self._handler_client = None
+        self._recreate_hook = self._on_user_client_recreated
+
+    def _attach_to_client(self, client) -> None:
+        if (
+            self._handler_ref is not None
+            and self._handler_client is not None
+            and self._handler_client is not client
+        ):
+            try:
+                self._handler_client.remove_event_handler(self._handler_ref)
+            except Exception:
+                pass
+
+        async def _handler(event):
+            await self.on_new_message(event)
+
+        client.add_event_handler(_handler, events.NewMessage())
+        self._handler_ref = _handler
+        self._handler_client = client
+
+    def _on_user_client_recreated(self, client) -> None:
+        if self._registered:
+            self._attach_to_client(client)
 
     async def start(self) -> None:
         if self._registered:
             return
-
-        @self.telegram.user_client.on(events.NewMessage())
-        async def _handler(event):
-            await self.on_new_message(event)
-
-        self._handler_ref = _handler
+        self._attach_to_client(self.telegram.user_client)
+        self.telegram.add_user_client_hook(self._recreate_hook)
         self._registered = True
 
     async def stop(self) -> None:
         if not self._registered:
             return
-        if self._handler_ref is not None:
-            self.telegram.user_client.remove_event_handler(self._handler_ref)
+        if self._handler_ref is not None and self._handler_client is not None:
+            try:
+                self._handler_client.remove_event_handler(self._handler_ref)
+            except Exception:
+                pass
+        self.telegram.remove_user_client_hook(self._recreate_hook)
+        self._handler_ref = None
+        self._handler_client = None
         self._registered = False
 
     async def on_new_message(self, event) -> None:

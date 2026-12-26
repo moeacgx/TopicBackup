@@ -105,6 +105,7 @@ class BotChannelSyncService:
             in_use=bool(active_bindings),
             admin_check_at=now_iso,
             username=username or None,
+            username_checked=True,
         )
         return True
 

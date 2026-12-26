@@ -2,6 +2,8 @@
 
 from html import escape
 
+from telethon import utils as telethon_utils
+
 
 def normalize_username(value: object) -> str:
     raw = str(value or "").strip()
@@ -32,6 +34,13 @@ def extract_public_username(entity: object) -> str:
 
 def normalize_chat_internal_id(chat_id: object) -> str:
     raw = str(chat_id or "").strip()
+    if not raw:
+        return ""
+    try:
+        resolved_id, _peer_type = telethon_utils.resolve_id(int(raw))
+        return str(resolved_id)
+    except Exception:
+        pass
     if raw.startswith("-100") and len(raw) > 4:
         return raw[4:]
     if raw.startswith("-"):

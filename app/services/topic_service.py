@@ -120,6 +120,7 @@ class TopicService:
             chat_id=chat_id,
             title=title,
             username=username or None,
+            username_checked=True,
         )
 
     async def sync_topics(self, source_group_id: int) -> list[dict[str, Any]]:
@@ -131,9 +132,8 @@ class TopicService:
         try:
             source_entity = await self.telegram.resolve_chat(source_chat_id, prefer_user=True)
             source_username = extract_public_username(source_entity)
-            if source_username:
-                await self.db.set_source_group_username(source_group_id, source_username)
-                source_group["username"] = source_username
+            await self.db.set_source_group_username(source_group_id, source_username or None)
+            source_group["username"] = source_username or None
         except Exception:
             pass
         client = self.telegram.user_client
