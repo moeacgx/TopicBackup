@@ -882,7 +882,6 @@ class CloneService:
         processed_units = 0
         pending_units: deque[HistoryCloneUnit] = deque()
         pending_tasks: deque[asyncio.Task[HistoryCloneUnit]] = deque()
-        pending_prefetch_count = 0
 
         logger.info(
             "开始克隆话题历史: source=%s topic=%s target=%s request_start=%s effective_start=%s",
@@ -893,19 +892,8 @@ class CloneService:
             effective_start_message_id,
         )
 
-        async def consume_next_pending() -> None:
-            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units, pending_prefetch_count
-            unit = pending_units.popleft()
-            task = pending_tasks.popleft()
-            if unit.needs_prefetch_download:
-                pending_prefetch_count -= 1
-            try:
-                prepared_unit = await task
-            except BaseException:
-                if unit.temp_dir_obj is not None:
-                    unit.temp_dir_obj.cleanup()
-                    unit.temp_dir_obj = None
-                raise
+        async def finish_prepared_unit(prepared_unit: HistoryCloneUnit) -> None:
+            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units
             total += prepared_unit.total_count
             skipped += prepared_unit.skipped_count
             ok_count = await self._consume_history_unit(prepared_unit, source_chat_id, target_channel)
@@ -935,6 +923,18 @@ class CloneService:
                     checkpoint_message_id,
                 )
 
+        async def consume_next_pending() -> None:
+            unit = pending_units.popleft()
+            task = pending_tasks.popleft()
+            try:
+                prepared_unit = await task
+            except BaseException:
+                if unit.temp_dir_obj is not None:
+                    unit.temp_dir_obj.cleanup()
+                    unit.temp_dir_obj = None
+                raise
+            await finish_prepared_unit(prepared_unit)
+
         try:
             async for unit in self._iter_history_units(
                 source_chat_id=source_chat_id,
@@ -945,23 +945,28 @@ class CloneService:
                 if should_stop and await should_stop():
                     raise RuntimeError("任务已手动停止")
 
-                task = asyncio.create_task(self._prepare_history_unit(unit))
-                pending_units.append(unit)
-                pending_tasks.append(task)
-                if unit.needs_prefetch_download:
-                    pending_prefetch_count += 1
-
                 if not unit.needs_prefetch_download:
-                    await consume_next_pending()
+                    while pending_tasks:
+                        if should_stop and await should_stop():
+                            raise RuntimeError("任务已手动停止")
+                        await consume_next_pending()
+                        await asyncio.sleep(0.03)
+                    if should_stop and await should_stop():
+                        raise RuntimeError("任务已手动停止")
+                    await finish_prepared_unit(unit)
                     await asyncio.sleep(0.03)
                     continue
 
                 limit = max(1, int(unit.runtime_settings.download_group_concurrency))
-                while pending_tasks and pending_prefetch_count >= limit:
+                while pending_tasks and len(pending_tasks) >= limit:
                     if should_stop and await should_stop():
                         raise RuntimeError("任务已手动停止")
                     await consume_next_pending()
                     await asyncio.sleep(0.03)
+
+                task = asyncio.create_task(self._prepare_history_unit(unit))
+                pending_units.append(unit)
+                pending_tasks.append(task)
 
             while pending_tasks:
                 if should_stop and await should_stop():
