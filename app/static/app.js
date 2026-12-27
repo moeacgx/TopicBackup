@@ -267,7 +267,35 @@ function modalDismiss() {
     resolveModal(false);
     return;
   }
+  cancelModalOperations();
   closeModal();
+}
+
+function cancelModalOperations() {
+  if (state.wizard) {
+    state.wizard.cancelled = true;
+    state.wizard = null;
+  }
+  if (state.topicModal) {
+    state.topicModal.cancelled = true;
+    state.topicModal = null;
+  }
+}
+
+function wizardSubmissionActive(wizard) {
+  return (
+    state.wizard === wizard &&
+    !wizard.cancelled &&
+    !!document.getElementById("modal")?.open
+  );
+}
+
+function topicModalActive(tm) {
+  return (
+    state.topicModal === tm &&
+    !tm.cancelled &&
+    !!document.getElementById("modal")?.open
+  );
 }
 
 function resolveModal(result) {
@@ -2109,9 +2137,16 @@ async function saveTopic(button) {
     });
   } catch (error) {
     tm.saving = false;
+    if (!topicModalActive(tm)) {
+      return;
+    }
     showError(error, "检查目标频道失败");
     setBusy(button, false);
     setModalError(errorMessage(error));
+    return;
+  }
+  if (!topicModalActive(tm)) {
+    tm.saving = false;
     return;
   }
   if (preview.same_target && preview.binding_active) {
@@ -2126,7 +2161,14 @@ async function saveTopic(button) {
   const confirmed = await confirmBindingPreview(preview, { topicTitle, channelRef });
   if (!confirmed) {
     tm.saving = false;
+    if (state.topicModal !== tm || tm.cancelled) {
+      return;
+    }
     renderTopicModal();
+    return;
+  }
+  if (!topicModalActive(tm)) {
+    tm.saving = false;
     return;
   }
   const reactivated = !!(
@@ -2143,11 +2185,19 @@ async function saveTopic(button) {
         channel_ref: channelRef,
       }),
     });
+    if (!topicModalActive(tm)) {
+      tm.saving = false;
+      return;
+    }
     if (!preview.binding_active) {
       await api(
         `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/enabled`,
         { method: "POST", body: JSON.stringify({ enabled: true }) }
       );
+      if (!topicModalActive(tm)) {
+        tm.saving = false;
+        return;
+      }
     }
     tm.saving = false;
     state.topicModal = null;
@@ -2170,6 +2220,9 @@ async function saveTopic(button) {
     );
   } catch (error) {
     tm.saving = false;
+    if (!topicModalActive(tm)) {
+      return;
+    }
     showError(error, "保存话题失败");
     setBusy(button, false);
     renderTopicModal();
@@ -2485,6 +2538,9 @@ async function wizardAdvance(button) {
         method: "POST",
         body: JSON.stringify({ chat_ref: sourceRef }),
       });
+      if (!wizardSubmissionActive(wizard)) {
+        return;
+      }
       wizard.sourceRef = sourceRef;
       wizard.sourceChatId = preview.chat_id ?? null;
       wizard.existingGroupId = preview.existing_group_id ?? null;
@@ -2496,6 +2552,9 @@ async function wizardAdvance(button) {
       wizard.step = 1;
       renderWizardDialog();
     } catch (error) {
+      if (!wizardSubmissionActive(wizard)) {
+        return;
+      }
       showError(error, "预览来源群失败");
       setModalError(errorMessage(error));
       setBusy(button, false);
@@ -2545,10 +2604,8 @@ async function wizardAdvance(button) {
           channel_ref: submission.channelRef,
         }),
       });
-      if (state.wizard !== wizard || !document.getElementById("modal")?.open) {
-        if (state.wizard === wizard) {
-          wizard.saving = false;
-        }
+      if (!wizardSubmissionActive(wizard)) {
+        wizard.saving = false;
         return;
       }
       const confirmed = await confirmBindingPreview(preview, {
@@ -2557,7 +2614,14 @@ async function wizardAdvance(button) {
       });
       if (!confirmed) {
         wizard.saving = false;
+        if (state.wizard !== wizard || wizard.cancelled) {
+          return;
+        }
         renderWizardDialog();
+        return;
+      }
+      if (!wizardSubmissionActive(wizard)) {
+        wizard.saving = false;
         return;
       }
     }
@@ -2565,11 +2629,19 @@ async function wizardAdvance(button) {
       method: "POST",
       body: JSON.stringify({ chat_ref: submission.sourceRef }),
     });
+    if (!wizardSubmissionActive(wizard)) {
+      wizard.saving = false;
+      return;
+    }
     wizard.groupId = group.id;
     await api(
       `/api/source-groups/${encodeURIComponent(group.id)}/sync-topics`,
       { method: "POST" }
     );
+    if (!wizardSubmissionActive(wizard)) {
+      wizard.saving = false;
+      return;
+    }
     await api("/api/bindings", {
       method: "POST",
       body: JSON.stringify({
@@ -2578,10 +2650,18 @@ async function wizardAdvance(button) {
         channel_ref: submission.channelRef,
       }),
     });
+    if (!wizardSubmissionActive(wizard)) {
+      wizard.saving = false;
+      return;
+    }
     await api(
       `/api/topics/${encodeURIComponent(wizard.groupId)}/${encodeURIComponent(submission.selectedTopicId)}/enabled`,
       { method: "POST", body: JSON.stringify({ enabled: true }) }
     );
+    if (!wizardSubmissionActive(wizard)) {
+      wizard.saving = false;
+      return;
+    }
     const groupId = wizard.groupId;
     const topicTitle = submission.selectedTopicTitle;
     state.wizard = null;
@@ -2594,6 +2674,9 @@ async function wizardAdvance(button) {
     toast(`已启用「${topicTitle}」备份`, "success");
   } catch (error) {
     wizard.saving = false;
+    if (!wizardSubmissionActive(wizard)) {
+      return;
+    }
     showError(error, "绑定频道失败");
     renderWizardDialog();
     setModalError(errorMessage(error));
@@ -3603,6 +3686,7 @@ async function handleAction(action, el) {
       if (modalResolver) {
         resolveModal(false);
       } else {
+        cancelModalOperations();
         closeModal();
       }
       return;
@@ -3681,6 +3765,9 @@ async function handleAction(action, el) {
       return;
     case "wizard-cancel": {
       const hadGroup = !!(state.wizard && state.wizard.groupId);
+      if (state.wizard) {
+        state.wizard.cancelled = true;
+      }
       state.wizard = null;
       closeModal();
       if (hadGroup) {

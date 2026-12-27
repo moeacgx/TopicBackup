@@ -26,6 +26,28 @@ function makeResponse(data) {
   };
 }
 
+function bindPreview(overrides = {}) {
+  return makeResponse({
+    ok: true,
+    channel_chat_id: -100777,
+    channel_title: "目标频道",
+    channel_username: null,
+    current_channel_chat_id: null,
+    existing_binding: false,
+    binding_active: false,
+    same_target: false,
+    reactivated: false,
+    requires_cleanup: true,
+    impact: {
+      queued_tasks: 0,
+      running_tasks: 0,
+      stopping_tasks: 0,
+      banned_records: 0,
+    },
+    ...overrides,
+  });
+}
+
 const modal = {
   open: true,
   innerHTML: "",
@@ -167,16 +189,39 @@ function resetWizard() {
   );
 }
 
-(async () => {
-  await new Promise((resolve) => setTimeout(resolve, 0));
-  resetWizard();
-  const firstAdvance = vm.runInContext("wizardAdvance(__button)", context);
+async function waitForPreview(label) {
   for (let index = 0; index < 50 && !resolvePreview; index += 1) {
     await new Promise((resolve) => setTimeout(resolve, 1));
   }
   if (!resolvePreview) {
-    throw new Error("preview request was not issued");
+    throw new Error("preview request was not issued: " + label);
   }
+}
+
+function assertNoWriteRequests(label) {
+  const writes = requests.filter(
+    (item) =>
+      (item.url === "/api/source-groups" && item.method === "POST") ||
+      item.url.includes("/sync-topics") ||
+      (item.url === "/api/bindings" && item.method === "POST") ||
+      item.url.includes("/enabled")
+  );
+  if (writes.length) {
+    throw new Error(label + ": unexpected writes " + JSON.stringify(writes));
+  }
+}
+
+function assertStandbyModalIntact(html, label) {
+  if (!modal.open || modal.innerHTML !== html || !modal.innerHTML.includes("添加备用频道")) {
+    throw new Error(label + ": standby modal was overwritten or closed");
+  }
+}
+
+(async () => {
+  await new Promise((resolve) => setTimeout(resolve, 0));
+  resetWizard();
+  const firstAdvance = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("snapshot scenario");
 
   vm.runInContext("wizardPrev()", context);
   await vm.runInContext(
@@ -194,100 +239,127 @@ function resetWizard() {
   ) {
     throw new Error("wizard state mutated during preview: " + JSON.stringify(duringPreview));
   }
-
-  resolvePreview(
-    makeResponse({
-      ok: true,
-      channel_chat_id: -100777,
-      channel_title: "目标频道",
-      channel_username: null,
-      current_channel_chat_id: null,
-      existing_binding: false,
-      binding_active: false,
-      same_target: false,
-      reactivated: false,
-      requires_cleanup: true,
-      impact: {
-        queued_tasks: 0,
-        running_tasks: 0,
-        stopping_tasks: 0,
-        banned_records: 0,
-      },
-    })
+  vm.runInContext(
+    `Object.assign(state.wizard, {
+       sourceRef: "mutated-src",
+       existingGroupId: 99,
+       selectedTopicId: 2,
+       selectedTopicTitle: "话题B",
+       channelRef: "@mutated"
+     })`,
+    context
   );
+
+  resolvePreview(bindPreview());
   await firstAdvance;
 
   const previewRequest = requests.find((item) => item.url === "/api/bindings/preview");
+  const sourceGroupRequest = requests.find(
+    (item) => item.url === "/api/source-groups" && item.method === "POST"
+  );
   const bindRequest = requests.find(
     (item) => item.url === "/api/bindings" && item.method === "POST"
   );
   const enabledRequest = requests.find((item) => item.url.includes("/enabled"));
-  if (!previewRequest || previewRequest.body.topic_id !== 1) {
-    throw new Error("preview used wrong topic: " + JSON.stringify(requests));
+  if (
+    !previewRequest ||
+    previewRequest.body.source_group_id !== 55 ||
+    previewRequest.body.topic_id !== 1 ||
+    previewRequest.body.channel_ref !== "@chan"
+  ) {
+    throw new Error("preview used wrong snapshot: " + JSON.stringify(requests));
   }
-  if (!bindRequest || bindRequest.body.topic_id !== 1 || bindRequest.body.source_group_id !== 77) {
-    throw new Error("bind used wrong topic: " + JSON.stringify(requests));
+  if (!sourceGroupRequest || sourceGroupRequest.body.chat_ref !== "src") {
+    throw new Error("source group used mutated ref: " + JSON.stringify(requests));
+  }
+  if (
+    !bindRequest ||
+    bindRequest.body.topic_id !== 1 ||
+    bindRequest.body.source_group_id !== 77 ||
+    bindRequest.body.channel_ref !== "@chan"
+  ) {
+    throw new Error("bind used wrong snapshot: " + JSON.stringify(requests));
   }
   if (!enabledRequest || !enabledRequest.url.includes("/topics/77/1/enabled")) {
-    throw new Error("enable used wrong topic: " + JSON.stringify(requests));
+    throw new Error("enable used wrong snapshot: " + JSON.stringify(requests));
   }
   if (vm.runInContext("state.wizard", context) !== null) {
     throw new Error("wizard was not cleared after success");
   }
 
-  // 预览尚未返回时关闭弹窗，返回结果应被丢弃，不再发起后续绑定。
+  // 预览尚未返回时关闭向导并打开其他弹窗，成功结果应被丢弃且不覆盖新弹窗。
   resetWizard();
-  const cancelledAdvance = vm.runInContext("wizardAdvance(__button)", context);
-  for (let index = 0; index < 50 && !resolvePreview; index += 1) {
-    await new Promise((resolve) => setTimeout(resolve, 1));
+  let pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard close success");
+  vm.runInContext("modalDismiss()", context);
+  vm.runInContext("openStandbyAdd()", context);
+  let standbyHtml = modal.innerHTML;
+  resolvePreview(bindPreview());
+  await pending;
+  assertNoWriteRequests("wizard close success");
+  assertStandbyModalIntact(standbyHtml, "wizard close success");
+  if (vm.runInContext("state.wizard", context) !== null) {
+    throw new Error("wizard was not cleared after cancel");
   }
-  if (!resolvePreview) {
-    throw new Error("preview request was not issued for cancel scenario");
+
+  // 通过关闭按钮取消向导后预览失败，不应重新打开向导或覆盖新弹窗。
+  resetWizard();
+  pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard close failure");
+  await vm.runInContext('handleAction("modal-close", {})', context);
+  vm.runInContext("openStandbyAdd()", context);
+  standbyHtml = modal.innerHTML;
+  resolvePreview(Promise.reject(new Error("preview failed")));
+  await pending;
+  assertNoWriteRequests("wizard close failure");
+  assertStandbyModalIntact(standbyHtml, "wizard close failure");
+  if (vm.runInContext("state.wizard", context) !== null) {
+    throw new Error("cancelled wizard was restored after preview failure");
   }
-  vm.runInContext("closeModal()", context);
-  resolvePreview(
-    makeResponse({
-      ok: true,
-      channel_chat_id: -100777,
-      channel_title: "目标频道",
-      channel_username: null,
-      current_channel_chat_id: null,
-      existing_binding: false,
-      binding_active: false,
-      same_target: false,
-      reactivated: false,
-      requires_cleanup: true,
-      impact: {
-        queued_tasks: 0,
-        running_tasks: 0,
-        stopping_tasks: 0,
-        banned_records: 0,
-      },
-    })
-  );
-  await cancelledAdvance;
-  const bindAfterCancel = requests.find(
-    (item) => item.url === "/api/bindings" && item.method === "POST"
-  );
-  if (bindAfterCancel) {
-    throw new Error("cancelled preview still triggered bind");
-  }
-  const afterCancel = vm.runInContext(
-    "({ saving: state.wizard && state.wizard.saving })",
+
+  // 话题设置预览挂起时关闭弹窗并打开其他弹窗，成功结果不应继续绑定或启用。
+  resetWizard();
+  vm.runInContext(
+    'state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };',
     context
   );
-  if (!stateSavingCleared(afterCancel)) {
-    throw new Error("wizard saving flag not cleared after cancel: " + JSON.stringify(afterCancel));
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic close success");
+  await vm.runInContext('handleAction("modal-close", {})', context);
+  vm.runInContext("openStandbyAdd()", context);
+  standbyHtml = modal.innerHTML;
+  resolvePreview(bindPreview({ requires_cleanup: false }));
+  await pending;
+  assertNoWriteRequests("topic close success");
+  assertStandbyModalIntact(standbyHtml, "topic close success");
+  if (vm.runInContext("state.topicModal", context) !== null) {
+    throw new Error("topicModal was not cleared after cancel");
   }
+
+  // 话题设置预览失败时，已关闭的弹窗不应被重新打开。
+  resetWizard();
+  vm.runInContext(
+    'state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };',
+    context
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic close failure");
+  vm.runInContext("modalDismiss()", context);
+  vm.runInContext("openStandbyAdd()", context);
+  standbyHtml = modal.innerHTML;
+  resolvePreview(Promise.reject(new Error("preview failed")));
+  await pending;
+  assertNoWriteRequests("topic close failure");
+  assertStandbyModalIntact(standbyHtml, "topic close failure");
+  if (vm.runInContext("state.topicModal", context) !== null) {
+    throw new Error("cancelled topicModal was restored after preview failure");
+  }
+
   console.log("ok");
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);
   process.exit(1);
 });
-
-function stateSavingCleared(value) {
-  return !value || value.saving === false;
-}
 """
 
 

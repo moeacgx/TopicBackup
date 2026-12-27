@@ -198,6 +198,7 @@ async def test_reactivating_inactive_same_channel_preserves_recovery_state(tmp_p
         range_end=110,
     )
     await db.claim_recovery_by_id(queue_id)
+    await db.update_recovery_progress(queue_id, 105)
     await db.mark_recovery_failed(queue_id, retry_count=2, error_text="err", max_retry=3)
     await db.add_banned_channel(
         source_group_id=sg["id"],
@@ -240,5 +241,5 @@ async def test_reactivating_inactive_same_channel_preserves_recovery_state(tmp_p
     task = await db.get_recovery_by_id(queue_id)
     assert task is not None
     assert task["status"] == "failed"
-    assert task["last_cloned_message_id"] == 0
+    assert task["last_cloned_message_id"] == 105
     assert len(await db.list_banned_channels()) == 1
