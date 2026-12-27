@@ -10,7 +10,8 @@ from contextlib import asynccontextmanager
 from typing import Any
 
 
-DEFAULT_USERNAME_PATTERN = "habit{字母:3}{数字:4}{时间戳}"
+DEFAULT_USERNAME_PATTERN = "{字母}{数字}"
+_LEGACY_DEMO_PATTERN = "habit{字母:3}{数字:4}{时间戳}"
 DEFAULT_AUTO_USERNAME_RETRIES = 3
 MAX_AUTO_USERNAME_RETRIES = 10
 MAX_USERNAME_PATTERN_LENGTH = 160
@@ -58,6 +59,18 @@ def _validate_final_username(name: str) -> None:
         raise UsernameRuleError(f"生成后为 {len(name)} 位，长度应为 5 到 32 位")
 
 
+def _normalize_pattern(pattern: str) -> str:
+    text = pattern.strip()
+    return DEFAULT_USERNAME_PATTERN if text == _LEGACY_DEMO_PATTERN else text
+
+
+def _expand_username_pattern(pattern: str) -> str:
+    # 默认组合需要达到 Telegram 的最低长度，其他自定义模板沿用原有位数规则。
+    if pattern == DEFAULT_USERNAME_PATTERN:
+        return "{字母:3}{数字:4}"
+    return pattern
+
+
 def _render_sample(pattern: str, seconds: int) -> tuple[str, int]:
     placeholder_count = 0
 
@@ -71,7 +84,7 @@ def _render_sample(pattern: str, seconds: int) -> tuple[str, int]:
         char = "a" if match.group(1) == "字母" else "0"
         return char * count
 
-    rendered = _PLACEHOLDER_RE.sub(replace, pattern)
+    rendered = _PLACEHOLDER_RE.sub(replace, _expand_username_pattern(pattern))
     if "{" in rendered or "}" in rendered:
         raise UsernameRuleError("变量格式有误，可点击上方按钮插入变量")
     return rendered, placeholder_count
@@ -115,7 +128,7 @@ def normalize_username_rule(
     if raw_pattern is None:
         text = ""
     elif isinstance(raw_pattern, str):
-        text = raw_pattern.strip()
+        text = _normalize_pattern(raw_pattern)
     else:
         raise UsernameRuleError("用户名模板必须是文本")
     if len(text) > MAX_USERNAME_PATTERN_LENGTH:
@@ -148,7 +161,7 @@ def topic_username_rule(topic: Mapping[str, Any] | None) -> dict[str, Any]:
     if raw_pattern is None:
         pattern = DEFAULT_USERNAME_PATTERN
     else:
-        pattern = str(raw_pattern).strip()
+        pattern = _normalize_pattern(str(raw_pattern))
 
     try:
         retries = _parse_retries(data.get("auto_username_retries"))
@@ -169,7 +182,7 @@ def _replace_runtime_tokens(
         chars = _LETTERS if match.group(1) == "字母" else _DIGITS
         return "".join(chooser(chars) for _ in range(count))
 
-    rendered = _PLACEHOLDER_RE.sub(replace, pattern)
+    rendered = _PLACEHOLDER_RE.sub(replace, _expand_username_pattern(pattern))
     if "{" in rendered or "}" in rendered:
         raise UsernameRuleError("变量格式有误，可点击上方按钮插入变量")
     return rendered

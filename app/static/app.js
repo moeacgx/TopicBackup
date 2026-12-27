@@ -34,7 +34,8 @@ const SVG_PATHS = {
 };
 
 const TOPIC_AVATAR_FILTERS = ["all", "yes", "no"];
-const DEFAULT_USERNAME_PATTERN = "habit{字母:3}{数字:4}{时间戳}";
+const DEFAULT_USERNAME_PATTERN = "{字母}{数字}";
+const LEGACY_DEMO_PATTERN = "habit{字母:3}{数字:4}{时间戳}";
 const DEFAULT_AUTO_USERNAME_RETRIES = 3;
 const MAX_AUTO_USERNAME_RETRIES = 10;
 const MAX_USERNAME_PATTERN_LENGTH = 160;
@@ -920,10 +921,7 @@ function usernameRuleFromTopic(topic) {
     Number(data.auto_username_enabled) === 1 ||
     data.auto_username_enabled === "1"
   );
-  const pattern =
-    data.auto_username_pattern === null || data.auto_username_pattern === undefined
-      ? DEFAULT_USERNAME_PATTERN
-      : String(data.auto_username_pattern);
+  const pattern = normalizeUsernamePattern(data.auto_username_pattern ?? DEFAULT_USERNAME_PATTERN);
   const rawRetries = data.auto_username_retries;
   let retries =
     rawRetries === null || rawRetries === undefined || rawRetries === ""
@@ -958,8 +956,17 @@ function validateFinalUsername(name) {
   }
 }
 
+function normalizeUsernamePattern(value) {
+  const pattern = String(value).trim();
+  return pattern === LEGACY_DEMO_PATTERN ? DEFAULT_USERNAME_PATTERN : pattern;
+}
+
+function expandUsernamePattern(pattern) {
+  return pattern === DEFAULT_USERNAME_PATTERN ? "{字母:3}{数字:4}" : pattern;
+}
+
 function validateUsernameRule(rule, seconds) {
-  const pattern = String((rule && rule.pattern) ?? "").trim();
+  const pattern = normalizeUsernamePattern(rule?.pattern ?? "");
   const retries = Number(rule && rule.retries);
   if (!Number.isInteger(retries) || retries < 0 || retries > MAX_AUTO_USERNAME_RETRIES) {
     throw new Error(`重名重试次数需为 0 到 ${MAX_AUTO_USERNAME_RETRIES} 次`);
@@ -971,7 +978,7 @@ function validateUsernameRule(rule, seconds) {
     throw new Error(`用户名模板不能超过 ${MAX_USERNAME_PATTERN_LENGTH} 个字符`);
   }
   let placeholders = 0;
-  const sample = pattern.replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
+  const sample = expandUsernamePattern(pattern).replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
     placeholders += 1;
     if (token === "{时间戳}") {
       return String(seconds);
@@ -989,8 +996,8 @@ function validateUsernameRule(rule, seconds) {
 }
 
 function randomUsernameCandidate(rule, seconds) {
-  const pattern = String((rule && rule.pattern) ?? "").trim();
-  return pattern.replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
+  const pattern = normalizeUsernamePattern(rule?.pattern ?? "");
+  return expandUsernamePattern(pattern).replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
     if (token === "{时间戳}") {
       return String(seconds);
     }
@@ -2817,8 +2824,8 @@ function renderUsernameRuleSection(scope, ruleState, { disabled = false, open = 
     retries: Number(ruleState.ruleRetries),
   };
   const tokens = [
-    ["字母:3", "+ 字母"],
-    ["数字:4", "+ 数字"],
+    ["字母", "+ 字母"],
+    ["数字", "+ 数字"],
     ["时间戳", "+ 时间戳"],
   ]
     .map(
@@ -2840,7 +2847,7 @@ function renderUsernameRuleSection(scope, ruleState, { disabled = false, open = 
         <div id="${scope}-rule-fields"${rule.enabled ? "" : " hidden"}>
           <label class="field">用户名模板<input id="${scope}-pattern" maxlength="${MAX_USERNAME_PATTERN_LENGTH}" autocomplete="off" spellcheck="false" data-input="${scope}-username-pattern" value="${esc(rule.pattern)}"${disabledAttr} /></label>
           <div class="chips4">${tokens}<button type="button" class="link" data-action="username-rule-example" data-scope="${scope}"${disabledAttr}>示例</button></div>
-          <small>数字和字母随机生成，冒号后是位数，省略时取 1 位。时间戳以秒为单位。</small>
+          <small>默认组合生成 3 个随机字母和 4 个随机数字。自定义时，字母和数字各默认 1 位，可用 {字母:5} 指定位数。</small>
           <div class="out4">
             <small>生成预览</small>
             <strong id="${scope}-candidate"></strong>
