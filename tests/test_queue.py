@@ -3,8 +3,14 @@ from types import SimpleNamespace
 import pytest
 from fastapi import HTTPException
 
-from app.db import Database
-from app.routers.queue import BackfillRecoveryRequest, create_backfill_recovery
+from app.db import Database, RecoveryConflictError
+from app.routers.queue import (
+    BackfillRecoveryRequest,
+    QueueActionRequest,
+    continue_recovery_task,
+    create_backfill_recovery,
+    restart_recovery_task,
+)
 
 
 @pytest.mark.asyncio
@@ -81,6 +87,7 @@ async def test_backfill_range_persists_and_continue_restart_semantics(tmp_path):
     sg = await db.add_or_update_source_group(chat_id=-10032, title="sg3")
     await db.upsert_topics(sg["id"], [{"topic_id": 202, "title": "topic3"}])
     await db.upsert_channel(chat_id=-10052, title="channel", is_standby=False, in_use=True)
+    await db.upsert_binding(sg["id"], 202, -10052)
 
     queue_id = await db.enqueue_manual_recovery(
         source_group_id=sg["id"],
@@ -242,3 +249,126 @@ async def test_backfill_endpoint_conflicts_return_409(tmp_path):
     assert exc_info2.value.status_code == 409
     assert "绑定已变更" in str(exc_info2.value.detail)
     assert await db.get_active_recovery_task(sg["id"], 205) is None
+
+
+@pytest.mark.asyncio
+async def test_backfill_expected_channel_mismatch_returns_409(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    sg = await db.add_or_update_source_group(chat_id=-10036, title="sg7")
+    await db.upsert_topics(sg["id"], [{"topic_id": 207, "title": "topic8"}])
+    await db.upsert_channel(chat_id=-10055, title="A", is_standby=False, in_use=True)
+    await db.upsert_channel(chat_id=-10065, title="B", is_standby=False, in_use=True)
+    await db.upsert_binding(sg["id"], 207, -10055)
+    # 打开确认框后、提交前，其他操作已把话题换绑到 B。
+    await db.upsert_binding(sg["id"], 207, -10065)
+
+    state = SimpleNamespace(db=db, topic_service=FakeTopicLatestService(db))
+    req = fake_request(state)
+    payload = BackfillRecoveryRequest(
+        source_group_id=sg["id"],
+        topic_id=207,
+        mode="all",
+        start_message_id=0,
+        expected_channel_chat_id=-10055,
+    )
+    with pytest.raises(HTTPException) as exc_info:
+        await create_backfill_recovery(payload, req)
+    assert exc_info.value.status_code == 409
+    assert "重新确认" in str(exc_info.value.detail)
+    assert await db.get_active_recovery_task(sg["id"], 207) is None
+
+
+@pytest.mark.asyncio
+async def test_fixed_range_requeue_rejects_changed_binding_but_auto_stays_compatible(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    sg = await db.add_or_update_source_group(chat_id=-10037, title="sg8")
+    await db.upsert_topics(
+        sg["id"],
+        [
+            {"topic_id": 208, "title": "topic9"},
+            {"topic_id": 209, "title": "topic10"},
+        ],
+    )
+    await db.upsert_channel(chat_id=-10056, title="A", is_standby=False, in_use=True)
+    await db.upsert_channel(chat_id=-10066, title="B", is_standby=False, in_use=True)
+    await db.upsert_binding(sg["id"], 208, -10056)
+    await db.upsert_binding(sg["id"], 209, -10056)
+
+    fixed_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=208,
+        channel_chat_id=-10056,
+        reason="fixed",
+        range_mode="range",
+        range_start=101,
+        range_end=110,
+    )
+    auto_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=209,
+        channel_chat_id=-10056,
+        reason="auto",
+    )
+    await db.upsert_binding(sg["id"], 208, -10066)
+    await db.upsert_binding(sg["id"], 209, -10066)
+
+    with pytest.raises(RecoveryConflictError, match="重新创建"):
+        await db.requeue_recovery_task(queue_id=fixed_id, restart=False)
+    row = await db.get_recovery_by_id(fixed_id)
+    assert row["status"] == "pending"
+
+    req = fake_request(SimpleNamespace(db=db))
+    with pytest.raises(HTTPException) as exc_info:
+        await continue_recovery_task(
+            fixed_id,
+            QueueActionRequest(run_now=False),
+            req,
+        )
+    assert exc_info.value.status_code == 409
+    assert "目标频道绑定已变更" in str(exc_info.value.detail)
+
+    # 旧自动恢复任务继续/重跑保留备用频道分配语义，不受固定回补换绑校验限制。
+    auto_row = await db.requeue_recovery_task(queue_id=auto_id, restart=True)
+    assert auto_row is not None
+    assert auto_row["status"] == "pending"
+
+
+@pytest.mark.asyncio
+async def test_requeue_with_other_active_task_returns_409(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    sg = await db.add_or_update_source_group(chat_id=-10038, title="sg9")
+    await db.upsert_topics(sg["id"], [{"topic_id": 210, "title": "topic11"}])
+    await db.upsert_channel(chat_id=-10057, title="A", is_standby=False, in_use=True)
+    await db.upsert_binding(sg["id"], 210, -10057)
+
+    old_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=210,
+        channel_chat_id=-10057,
+        reason="old",
+    )
+    await db.stop_recovery_task(old_id)
+    new_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=210,
+        channel_chat_id=-10057,
+        reason="new",
+    )
+    assert new_id != old_id
+
+    with pytest.raises(RecoveryConflictError) as exc_info:
+        await db.requeue_recovery_task(queue_id=old_id, restart=True)
+    assert f"#{new_id}" in str(exc_info.value)
+
+    req = fake_request(SimpleNamespace(db=db))
+    with pytest.raises(HTTPException) as restarted:
+        await restart_recovery_task(old_id, QueueActionRequest(run_now=False), req)
+    assert restarted.value.status_code == 409
+    assert f"#{new_id}" in str(restarted.value.detail)
+    old_row = await db.get_recovery_by_id(old_id)
+    active = await db.get_active_recovery_task(sg["id"], 210)
+    assert old_row["status"] == "stopped"
+    assert active is not None and active["id"] == new_id

@@ -7,6 +7,7 @@ from pydantic import BaseModel
 from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
+from app.db import RecoveryConflictError
 from app.deps import get_state, require_panel_auth
 from app.services.recovery_ranges import validate_backfill_range
 from app.services.telegram_links import extract_public_username
@@ -37,6 +38,7 @@ class BackfillRecoveryRequest(BaseModel):
     mode: str
     start_message_id: Any = 0
     end_message_id: Any = None
+    expected_channel_chat_id: int | None = None
 
 
 @router.get("/recovery")
@@ -77,7 +79,16 @@ async def create_backfill_recovery(payload: BackfillRecoveryRequest, request: Re
         or not binding.get("channel_chat_id")
     ):
         raise HTTPException(status_code=400, detail="该话题尚未绑定目标频道，请先绑定频道")
-    expected_channel_chat_id = int(binding["channel_chat_id"])
+    current_binding_channel = int(binding["channel_chat_id"])
+    if payload.expected_channel_chat_id is not None:
+        expected_channel_chat_id = int(payload.expected_channel_chat_id)
+        if expected_channel_chat_id != current_binding_channel:
+            raise HTTPException(
+                status_code=409,
+                detail="目标频道绑定已变更，请刷新后重新确认",
+            )
+    else:
+        expected_channel_chat_id = current_binding_channel
 
     existing = await state.db.get_active_recovery_task(payload.source_group_id, payload.topic_id)
     if existing:
@@ -265,6 +276,8 @@ async def continue_recovery_task(queue_id: int, body: QueueActionRequest, reques
     state = get_state(request)
     try:
         task = await state.db.requeue_recovery_task(queue_id=queue_id, restart=False)
+    except RecoveryConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if task is None:
@@ -295,6 +308,8 @@ async def restart_recovery_task(queue_id: int, body: QueueActionRequest, request
     state = get_state(request)
     try:
         task = await state.db.requeue_recovery_task(queue_id=queue_id, restart=True)
+    except RecoveryConflictError as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
     except RuntimeError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     if task is None:

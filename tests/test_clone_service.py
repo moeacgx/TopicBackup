@@ -100,6 +100,41 @@ class DummyUserClient(DummyBotClient):
             yield message
 
 
+class NonAcloseAsyncIterator:
+    def __init__(self, messages):
+        self._iterator = iter(messages)
+
+    def __aiter__(self):
+        return self
+
+    async def __anext__(self):
+        try:
+            return next(self._iterator)
+        except StopIteration as exc:
+            raise StopAsyncIteration from exc
+
+
+class NonAcloseUserClient(DummyUserClient):
+    def iter_messages(
+        self,
+        _source_chat_id,
+        reverse=False,
+        min_id=0,
+        max_id=0,
+        **_kwargs,
+    ):
+        messages = self.history_messages if reverse else self.group_messages
+        filtered = []
+        for message in messages:
+            message_id = int(getattr(message, "id", 0) or 0)
+            if message_id <= int(min_id or 0):
+                continue
+            if int(max_id or 0) and message_id >= int(max_id):
+                continue
+            filtered.append(message)
+        return NonAcloseAsyncIterator(filtered)
+
+
 def build_message(
     message_id: int,
     *,
@@ -452,3 +487,78 @@ async def test_clone_service_limit_wakes_after_settings_save(tmp_path):
     await service._transfer_limiter.release()
     await service._transfer_limiter.release()
     await service._transfer_limiter.set_limit(1)
+
+
+@pytest.mark.asyncio
+async def test_clone_topic_history_with_non_aclose_iterator_completes_tail_media(monkeypatch):
+    db = DummyDB(md5_enabled=True, concurrency=2)
+    reply_to = SimpleNamespace(reply_to_top_id=100, forum_topic=False)
+    text_message = build_message(101, text="文本消息", reply_to=reply_to)
+    media_message = build_message(
+        102,
+        text="尾部媒体",
+        media=SimpleNamespace(photo=object()),
+        photo=True,
+        reply_to=reply_to,
+    )
+    bot = NonAcloseUserClient(history_messages=[text_message, media_message])
+    iterator = bot.iter_messages(-100001, reverse=True, min_id=100)
+    assert not hasattr(iterator, "aclose")
+    service = CloneService(SimpleNamespace(bot_client=bot, user_client=bot), db)
+    progress_updates = []
+
+    monkeypatch.setattr(
+        "app.services.clone_service.mutate_media_file_md5",
+        lambda file_path, _mime_type, _workdir: file_path,
+    )
+
+    result = await service.clone_topic_history(
+        source_chat_id=-100001,
+        topic_id=100,
+        target_channel=-100777,
+        start_message_id=100,
+        end_message_id=102,
+        progress_hook=lambda checkpoint: _collect_progress(progress_updates, checkpoint),
+    )
+
+    assert result["cloned"] == 2
+    assert result["last_cloned_message_id"] == 102
+    assert len(bot.send_message_calls) == 1
+    assert bot.send_message_calls[0]["message"] == "文本消息"
+    assert len(bot.send_file_calls) == 1
+    assert isinstance(bot.send_file_calls[0]["file"], InputMediaUploadedPhoto)
+    assert progress_updates[-1] == 102
+
+
+@pytest.mark.asyncio
+async def test_clone_topic_history_with_non_aclose_iterator_stop_path():
+    db = DummyDB(md5_enabled=False)
+    reply_to = SimpleNamespace(reply_to_top_id=100, forum_topic=False)
+    first = build_message(101, text="第一条", reply_to=reply_to)
+    second = build_message(102, text="第二条", reply_to=reply_to)
+    bot = NonAcloseUserClient(history_messages=[first, second])
+    service = CloneService(SimpleNamespace(bot_client=bot, user_client=bot), db)
+    updates = []
+    stop_state = {"stop": False}
+
+    async def progress_hook(checkpoint: int) -> None:
+        updates.append(checkpoint)
+        stop_state["stop"] = True
+
+    async def should_stop() -> bool:
+        return stop_state["stop"]
+
+    with pytest.raises(RuntimeError, match="任务已手动停止"):
+        await service.clone_topic_history(
+            source_chat_id=-100001,
+            topic_id=100,
+            target_channel=-100777,
+            start_message_id=100,
+            end_message_id=102,
+            progress_hook=progress_hook,
+            should_stop=should_stop,
+            checkpoint_every_unit=True,
+        )
+
+    assert updates == [101]
+    assert len(bot.send_message_calls) == 1

@@ -349,14 +349,49 @@ function perfDirty() {
   return JSON.stringify(state.perf.saved) !== JSON.stringify(state.perf.draft);
 }
 
+function perfValuesEqual(left, right) {
+  return (
+    Array.isArray(left) &&
+    Array.isArray(right) &&
+    left.length === right.length &&
+    left.every((value, index) => Number(value) === Number(right[index]))
+  );
+}
+
 function applyPerfFromApi(data, force = false) {
-  const saved = perfFromApi(data);
-  const wasDirty = state.perf.saved && state.perf.draft ? perfDirty() : false;
-  state.perf.saved = saved;
+  const incoming = perfFromApi(data);
+  const previousSaved = state.perf.saved;
+  const previousDraft = state.perf.draft;
+  state.perf.saved = incoming;
   state.perf.tempDir = String((data && data.download_temp_dir) || "");
-  if (force || !state.perf.draft || !wasDirty) {
-    state.perf.draft = clonePerf(saved);
+  if (force || !previousSaved || !previousDraft) {
+    state.perf.draft = clonePerf(incoming);
+    return;
   }
+  const draft = clonePerf(previousDraft);
+  if (Number(draft.cleanup) === Number(previousSaved.cleanup)) {
+    draft.cleanup = incoming.cleanup;
+  }
+  if (!!draft.md5 === !!previousSaved.md5) {
+    draft.md5 = incoming.md5;
+  }
+  if (
+    Number(draft.level) === Number(previousSaved.level) &&
+    perfValuesEqual(draft.values, previousSaved.values)
+  ) {
+    draft.level = incoming.level;
+    draft.values = [...incoming.values];
+  } else {
+    for (let index = 0; index < draft.values.length; index += 1) {
+      if (Number(draft.values[index]) === Number(previousSaved.values[index])) {
+        draft.values[index] = incoming.values[index];
+      }
+    }
+    if (Number(draft.level) === Number(previousSaved.level)) {
+      draft.level = incoming.level;
+    }
+  }
+  state.perf.draft = draft;
 }
 
 async function loadAll() {
@@ -1515,6 +1550,51 @@ function md5OverrideMode(group) {
   return "inherit";
 }
 
+function bindingCleanupDetails(preview) {
+  const impact = (preview && preview.impact) || {};
+  const queued = Number(impact.queued_tasks || 0);
+  const running = Number(impact.running_tasks || 0);
+  const stopping = Number(impact.stopping_tasks || 0);
+  const banned = Number(impact.banned_records || 0);
+  const details = [];
+  if (queued > 0) {
+    details.push(`删除 ${queued} 个非运行恢复任务（含待执行、等待备用、已停止、失败任务及断点）`);
+  }
+  if (running > 0) {
+    details.push(`停止 ${running} 个运行中恢复任务`);
+  }
+  if (stopping > 0) {
+    details.push(`${stopping} 个正在停止的恢复任务会继续保持停止`);
+  }
+  if (banned > 0) {
+    details.push(`清除 ${banned} 条封禁记录`);
+  }
+  return { details, total: queued + running + stopping + banned };
+}
+
+async function confirmBindingPreview(preview, { topicTitle, channelRef }) {
+  if (!preview || preview.same_target) {
+    return true;
+  }
+  const { details, total } = bindingCleanupDetails(preview);
+  if (!preview.existing_binding && total === 0) {
+    return true;
+  }
+  const targetLabel = preview.channel_title || channelRef;
+  const targetText = `${targetLabel}（${preview.channel_chat_id}）`;
+  const message = preview.existing_binding
+    ? `话题「${topicTitle}」将从频道 ${preview.current_channel_chat_id || "未知"} 更换为目标频道 ${targetText}。`
+    : `绑定话题「${topicTitle}」到目标频道 ${targetText} 前，将清理该话题已有的恢复与封禁状态。`;
+  return await askConfirm({
+    title: preview.existing_binding ? "更换目标频道？" : "清理并绑定频道？",
+    message,
+    details,
+    confirmText: preview.existing_binding ? "确认更换" : "确认绑定",
+    cancelText: "取消",
+    tone: preview.existing_binding ? "danger" : "primary",
+  });
+}
+
 function openGroupOptions(groupId) {
   const group = findGroup(groupId);
   if (!group) {
@@ -1609,6 +1689,7 @@ function openTopicModal(groupId, topicId) {
 function openWizard() {
   state.wizard = {
     step: 0,
+    saving: false,
     groupId: null,
     sourceRef: "",
     sourceChatId: null,
@@ -2014,54 +2095,42 @@ async function saveTopic(button) {
     }
     return;
   }
-  const currentBinding = getBinding(tm.groupId, tm.topicId);
-  const hadBinding = !!currentBinding;
-  const existingRef = currentBinding ? String(currentBinding.channel_chat_id) : "";
-  if (hadBinding && channelRef === existingRef) {
+  setModalError("");
+  setBusy(button, true, "检查中...");
+  let preview;
+  try {
+    preview = await api("/api/bindings/preview", {
+      method: "POST",
+      body: JSON.stringify({
+        source_group_id: tm.groupId,
+        topic_id: tm.topicId,
+        channel_ref: channelRef,
+      }),
+    });
+  } catch (error) {
+    tm.saving = false;
+    showError(error, "检查目标频道失败");
+    setBusy(button, false);
+    setModalError(errorMessage(error));
+    return;
+  }
+  if (preview.same_target) {
     tm.saving = false;
     state.topicModal = null;
     closeModal();
     toast("话题设置未变更", "info");
     return;
   }
-  if (hadBinding) {
-    let queueItems = state.queue || [];
-    try {
-      const latestQueue = await api("/api/queue/recovery");
-      if (Array.isArray(latestQueue)) {
-        queueItems = latestQueue;
-        state.queue = latestQueue;
-      }
-    } catch (error) {
-      // 读取失败时退回缓存队列继续提示与后端最终校验。
-    }
-    const activeTasks = queueItems.filter(
-      (item) =>
-        Number(item.source_group_id) === Number(tm.groupId) &&
-        Number(item.topic_id) === Number(tm.topicId) &&
-        ACTIVE_QUEUE_STATUSES.has(String(item.status || ""))
-    );
-    if (activeTasks.length > 0) {
-      const confirmed = await askConfirm({
-        title: "更换目标频道？",
-        message: `该话题当前有 ${activeTasks.length} 个恢复任务，更换目标频道会清理待执行任务并停止运行中任务。`,
-        details: [
-          "更换目标后旧恢复任务的封禁记录与断点会被清理或停止。",
-          "如只需保存头像或启用状态，请不要修改目标频道。",
-        ],
-        confirmText: "确认更换",
-        cancelText: "取消",
-        tone: "danger",
-      });
-      if (!confirmed) {
-        tm.saving = false;
-        renderTopicModal();
-        return;
-      }
-    }
+  const topic = findTopic(tm.groupId, tm.topicId);
+  const topicTitle = String((topic && topic.title) || `话题 ${tm.topicId}`);
+  const confirmed = await confirmBindingPreview(preview, { topicTitle, channelRef });
+  if (!confirmed) {
+    tm.saving = false;
+    renderTopicModal();
+    return;
   }
+  const hadBinding = !!preview.existing_binding;
   setBusy(button, true, "保存中...");
-  setModalError("");
   try {
     const result = await api("/api/bindings", {
       method: "POST",
@@ -2083,6 +2152,9 @@ async function saveTopic(button) {
     await reloadAndRender();
     const cleanup = (result && result.cleanup) || {};
     const extras = [];
+    if (Number(cleanup.banned_deleted || 0) > 0) {
+      extras.push(`清理封禁记录 ${cleanup.banned_deleted} 条`);
+    }
     if (Number(cleanup.queue_deleted || 0) > 0) {
       extras.push(`清理旧恢复任务 ${cleanup.queue_deleted} 个`);
     }
@@ -2097,6 +2169,7 @@ async function saveTopic(button) {
     tm.saving = false;
     showError(error, "保存话题失败");
     setBusy(button, false);
+    renderTopicModal();
     setModalError(errorMessage(error));
   }
 }
@@ -2262,6 +2335,7 @@ async function startBackfillFromTopic() {
     groupTitle: String((group && group.title) || `任务组 #${tm.groupId}`),
     topicTitle: String((topic && topic.title) || `话题 ${tm.topicId}`),
     targetLabel: bindingLabel(binding) || boundRef,
+    expectedChannelChatId: Number(binding.channel_chat_id),
     mode: "all",
     start: "",
     end: "",
@@ -2374,6 +2448,7 @@ async function submitRange(button) {
         mode,
         start_message_id: mode === "all" ? 0 : start,
         end_message_id: mode === "range" ? end : null,
+        expected_channel_chat_id: range.expectedChannelChatId,
       }),
     });
     state.range = null;
@@ -2433,14 +2508,38 @@ async function wizardAdvance(button) {
     renderWizardDialog();
     return;
   }
+  if (wizard.saving) {
+    return;
+  }
+  wizard.saving = true;
   const channelRef = String(wizard.channelRef || "").trim();
   if (!channelRef) {
+    wizard.saving = false;
     setModalError("请填写目标频道");
     return;
   }
   setBusy(button, true, "绑定中...");
   setModalError("");
   try {
+    if (wizard.existingGroupId) {
+      const preview = await api("/api/bindings/preview", {
+        method: "POST",
+        body: JSON.stringify({
+          source_group_id: wizard.existingGroupId,
+          topic_id: wizard.selectedTopicId,
+          channel_ref: channelRef,
+        }),
+      });
+      const confirmed = await confirmBindingPreview(preview, {
+        topicTitle: wizard.selectedTopicTitle,
+        channelRef,
+      });
+      if (!confirmed) {
+        wizard.saving = false;
+        renderWizardDialog();
+        return;
+      }
+    }
     const group = await api("/api/source-groups", {
       method: "POST",
       body: JSON.stringify({ chat_ref: wizard.sourceRef }),
@@ -2473,7 +2572,9 @@ async function wizardAdvance(button) {
     await reloadAndRender();
     toast(`已启用「${topicTitle}」备份`, "success");
   } catch (error) {
+    wizard.saving = false;
     showError(error, "绑定频道失败");
+    renderWizardDialog();
     setModalError(errorMessage(error));
     setBusy(button, false);
   }
@@ -3249,22 +3350,44 @@ async function savePerfSettings(button) {
     return;
   }
   const draft = state.perf.draft;
+  const saved = state.perf.saved;
+  const payload = {};
+  const changedValues = {};
+  const valueKeys = [
+    "history_download",
+    "realtime_retransfer",
+    "md5_mutation",
+    "upload_connections",
+  ];
+  let hasChangedValues = false;
+  valueKeys.forEach((key, index) => {
+    if (Number(draft.values[index]) !== Number(saved.values[index])) {
+      changedValues[key] = Number(draft.values[index]);
+      hasChangedValues = true;
+    }
+  });
+  if (hasChangedValues) {
+    payload.values = changedValues;
+  }
+  if (Number(draft.cleanup) !== Number(saved.cleanup)) {
+    payload.cleanup_hours = Number(draft.cleanup);
+  }
+  if (!!draft.md5 !== !!saved.md5) {
+    payload.md5_mutation_enabled = !!draft.md5;
+  }
+  if (Number(draft.level) !== Number(saved.level)) {
+    payload.base_profile = PERF_PROFILES[draft.level].key;
+  }
+  if (Object.keys(payload).length === 0) {
+    toast("当前设置已保存", "info");
+    return;
+  }
   state.perf.saving = true;
   updatePerformanceView();
   try {
     const result = await api("/api/settings/performance", {
       method: "PUT",
-      body: JSON.stringify({
-        values: {
-          history_download: Number(draft.values[0]),
-          realtime_retransfer: Number(draft.values[1]),
-          md5_mutation: Number(draft.values[2]),
-          upload_connections: Number(draft.values[3]),
-        },
-        cleanup_hours: Number(draft.cleanup),
-        md5_mutation_enabled: !!draft.md5,
-        base_profile: PERF_PROFILES[draft.level].key,
-      }),
+      body: JSON.stringify(payload),
     });
     state.perf.saving = false;
     applyPerfFromApi(result, true);

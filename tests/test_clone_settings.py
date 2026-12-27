@@ -249,3 +249,55 @@ async def test_partial_settings_update_preserves_other_fields_and_notifies_liste
         "md5_mutation": 3,
         "upload_connections": 8,
     }
+
+
+@pytest.mark.asyncio
+async def test_performance_partial_update_only_touches_supplied_fields(tmp_path: Path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    service = CloneSettingsService(db)
+    await service.update_performance_config(
+        values={
+            "history_download": 4,
+            "realtime_retransfer": 4,
+            "md5_mutation": 2,
+            "upload_connections": 6,
+        },
+        cleanup_hours=48,
+        md5_mutation_enabled=True,
+        base_profile="high",
+    )
+    # 模拟 Bot 在面板打开期间更新了 MD5 与下载组并发。
+    await service.update_settings(md5_mutation_enabled=False, download_group_concurrency=5)
+
+    updated = await service.update_performance_config(cleanup_hours=12)
+    assert updated["cleanup_hours"] == 12
+    assert updated["md5_mutation_enabled"] is False
+    assert updated["values"] == {
+        "history_download": 5,
+        "realtime_retransfer": 4,
+        "md5_mutation": 2,
+        "upload_connections": 6,
+    }
+    assert updated["base_profile"] == "high"
+
+    values_only = await service.update_performance_config(
+        values={"history_download": 3}
+    )
+    assert values_only["values"]["history_download"] == 3
+    assert values_only["values"]["realtime_retransfer"] == 4
+    assert values_only["values"]["upload_connections"] == 6
+    assert values_only["cleanup_hours"] == 12
+    assert values_only["md5_mutation_enabled"] is False
+
+    md5_only = await service.update_performance_config(md5_mutation_enabled=True)
+    assert md5_only["md5_mutation_enabled"] is True
+    assert md5_only["cleanup_hours"] == 12
+    assert md5_only["values"]["history_download"] == 3
+
+    with pytest.raises(ValueError, match="未知性能参数"):
+        await service.update_performance_config(values={"unknown": 1})
+    with pytest.raises(ValueError):
+        await service.update_performance_config(values={"history_download": 0})
+    with pytest.raises(ValueError):
+        await service.update_performance_config(cleanup_hours=0)

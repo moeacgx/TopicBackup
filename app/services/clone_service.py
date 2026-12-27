@@ -9,7 +9,7 @@ import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
-from contextlib import aclosing, asynccontextmanager
+from contextlib import asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -666,8 +666,8 @@ class CloneService:
             source_chat_id,
             **iter_kwargs,
         )
-        async with aclosing(messages_iter) as iterator:
-            async for message in iterator:
+        try:
+            async for message in messages_iter:
                 current_message_id = int(getattr(message, "id", 0) or 0)
                 if current_message_id <= int(effective_start_message_id):
                     continue
@@ -717,6 +717,13 @@ class CloneService:
                         runtime_settings=runtime_settings,
                         needs_prefetch_download=runtime_settings.md5_mutation_enabled and bool(getattr(message, "media", None)),
                     )
+        finally:
+            aclose_messages = getattr(messages_iter, "aclose", None)
+            if callable(aclose_messages):
+                try:
+                    await aclose_messages()
+                except Exception:
+                    pass
 
     async def _prepare_history_unit(self, unit: HistoryCloneUnit) -> HistoryCloneUnit:
         if not unit.needs_prefetch_download or not unit.messages:

@@ -407,30 +407,51 @@ class CloneSettingsService:
     async def update_performance_config(
         self,
         *,
-        values: dict[str, Any],
-        cleanup_hours: Any,
-        md5_mutation_enabled: Any,
-        base_profile: Any,
+        values: dict[str, Any] | None = None,
+        cleanup_hours: Any = None,
+        md5_mutation_enabled: Any = None,
+        base_profile: Any = None,
     ) -> dict[str, Any]:
-        (
-            history_download,
-            realtime_retransfer,
-            md5_mutation,
-            upload_connections,
-        ) = self.validate_performance_values(values)
-        validated_cleanup = self.validate_temp_cleanup_hours(cleanup_hours)
-        if not isinstance(md5_mutation_enabled, bool):
-            raise ValueError("MD5 开关必须是布尔值")
-        profile_key = str(base_profile or "").strip().lower()
-        if profile_key not in self.PERFORMANCE_PROFILES:
-            raise ValueError("性能档位无效，仅支持 saving/balanced/high/full")
-        await self.update_settings(
-            md5_mutation_enabled=md5_mutation_enabled,
-            download_group_concurrency=history_download,
-            realtime_retransfer_concurrency=realtime_retransfer,
-            md5_mutation_concurrency=md5_mutation,
-            upload_connections=upload_connections,
-            temp_cleanup_hours=validated_cleanup,
-            performance_profile=profile_key,
-        )
+        settings_updates: dict[str, Any] = {}
+        if values is not None:
+            if not isinstance(values, dict) or not values:
+                raise ValueError("性能参数格式无效")
+            value_validators: dict[str, tuple[str, Callable[[Any], int]]] = {
+                "history_download": (
+                    "download_group_concurrency",
+                    self.validate_download_group_concurrency,
+                ),
+                "realtime_retransfer": (
+                    "realtime_retransfer_concurrency",
+                    self.validate_realtime_retransfer_concurrency,
+                ),
+                "md5_mutation": (
+                    "md5_mutation_concurrency",
+                    self.validate_md5_mutation_concurrency,
+                ),
+                "upload_connections": (
+                    "upload_connections",
+                    self.validate_upload_connections,
+                ),
+            }
+            for key, raw_value in values.items():
+                if key not in value_validators:
+                    raise ValueError(f"未知性能参数：{key}")
+                field_name, validator = value_validators[key]
+                settings_updates[field_name] = validator(raw_value)
+        if cleanup_hours is not None:
+            settings_updates["temp_cleanup_hours"] = self.validate_temp_cleanup_hours(
+                cleanup_hours
+            )
+        if md5_mutation_enabled is not None:
+            if not isinstance(md5_mutation_enabled, bool):
+                raise ValueError("MD5 开关必须是布尔值")
+            settings_updates["md5_mutation_enabled"] = md5_mutation_enabled
+        if base_profile is not None:
+            profile_key = str(base_profile or "").strip().lower()
+            if profile_key not in self.PERFORMANCE_PROFILES:
+                raise ValueError("性能档位无效，仅支持 saving/balanced/high/full")
+            settings_updates["performance_profile"] = profile_key
+        if settings_updates:
+            await self.update_settings(**settings_updates)
         return await self.get_performance_config()

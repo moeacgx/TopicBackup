@@ -28,10 +28,10 @@ class PerformanceValuesPayload(BaseModel):
 
 
 class PerformanceSettingsPayload(BaseModel):
-    values: PerformanceValuesPayload
-    cleanup_hours: Any
-    md5_mutation_enabled: Any = False
-    base_profile: Any = "balanced"
+    values: dict[str, Any] | None = None
+    cleanup_hours: Any = None
+    md5_mutation_enabled: Any = None
+    base_profile: Any = None
 
 
 @router.get("/clone")
@@ -77,7 +77,7 @@ async def update_performance_settings(payload: PerformanceSettingsPayload, reque
     state = get_state(request)
     try:
         config = await state.clone_settings_service.update_performance_config(
-            values=payload.values.model_dump(),
+            values=payload.values,
             cleanup_hours=payload.cleanup_hours,
             md5_mutation_enabled=payload.md5_mutation_enabled,
             base_profile=payload.base_profile,

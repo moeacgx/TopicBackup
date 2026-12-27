@@ -6,7 +6,7 @@ from telethon.tl.types import Channel, ChatPhotoEmpty
 from telethon.utils import get_peer_id
 
 from app.db import Database
-from app.routers.bindings import BindRequest, bind_topic
+from app.routers.bindings import BindRequest, bind_topic, preview_bind_topic
 
 
 def make_channel(channel_id: int, title: str) -> Channel:
@@ -103,3 +103,76 @@ async def test_bind_same_channel_preserves_recovery_state_and_rebind_cleans(tmp_
     binding = await db.get_binding(sg["id"], 206)
     assert binding is not None
     assert int(binding["channel_chat_id"]) == chat_b
+
+
+@pytest.mark.asyncio
+async def test_preview_bind_reports_real_channel_and_cleanup_impact(tmp_path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    sg = await db.add_or_update_source_group(chat_id=-10039, title="sg10")
+    await db.upsert_topics(sg["id"], [{"topic_id": 211, "title": "topic12"}])
+    entity_a = make_channel(1111111011, "频道 A")
+    entity_b = make_channel(1111111012, "频道 B")
+    chat_a = int(get_peer_id(entity_a))
+    chat_b = int(get_peer_id(entity_b))
+    await db.upsert_channel(chat_id=chat_a, title="频道 A", is_standby=False, in_use=True)
+    await db.upsert_channel(chat_id=chat_b, title="频道 B", is_standby=False, in_use=True)
+    await db.upsert_binding(sg["id"], 211, chat_a)
+
+    stopped_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=211,
+        channel_chat_id=chat_a,
+        reason="stopped",
+    )
+    await db.stop_recovery_task(stopped_id)
+    failed_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=211,
+        channel_chat_id=chat_a,
+        reason="failed",
+    )
+    claimed_failed = await db.claim_recovery_by_id(failed_id)
+    assert claimed_failed is not None
+    await db.mark_recovery_failed(failed_id, retry_count=2, error_text="err", max_retry=3)
+    running_id = await db.enqueue_manual_recovery(
+        source_group_id=sg["id"],
+        topic_id=211,
+        channel_chat_id=chat_a,
+        reason="running",
+    )
+    claimed_running = await db.claim_recovery_by_id(running_id)
+    assert claimed_running is not None
+    await db.add_banned_channel(
+        source_group_id=sg["id"],
+        topic_id=211,
+        channel_chat_id=chat_a,
+        reason="失效",
+    )
+    state = SimpleNamespace(db=db, telegram=FakeTelegram(entity_a))
+
+    same_preview = await preview_bind_topic(
+        BindRequest(source_group_id=sg["id"], topic_id=211, channel_ref=str(chat_a)),
+        fake_request(state),
+    )
+    assert same_preview["channel_chat_id"] == chat_a
+    assert same_preview["existing_binding"] is True
+    assert same_preview["same_target"] is True
+    assert same_preview["requires_cleanup"] is False
+
+    state.telegram = FakeTelegram(entity_b)
+    changed_preview = await preview_bind_topic(
+        BindRequest(source_group_id=sg["id"], topic_id=211, channel_ref=str(chat_b)),
+        fake_request(state),
+    )
+    assert changed_preview["channel_chat_id"] == chat_b
+    assert changed_preview["current_channel_chat_id"] == chat_a
+    assert changed_preview["existing_binding"] is True
+    assert changed_preview["same_target"] is False
+    assert changed_preview["requires_cleanup"] is True
+    assert changed_preview["impact"] == {
+        "queued_tasks": 2,
+        "running_tasks": 1,
+        "stopping_tasks": 0,
+        "banned_records": 1,
+    }
