@@ -11,6 +11,11 @@ from app.services.notification_messages import (
     recovery_failed_notice,
     recovery_stopped_notice,
 )
+from app.services.recovery_ranges import (
+    clone_bounds_for_job,
+    is_fixed_backfill_job,
+    recovery_range_text,
+)
 from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
@@ -77,13 +82,16 @@ class RecoveryWorker:
                 return RecoveryRunResult(False, "none", queue_id, "没有可处理的恢复任务")
 
             queue_id = int(job["id"])
+            range_text = recovery_range_text(job)
             source_group: dict | None = None
             topic: dict | None = None
             try:
                 source_group_id = int(job["source_group_id"])
                 topic_id = int(job["topic_id"])
                 old_channel_id = int(job["old_channel_chat_id"])
-                start_message_id = int(job.get("last_cloned_message_id") or 0)
+                start_message_id, end_message_id = clone_bounds_for_job(job)
+                had_checkpoint = int(job.get("last_cloned_message_id") or 0) > 0
+                checkpoint_every_unit = is_fixed_backfill_job(job)
 
                 source_group = await self.db.get_source_group_by_id(source_group_id)
                 if not source_group:
@@ -135,8 +143,6 @@ class RecoveryWorker:
                     return await self.db.is_recovery_stop_requested(queue_id)
 
                 async def save_checkpoint(last_message_id: int) -> None:
-                    if await check_should_stop():
-                        raise RuntimeError("任务已手动停止")
                     await self.db.update_recovery_progress(queue_id, last_message_id)
 
                 clone_stats = await self.clone_service.clone_topic_history(
@@ -144,15 +150,22 @@ class RecoveryWorker:
                     topic_id=topic_id,
                     target_channel=new_channel_id,
                     start_message_id=start_message_id,
+                    end_message_id=end_message_id,
                     progress_hook=save_checkpoint,
                     should_stop=check_should_stop,
                     source_group_id=source_group_id,
+                    checkpoint_every_unit=checkpoint_every_unit,
                 )
                 resumed_from = int(clone_stats.get("started_min_id") or start_message_id)
 
+                progress_summary = (
+                    f"断点续传自 #{resumed_from}"
+                    if had_checkpoint
+                    else f"范围：{range_text}"
+                )
                 summary = (
                     f"恢复完成：共 {clone_stats['total']} 条，成功 {clone_stats['cloned']} 条，"
-                    f"跳过 {clone_stats['skipped']} 条，起始消息 #{resumed_from}"
+                    f"跳过 {clone_stats['skipped']} 条，{progress_summary}"
                 )
                 last_cloned_message_id = int(clone_stats.get("last_cloned_message_id") or start_message_id)
                 await self.db.mark_recovery_done(
@@ -179,6 +192,8 @@ class RecoveryWorker:
                         clone_stats=clone_stats,
                         resumed_from=resumed_from,
                         last_message_id=last_cloned_message_id,
+                        range_text=range_text,
+                        checkpoint_continued=had_checkpoint,
                     )
                 )
 
@@ -226,6 +241,7 @@ class RecoveryWorker:
                             new_channel_title=new_channel_title,
                             new_channel_id=new_channel_id,
                             new_channel_username=new_channel_username,
+                            range_text=range_text,
                         )
                     )
                     return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
@@ -294,6 +310,7 @@ class RecoveryWorker:
                             new_channel_title=new_channel_title,
                             new_channel_id=new_channel_id,
                             new_channel_username=new_channel_username,
+                            range_text=range_text,
                         )
                     )
                 outcome = "failed_final" if is_final_failure else "failed_retry"

@@ -1,4 +1,5 @@
 import logging
+from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, StrictStr
@@ -11,12 +12,26 @@ router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depe
 
 
 class CloneSettingsPayload(BaseModel):
-    md5_mutation_enabled: bool = False
-    download_group_concurrency: int = Field(default=2, ge=1, le=5)
+    md5_mutation_enabled: bool | None = None
+    download_group_concurrency: int | None = Field(default=None, ge=1, le=5)
 
 
 class AddBotAdminPayload(BaseModel):
     user_id: StrictStr
+
+
+class PerformanceValuesPayload(BaseModel):
+    history_download: Any
+    realtime_retransfer: Any
+    md5_mutation: Any
+    upload_connections: Any
+
+
+class PerformanceSettingsPayload(BaseModel):
+    values: dict[str, Any] | None = None
+    cleanup_hours: Any = None
+    md5_mutation_enabled: Any = None
+    base_profile: Any = None
 
 
 @router.get("/clone")
@@ -44,6 +59,36 @@ async def update_clone_settings(payload: CloneSettingsPayload, request: Request)
         raise HTTPException(status_code=400, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.get("/performance")
+async def get_performance_settings(request: Request):
+    state = get_state(request)
+    try:
+        config = await state.clone_settings_service.get_performance_config()
+        config["download_temp_dir"] = str(state.settings.clone_download_temp_dir or "").strip()
+        return config
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.put("/performance")
+async def update_performance_settings(payload: PerformanceSettingsPayload, request: Request):
+    state = get_state(request)
+    try:
+        config = await state.clone_settings_service.update_performance_config(
+            values=payload.values,
+            cleanup_hours=payload.cleanup_hours,
+            md5_mutation_enabled=payload.md5_mutation_enabled,
+            base_profile=payload.base_profile,
+        )
+        config["download_temp_dir"] = str(state.settings.clone_download_temp_dir or "").strip()
+        return {"ok": True, **config}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("保存性能设置失败")
+        raise HTTPException(status_code=400, detail=f"保存性能设置失败：{exc}") from exc
 
 
 @router.get("/bot-admins")

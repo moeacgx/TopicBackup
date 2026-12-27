@@ -59,6 +59,7 @@ async def lifespan(app: FastAPI):
         clone_settings_service,
         download_temp_dir=settings_obj.clone_download_temp_dir,
     )
+    await clone_service.refresh_runtime_limits()
     listener_service = ListenerService(db, telegram, clone_service)
     monitor_service = MonitorService(db, telegram, channel_service, settings_obj.monitor_interval_seconds)
     operation_guard = asyncio.Lock()

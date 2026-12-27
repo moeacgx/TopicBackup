@@ -4,6 +4,7 @@
 """
 
 from app.services.notification_messages import format_message, html_code, html_text
+from app.services.recovery_ranges import recovery_range_text
 
 
 def inline_keyboard(rows: list[list[tuple[str, str]]]) -> dict:
@@ -488,6 +489,7 @@ def queue_detail_text(item: dict) -> str:
                 else "未分配"
             ),
         ),
+        ("消息范围", html_text(recovery_range_text(item))),
         ("重试次数", html_text(item.get("retry_count") or 0)),
         ("克隆断点", html_text(item.get("last_cloned_message_id") or 0)),
     ]
@@ -505,7 +507,7 @@ def queue_detail_keyboard(item: dict) -> dict:
     if status in {"failed", "pending", "stopped", "waiting_standby"}:
         rows.append([("⏯ 继续（断点）", f"queue:continue:{item_id}")])
     if status not in {"done", "running", "stopping"}:
-        rows.append([("🔄 重跑（从头）", f"queue:restart_confirm:{item_id}")])
+        rows.append([("🔄 按原范围重跑", f"queue:restart_confirm:{item_id}")])
     if status in {"running", "pending", "stopping", "waiting_standby"}:
         rows.append([("⏹ 停止任务", f"queue:stop:{item_id}")])
     if status not in {"running", "stopping"}:
@@ -518,8 +520,8 @@ def queue_detail_keyboard(item: dict) -> dict:
 def queue_confirm_text(action: str, item: dict) -> str:
     item_id = int(item["id"])
     if action == "restart":
-        title = "🔄 从头重跑任务"
-        message = "确认忽略已有断点，从头重新执行该恢复任务吗？"
+        title = "🔄 按原范围重跑任务"
+        message = "确认忽略已有断点，从原范围起点重新执行该恢复任务吗？"
         warning = "可能会产生重复克隆。"
     elif action == "delete":
         title = "🗑 删除恢复任务"
@@ -533,6 +535,7 @@ def queue_confirm_text(action: str, item: dict) -> str:
         ("任务编号", html_code(f"#{item_id}")),
         ("任务组", html_text(item.get("source_title") or f"任务组 #{item.get('source_group_id')}")),
         ("话题", html_text(item.get("topic_title") or f"话题 #{item.get('topic_id')}")),
+        ("消息范围", html_text(recovery_range_text(item))),
         ("操作说明", html_text(message)),
     ]
     if warning:

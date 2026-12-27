@@ -6,6 +6,10 @@ from typing import Any
 import aiosqlite
 
 
+class RecoveryConflictError(RuntimeError):
+    """恢复任务状态冲突（可用于路由返回 409）。"""
+
+
 class Database:
     def __init__(self, db_path: str):
         self.db_path = Path(db_path)
@@ -94,6 +98,9 @@ class Database:
                     status TEXT NOT NULL,
                     retry_count INTEGER NOT NULL DEFAULT 0,
                     last_cloned_message_id INTEGER NOT NULL DEFAULT 0,
+                    range_mode TEXT NOT NULL DEFAULT 'auto',
+                    range_start INTEGER NOT NULL DEFAULT 0,
+                    range_end INTEGER,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -111,6 +118,24 @@ class Database:
                 "recovery_queue",
                 "last_cloned_message_id",
                 "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_mode",
+                "TEXT NOT NULL DEFAULT 'auto'",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_start",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "range_end",
+                "INTEGER",
             )
             # 清理历史重复活跃任务，避免后续唯一索引创建失败。
             await conn.execute(
@@ -213,6 +238,36 @@ class Database:
     async def get_setting(self, key: str) -> str | None:
         row = await self._fetch_one("SELECT value FROM settings WHERE key=?", (key,))
         return row["value"] if row else None
+
+    async def get_settings_map(self, keys: list[str] | tuple[str, ...]) -> dict[str, str]:
+        key_list = [str(key) for key in keys]
+        if not key_list:
+            return {}
+        placeholders = ",".join("?" for _ in key_list)
+        rows = await self._fetch_all(
+            f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+            tuple(key_list),
+        )
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
+    async def set_settings(self, values: dict[str, str]) -> None:
+        if not values:
+            return
+        now = self._now()
+        rows = [(str(key), str(value), now) for key, value in values.items()]
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO settings(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value=excluded.value,
+                        updated_at=excluded.updated_at
+                    """,
+                    rows,
+                )
+                await conn.commit()
 
     async def add_or_update_source_group(
         self,
@@ -834,6 +889,10 @@ class Database:
         topic_id: int,
         old_channel_chat_id: int,
         reason: str,
+        *,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
     ) -> tuple[int, bool]:
         now = self._now()
         async with self._write_lock:
@@ -859,11 +918,22 @@ class Database:
                         """
                         INSERT INTO recovery_queue(
                             source_group_id, topic_id, old_channel_chat_id, reason,
-                            status, retry_count, last_cloned_message_id, created_at, updated_at
+                            status, retry_count, last_cloned_message_id,
+                            range_mode, range_start, range_end, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                        VALUES (?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
                         """,
-                        (source_group_id, topic_id, old_channel_chat_id, reason, now, now),
+                        (
+                            source_group_id,
+                            topic_id,
+                            old_channel_chat_id,
+                            reason,
+                            range_mode,
+                            range_start,
+                            range_end,
+                            now,
+                            now,
+                        ),
                     )
                     queue_id = int(cur.lastrowid)
                     await cur.close()
@@ -908,6 +978,10 @@ class Database:
         topic_id: int,
         channel_chat_id: int,
         reason: str = "手动触发恢复任务",
+        *,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
     ) -> int:
         now = self._now()
         async with self._write_lock:
@@ -933,11 +1007,23 @@ class Database:
                         """
                         INSERT INTO recovery_queue(
                             source_group_id, topic_id, old_channel_chat_id, new_channel_chat_id, reason,
-                            status, retry_count, last_cloned_message_id, created_at, updated_at
+                            status, retry_count, last_cloned_message_id,
+                            range_mode, range_start, range_end, created_at, updated_at
                         )
-                        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?)
+                        VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
                         """,
-                        (source_group_id, topic_id, channel_chat_id, channel_chat_id, reason, now, now),
+                        (
+                            source_group_id,
+                            topic_id,
+                            channel_chat_id,
+                            channel_chat_id,
+                            reason,
+                            range_mode,
+                            range_start,
+                            range_end,
+                            now,
+                            now,
+                        ),
                     )
                     queue_id = int(cur.lastrowid)
                     await cur.close()
@@ -958,6 +1044,124 @@ class Database:
                     await existing_cur.close()
                     if existing:
                         return int(existing["id"])
+                    raise
+
+    async def enqueue_backfill_recovery(
+        self,
+        *,
+        source_group_id: int,
+        topic_id: int,
+        expected_channel_chat_id: int,
+        reason: str,
+        range_mode: str,
+        range_start: int,
+        range_end: int,
+    ) -> dict[str, Any]:
+        """固定范围回补入队：在同一写事务内核对当前绑定与活跃任务。"""
+        now = self._now()
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    binding_cur = await conn.execute(
+                        """
+                        SELECT channel_chat_id, active
+                        FROM topic_bindings
+                        WHERE source_group_id=? AND topic_id=?
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    binding_row = await binding_cur.fetchone()
+                    await binding_cur.close()
+                    if (
+                        not binding_row
+                        or int(binding_row["active"] or 0) != 1
+                        or int(binding_row["channel_chat_id"] or 0)
+                        != int(expected_channel_chat_id)
+                    ):
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "binding_changed",
+                            "queue_id": None,
+                        }
+
+                    existing_cur = await conn.execute(
+                        """
+                        SELECT id FROM recovery_queue
+                        WHERE source_group_id=? AND topic_id=?
+                          AND status IN ('pending','running','stopping','waiting_standby')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    existing = await existing_cur.fetchone()
+                    await existing_cur.close()
+                    if existing:
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "active_task",
+                            "queue_id": int(existing["id"]),
+                        }
+
+                    try:
+                        insert_cur = await conn.execute(
+                            """
+                            INSERT INTO recovery_queue(
+                                source_group_id, topic_id, old_channel_chat_id, new_channel_chat_id, reason,
+                                status, retry_count, last_cloned_message_id,
+                                range_mode, range_start, range_end, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                source_group_id,
+                                topic_id,
+                                int(expected_channel_chat_id),
+                                int(expected_channel_chat_id),
+                                reason,
+                                range_mode,
+                                range_start,
+                                range_end,
+                                now,
+                                now,
+                            ),
+                        )
+                        queue_id = int(insert_cur.lastrowid)
+                        await insert_cur.close()
+                        await conn.commit()
+                        return {
+                            "created": True,
+                            "conflict": "",
+                            "queue_id": queue_id,
+                        }
+                    except aiosqlite.IntegrityError:
+                        existing_cur = await conn.execute(
+                            """
+                            SELECT id FROM recovery_queue
+                            WHERE source_group_id=? AND topic_id=?
+                              AND status IN ('pending','running','stopping','waiting_standby')
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (source_group_id, topic_id),
+                        )
+                        existing = await existing_cur.fetchone()
+                        await existing_cur.close()
+                        await conn.rollback()
+                        if existing:
+                            return {
+                                "created": False,
+                                "conflict": "active_task",
+                                "queue_id": int(existing["id"]),
+                            }
+                        raise
+                except Exception:
+                    await conn.rollback()
                     raise
 
     async def list_recovery_queue(self) -> list[dict[str, Any]]:
@@ -981,6 +1185,61 @@ class Database:
             LIMIT 500
             """
         )
+
+    async def get_active_recovery_task(
+        self,
+        source_group_id: int,
+        topic_id: int,
+    ) -> dict[str, Any] | None:
+        return await self._fetch_one(
+            """
+            SELECT * FROM recovery_queue
+            WHERE source_group_id=? AND topic_id=?
+              AND status IN ('pending','running','stopping','waiting_standby')
+            ORDER BY id DESC
+            LIMIT 1
+            """,
+            (source_group_id, topic_id),
+        )
+
+    async def get_topic_recovery_impact(
+        self,
+        source_group_id: int,
+        topic_id: int,
+    ) -> dict[str, int]:
+        row = await self._fetch_one(
+            """
+            SELECT
+                (SELECT COUNT(1) FROM recovery_queue
+                 WHERE source_group_id=? AND topic_id=?
+                   AND status NOT IN ('running','stopping')) AS queued_tasks,
+                (SELECT COUNT(1) FROM recovery_queue
+                 WHERE source_group_id=? AND topic_id=?
+                   AND status='running') AS running_tasks,
+                (SELECT COUNT(1) FROM recovery_queue
+                 WHERE source_group_id=? AND topic_id=?
+                   AND status='stopping') AS stopping_tasks,
+                (SELECT COUNT(1) FROM banned_channels
+                 WHERE source_group_id=? AND topic_id=?) AS banned_records
+            """,
+            (
+                source_group_id,
+                topic_id,
+                source_group_id,
+                topic_id,
+                source_group_id,
+                topic_id,
+                source_group_id,
+                topic_id,
+            ),
+        )
+        row = row or {}
+        return {
+            "queued_tasks": int(row.get("queued_tasks") or 0),
+            "running_tasks": int(row.get("running_tasks") or 0),
+            "stopping_tasks": int(row.get("stopping_tasks") or 0),
+            "banned_records": int(row.get("banned_records") or 0),
+        }
 
     async def get_recovery_by_id(self, queue_id: int) -> dict[str, Any] | None:
         return await self._fetch_one(
@@ -1025,22 +1284,79 @@ class Database:
                     if status == "done":
                         raise RuntimeError(f"任务 #{queue_id} 已完成，不能继续执行")
 
+                    source_group_id = int(row["source_group_id"])
+                    topic_id = int(row["topic_id"])
+                    range_mode = str(row["range_mode"] or "auto").strip().lower()
+                    raw_range_end = row["range_end"]
+                    try:
+                        range_end = int(raw_range_end) if raw_range_end not in (None, "", 0, "0") else 0
+                    except (TypeError, ValueError):
+                        range_end = 0
+                    if range_mode in {"all", "range", "from_to_latest"} and range_end > 0:
+                        binding_cur = await conn.execute(
+                            """
+                            SELECT channel_chat_id, active
+                            FROM topic_bindings
+                            WHERE source_group_id=? AND topic_id=?
+                            LIMIT 1
+                            """,
+                            (source_group_id, topic_id),
+                        )
+                        binding_row = await binding_cur.fetchone()
+                        await binding_cur.close()
+                        target_channel = int(
+                            row["new_channel_chat_id"]
+                            or row["old_channel_chat_id"]
+                            or 0
+                        )
+                        if (
+                            not binding_row
+                            or int(binding_row["active"] or 0) != 1
+                            or int(binding_row["channel_chat_id"] or 0) != target_channel
+                        ):
+                            raise RecoveryConflictError(
+                                "目标频道绑定已变更，该历史回补任务已失效，请刷新后重新创建"
+                            )
+
+                    other_cur = await conn.execute(
+                        """
+                        SELECT id FROM recovery_queue
+                        WHERE source_group_id=? AND topic_id=?
+                          AND id<>?
+                          AND status IN ('pending','running','stopping','waiting_standby')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id, queue_id),
+                    )
+                    other_row = await other_cur.fetchone()
+                    await other_cur.close()
+                    if other_row:
+                        raise RecoveryConflictError(
+                            f"该话题已有其他恢复任务（#{int(other_row['id'])}），请先继续或删除该任务"
+                        )
+
                     now = self._now()
                     retry_count = 0 if restart else int(row["retry_count"] or 0)
                     last_cloned_message_id = 0 if restart else int(row["last_cloned_message_id"] or 0)
                     action_text = "手动重新执行(从头)" if restart else "手动继续执行(断点)"
-                    update_cur = await conn.execute(
-                        """
-                        UPDATE recovery_queue
-                        SET status='pending',
-                            retry_count=?,
-                            last_cloned_message_id=?,
-                            last_error=?,
-                            updated_at=?
-                        WHERE id=? AND status NOT IN ('running','stopping')
-                        """,
-                        (retry_count, last_cloned_message_id, action_text, now, queue_id),
-                    )
+                    try:
+                        update_cur = await conn.execute(
+                            """
+                            UPDATE recovery_queue
+                            SET status='pending',
+                                retry_count=?,
+                                last_cloned_message_id=?,
+                                last_error=?,
+                                updated_at=?
+                            WHERE id=? AND status NOT IN ('running','stopping')
+                            """,
+                            (retry_count, last_cloned_message_id, action_text, now, queue_id),
+                        )
+                    except aiosqlite.IntegrityError as exc:
+                        raise RecoveryConflictError(
+                            "该话题已有其他活跃恢复任务，请刷新后重试"
+                        ) from exc
                     changed = int(update_cur.rowcount or 0)
                     await update_cur.close()
                     if changed == 0:

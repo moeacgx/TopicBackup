@@ -1773,7 +1773,6 @@ class BotAdminService:
         runtime = await self.clone_settings_service.get_settings()
         await self.clone_settings_service.update_settings(
             md5_mutation_enabled=not runtime.md5_mutation_enabled,
-            download_group_concurrency=runtime.download_group_concurrency,
         )
         await self._send_settings(chat_id, message_id)
 
@@ -1781,7 +1780,6 @@ class BotAdminService:
         runtime = await self.clone_settings_service.get_settings()
         next_value = runtime.download_group_concurrency % 5 + 1
         await self.clone_settings_service.update_settings(
-            md5_mutation_enabled=runtime.md5_mutation_enabled,
             download_group_concurrency=next_value,
         )
         await self._send_settings(chat_id, message_id)

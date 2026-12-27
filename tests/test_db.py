@@ -1,4 +1,6 @@
-﻿import pytest
+import sqlite3
+
+import pytest
 
 from app.db import Database
 
@@ -93,3 +95,45 @@ async def test_banned_and_recovery_list_include_titles(tmp_path):
     assert queue[0]["topic_title"] == "话题名称"
     assert queue[0]["old_channel_title"] == "旧频道名称"
     assert queue[0]["new_channel_title"] == "新频道名称"
+
+
+@pytest.mark.asyncio
+async def test_recovery_queue_range_columns_migration_defaults_to_auto(tmp_path):
+    db_path = tmp_path / "legacy.db"
+    connection = sqlite3.connect(db_path)
+    connection.executescript(
+        """
+        CREATE TABLE recovery_queue (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            source_group_id INTEGER NOT NULL,
+            topic_id INTEGER NOT NULL,
+            old_channel_chat_id INTEGER NOT NULL,
+            new_channel_chat_id INTEGER,
+            reason TEXT,
+            status TEXT NOT NULL,
+            retry_count INTEGER NOT NULL DEFAULT 0,
+            last_cloned_message_id INTEGER NOT NULL DEFAULT 0,
+            last_error TEXT,
+            created_at TEXT NOT NULL,
+            updated_at TEXT NOT NULL
+        );
+        INSERT INTO recovery_queue(
+            source_group_id, topic_id, old_channel_chat_id, reason, status,
+            retry_count, last_cloned_message_id, created_at, updated_at
+        )
+        VALUES (1, 10, -1001, 'legacy', 'pending', 0, 55, '2026-01-01T00:00:00+00:00', '2026-01-01T00:00:00+00:00');
+        """
+    )
+    connection.commit()
+    connection.close()
+
+    db = Database(str(db_path))
+    await db.init()
+
+    rows = await db.list_recovery_queue()
+    assert len(rows) == 1
+    row = rows[0]
+    assert row["range_mode"] == "auto"
+    assert row["range_start"] == 0
+    assert row["range_end"] is None
+    assert row["last_cloned_message_id"] == 55
