@@ -1501,19 +1501,27 @@ function renderLoginDialog() {
   setModal({ title: "扫码登录", body, footer });
 }
 
+function md5OverrideMode(group) {
+  const override = group ? group.md5_mutation_override : null;
+  if (override === null || override === undefined || override === "" || override === "inherit") {
+    return "inherit";
+  }
+  if (override === true || override === 1 || override === "1" || override === "on") {
+    return "on";
+  }
+  if (override === false || override === 0 || override === "0" || override === "off") {
+    return "off";
+  }
+  return "inherit";
+}
+
 function openGroupOptions(groupId) {
   const group = findGroup(groupId);
   if (!group) {
     return;
   }
   state.groupModalId = groupId;
-  const override = group.md5_mutation_override;
-  let current = "inherit";
-  if (override === true || Number(override) === 1) {
-    current = "on";
-  } else if (override === false || Number(override) === 0) {
-    current = "off";
-  }
+  const current = md5OverrideMode(group);
   const enabled = Number(group.enabled) === 1;
   const globalMd5 = !!(state.perf.saved && state.perf.saved.md5);
   const body = `
@@ -1603,6 +1611,8 @@ function openWizard() {
     step: 0,
     groupId: null,
     sourceRef: "",
+    sourceChatId: null,
+    existingGroupId: null,
     sourceTitle: "",
     topics: [],
     selectedTopicId: null,
@@ -1935,14 +1945,7 @@ async function handleGroupMd5Change(select) {
   }
   const group = findGroup(groupId);
   const previous = select.value;
-  let oldMode = "inherit";
-  if (group) {
-    if (group.md5_mutation_override === true || Number(group.md5_mutation_override) === 1) {
-      oldMode = "on";
-    } else if (group.md5_mutation_override === false || Number(group.md5_mutation_override) === 0) {
-      oldMode = "off";
-    }
-  }
+  const oldMode = md5OverrideMode(group);
   select.disabled = true;
   try {
     await api(`/api/source-groups/${encodeURIComponent(groupId)}/md5-override`, {
@@ -1997,8 +2000,13 @@ async function saveTopic(button) {
   if (!tm) {
     return;
   }
+  if (tm.saving) {
+    return;
+  }
+  tm.saving = true;
   const channelRef = String(tm.channelValue || "").trim();
   if (!channelRef) {
+    tm.saving = false;
     setModalError("请填写目标频道");
     const input = document.querySelector('#modal [data-input="topic-channel"]');
     if (input) {
@@ -2006,7 +2014,52 @@ async function saveTopic(button) {
     }
     return;
   }
-  const hadBinding = !!getBinding(tm.groupId, tm.topicId);
+  const currentBinding = getBinding(tm.groupId, tm.topicId);
+  const hadBinding = !!currentBinding;
+  const existingRef = currentBinding ? String(currentBinding.channel_chat_id) : "";
+  if (hadBinding && channelRef === existingRef) {
+    tm.saving = false;
+    state.topicModal = null;
+    closeModal();
+    toast("话题设置未变更", "info");
+    return;
+  }
+  if (hadBinding) {
+    let queueItems = state.queue || [];
+    try {
+      const latestQueue = await api("/api/queue/recovery");
+      if (Array.isArray(latestQueue)) {
+        queueItems = latestQueue;
+        state.queue = latestQueue;
+      }
+    } catch (error) {
+      // 读取失败时退回缓存队列继续提示与后端最终校验。
+    }
+    const activeTasks = queueItems.filter(
+      (item) =>
+        Number(item.source_group_id) === Number(tm.groupId) &&
+        Number(item.topic_id) === Number(tm.topicId) &&
+        ACTIVE_QUEUE_STATUSES.has(String(item.status || ""))
+    );
+    if (activeTasks.length > 0) {
+      const confirmed = await askConfirm({
+        title: "更换目标频道？",
+        message: `该话题当前有 ${activeTasks.length} 个恢复任务，更换目标频道会清理待执行任务并停止运行中任务。`,
+        details: [
+          "更换目标后旧恢复任务的封禁记录与断点会被清理或停止。",
+          "如只需保存头像或启用状态，请不要修改目标频道。",
+        ],
+        confirmText: "确认更换",
+        cancelText: "取消",
+        tone: "danger",
+      });
+      if (!confirmed) {
+        tm.saving = false;
+        renderTopicModal();
+        return;
+      }
+    }
+  }
   setBusy(button, true, "保存中...");
   setModalError("");
   try {
@@ -2018,13 +2071,13 @@ async function saveTopic(button) {
         channel_ref: channelRef,
       }),
     });
-    const topic = findTopic(tm.groupId, tm.topicId);
-    if (topic && Number(topic.enabled) !== 1) {
+    if (!hadBinding) {
       await api(
         `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/enabled`,
         { method: "POST", body: JSON.stringify({ enabled: true }) }
       );
     }
+    tm.saving = false;
     state.topicModal = null;
     closeModal();
     await reloadAndRender();
@@ -2041,6 +2094,7 @@ async function saveTopic(button) {
       "success"
     );
   } catch (error) {
+    tm.saving = false;
     showError(error, "保存话题失败");
     setBusy(button, false);
     setModalError(errorMessage(error));
@@ -2349,23 +2403,22 @@ async function wizardAdvance(button) {
     setBusy(button, true, "同步中...");
     setModalError("");
     try {
-      const group = await api("/api/source-groups", {
+      const preview = await api("/api/source-groups/preview", {
         method: "POST",
         body: JSON.stringify({ chat_ref: sourceRef }),
       });
-      const synced = await api(
-        `/api/source-groups/${encodeURIComponent(group.id)}/sync-topics`,
-        { method: "POST" }
-      );
-      wizard.groupId = group.id;
-      wizard.sourceTitle = String(group.title || sourceRef);
-      wizard.topics = Array.isArray(synced.topics) ? synced.topics : [];
+      wizard.sourceRef = sourceRef;
+      wizard.sourceChatId = preview.chat_id ?? null;
+      wizard.existingGroupId = preview.existing_group_id ?? null;
+      wizard.groupId = null;
+      wizard.sourceTitle = String(preview.title || sourceRef);
+      wizard.topics = Array.isArray(preview.topics) ? preview.topics : [];
       wizard.selectedTopicId = null;
       wizard.selectedTopicTitle = "";
       wizard.step = 1;
       renderWizardDialog();
     } catch (error) {
-      showError(error, "添加任务组失败");
+      showError(error, "预览来源群失败");
       setModalError(errorMessage(error));
       setBusy(button, false);
     }
@@ -2388,6 +2441,15 @@ async function wizardAdvance(button) {
   setBusy(button, true, "绑定中...");
   setModalError("");
   try {
+    const group = await api("/api/source-groups", {
+      method: "POST",
+      body: JSON.stringify({ chat_ref: wizard.sourceRef }),
+    });
+    wizard.groupId = group.id;
+    await api(
+      `/api/source-groups/${encodeURIComponent(group.id)}/sync-topics`,
+      { method: "POST" }
+    );
     await api("/api/bindings", {
       method: "POST",
       body: JSON.stringify({

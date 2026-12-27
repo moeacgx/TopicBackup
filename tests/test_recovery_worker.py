@@ -105,6 +105,7 @@ async def test_recovery_worker_calls_clone_service_and_updates_checkpoint():
     assert clone_service.calls[0]["source_chat_id"] == -100200
     assert clone_service.calls[0]["topic_id"] == 99
     assert clone_service.calls[0]["target_channel"] == -100400
+    assert clone_service.calls[0]["checkpoint_every_unit"] is False
     assert db.progress_updates == [(41, 321)]
     assert db.done_calls[0]["last_cloned_message_id"] == 321
     assert db.deleted_queue_ids == [41]
@@ -146,8 +147,10 @@ async def test_recovery_worker_passes_fixed_range_to_clone_service():
     call = clone_service.calls[0]
     assert call["start_message_id"] == 1199
     assert call["end_message_id"] == 1500
+    assert call["checkpoint_every_unit"] is True
     assert any("消息范围" in message for message in telegram.notifications)
     assert any("#1200 至 #1500" in message for message in telegram.notifications)
+    assert all("断点续传自" not in message for message in telegram.notifications)
 
 
 @pytest.mark.asyncio
@@ -164,3 +167,5 @@ async def test_recovery_worker_continue_keeps_checkpoint_after_range_start():
     call = clone_service.calls[0]
     assert call["start_message_id"] == 1300
     assert call["end_message_id"] == 1500
+    assert call["checkpoint_every_unit"] is True
+    assert any("断点续传自" in message for message in telegram.notifications)

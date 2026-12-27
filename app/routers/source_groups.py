@@ -14,6 +14,10 @@ class AddSourceGroupRequest(BaseModel):
     chat_ref: str
 
 
+class PreviewSourceGroupRequest(BaseModel):
+    chat_ref: str
+
+
 class EnableRequest(BaseModel):
     enabled: bool
 
@@ -33,6 +37,16 @@ async def add_source_group(payload: AddSourceGroupRequest, request: Request):
     state = get_state(request)
     try:
         return await state.topic_service.add_source_group(payload.chat_ref)
+    except Exception as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+
+@router.post("/preview")
+async def preview_source_group(payload: PreviewSourceGroupRequest, request: Request):
+    state = get_state(request)
+    try:
+        preview = await state.topic_service.preview_source_group(payload.chat_ref)
+        return {"ok": True, **preview}
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

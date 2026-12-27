@@ -108,7 +108,7 @@ class TopicService:
                 queue.insert(0, batch[:mid])
         return result
 
-    async def add_source_group(self, chat_ref: str | int) -> dict[str, Any]:
+    async def _resolve_source_group_entity(self, chat_ref: str | int) -> tuple[int, str, str]:
         entity = await self.telegram.resolve_chat(chat_ref, prefer_user=True)
         if not isinstance(entity, Channel) or not getattr(entity, "megagroup", False):
             raise ValueError("仅支持超级群组")
@@ -116,6 +116,10 @@ class TopicService:
         chat_id = int(get_peer_id(entity))
         title = entity.title or str(chat_id)
         username = extract_public_username(entity)
+        return chat_id, title, username
+
+    async def add_source_group(self, chat_ref: str | int) -> dict[str, Any]:
+        chat_id, title, username = await self._resolve_source_group_entity(chat_ref)
         return await self.db.add_or_update_source_group(
             chat_id=chat_id,
             title=title,
@@ -123,19 +127,11 @@ class TopicService:
             username_checked=True,
         )
 
-    async def sync_topics(self, source_group_id: int) -> list[dict[str, Any]]:
-        source_group = await self.db.get_source_group_by_id(source_group_id)
-        if not source_group:
-            raise ValueError("任务组不存在")
-
-        source_chat_id = int(source_group["chat_id"])
-        try:
-            source_entity = await self.telegram.resolve_chat(source_chat_id, prefer_user=True)
-            source_username = extract_public_username(source_entity)
-            await self.db.set_source_group_username(source_group_id, source_username or None)
-            source_group["username"] = source_username or None
-        except Exception:
-            pass
+    async def _fetch_forum_topic_map(
+        self,
+        source_chat_id: int,
+        existing_topic_ids: list[int] | None = None,
+    ) -> dict[int, dict[str, Any]]:
         client = self.telegram.user_client
 
         topic_map: dict[int, dict[str, Any]] = {}
@@ -200,15 +196,13 @@ class TopicService:
                 offset_id = next_offset_id
         except Exception as exc:
             self.logger.warning(
-                "论坛话题分页拉取失败，降级到按 topic_id 回查: source_group_id=%s chat_id=%s err=%s",
-                source_group_id,
+                "论坛话题分页拉取失败，降级到按 topic_id 回查: chat_id=%s err=%s",
                 source_chat_id,
                 exc,
             )
 
-        # 兜底：对数据库已有 topic_id 逐批回查，确保改名后的标题一定能刷新。
-        existing_topics = await self.db.list_topics(source_group_id)
-        existing_ids = sorted({int(row["topic_id"]) for row in existing_topics})
+        # 兜底：对已知 topic_id 逐批回查，确保改名后的标题一定能刷新。
+        existing_ids = sorted({int(topic_id) for topic_id in (existing_topic_ids or [])})
         if get_topics_by_id_cls is not None:
             for idx in range(0, len(existing_ids), 100):
                 topic_ids = existing_ids[idx : idx + 100]
@@ -225,6 +219,42 @@ class TopicService:
                     topic_title = str(getattr(topic, "title", "") or topic_id)
                     topic_map[topic_id] = {"topic_id": topic_id, "title": topic_title}
 
+        return topic_map
+
+    async def preview_source_group(self, chat_ref: str) -> dict[str, Any]:
+        """只读解析来源群与话题清单，不写入任务组或话题表。"""
+        chat_id, title, username = await self._resolve_source_group_entity(chat_ref)
+        existing_group = await self.db.get_source_group_by_chat_id(chat_id)
+        existing_ids: list[int] = []
+        if existing_group:
+            existing_topics = await self.db.list_topics(int(existing_group["id"]))
+            existing_ids = [int(row["topic_id"]) for row in existing_topics]
+        topic_map = await self._fetch_forum_topic_map(chat_id, existing_ids)
+        topics = [topic_map[key] for key in sorted(topic_map)]
+        return {
+            "chat_id": chat_id,
+            "title": title,
+            "username": username or None,
+            "existing_group_id": int(existing_group["id"]) if existing_group else None,
+            "topics": topics,
+        }
+
+    async def sync_topics(self, source_group_id: int) -> list[dict[str, Any]]:
+        source_group = await self.db.get_source_group_by_id(source_group_id)
+        if not source_group:
+            raise ValueError("任务组不存在")
+
+        source_chat_id = int(source_group["chat_id"])
+        try:
+            source_entity = await self.telegram.resolve_chat(source_chat_id, prefer_user=True)
+            source_username = extract_public_username(source_entity)
+            await self.db.set_source_group_username(source_group_id, source_username or None)
+            source_group["username"] = source_username or None
+        except Exception:
+            pass
+        existing_topics = await self.db.list_topics(source_group_id)
+        existing_ids = [int(row["topic_id"]) for row in existing_topics]
+        topic_map = await self._fetch_forum_topic_map(source_chat_id, existing_ids)
         await self.db.upsert_topics(source_group_id, list(topic_map.values()))
         return await self.db.list_topics(source_group_id)
 

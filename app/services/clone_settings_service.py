@@ -1,8 +1,14 @@
+import asyncio
+import inspect
+import logging
 import os
+from collections.abc import Awaitable, Callable
 from dataclasses import asdict, dataclass, replace
 from typing import Any
 
 from app.db import Database
+
+logger = logging.getLogger(__name__)
 
 
 @dataclass(frozen=True, slots=True)
@@ -59,9 +65,38 @@ class CloneSettingsService:
         "md5_mutation",
         "upload_connections",
     )
+    SNAPSHOT_KEYS = (
+        KEY_MD5_MUTATION_ENABLED,
+        KEY_DOWNLOAD_GROUP_CONCURRENCY,
+        KEY_REALTIME_RETRANSFER_CONCURRENCY,
+        KEY_MD5_MUTATION_CONCURRENCY,
+        KEY_UPLOAD_CONNECTIONS,
+        KEY_TEMP_CLEANUP_HOURS,
+        KEY_PERFORMANCE_PROFILE,
+    )
 
     def __init__(self, db: Database):
         self.db = db
+        self._update_lock = asyncio.Lock()
+        self._update_listeners: list[
+            Callable[[CloneRuntimeSettings], Any | Awaitable[Any]]
+        ] = []
+
+    def add_update_listener(
+        self,
+        callback: Callable[[CloneRuntimeSettings], Any | Awaitable[Any]],
+    ) -> None:
+        if callback not in self._update_listeners:
+            self._update_listeners.append(callback)
+
+    async def _notify_update_listeners(self, runtime: CloneRuntimeSettings) -> None:
+        for listener in list(self._update_listeners):
+            try:
+                result = listener(runtime)
+                if inspect.isawaitable(result):
+                    await result
+            except Exception:
+                logger.exception("性能设置更新回调失败")
 
     @classmethod
     def _parse_bool(cls, value: str | None, default: bool) -> bool:
@@ -218,21 +253,58 @@ class CloneSettingsService:
             cls.validate_upload_connections(values["upload_connections"]),
         )
 
-    async def get_settings(self) -> CloneRuntimeSettings:
-        md5_value = await self.db.get_setting(self.KEY_MD5_MUTATION_ENABLED)
-        concurrency_value = await self.db.get_setting(self.KEY_DOWNLOAD_GROUP_CONCURRENCY)
-        realtime_value = await self.db.get_setting(self.KEY_REALTIME_RETRANSFER_CONCURRENCY)
-        md5_concurrency_value = await self.db.get_setting(self.KEY_MD5_MUTATION_CONCURRENCY)
-        upload_value = await self.db.get_setting(self.KEY_UPLOAD_CONNECTIONS)
-        cleanup_value = await self.db.get_setting(self.KEY_TEMP_CLEANUP_HOURS)
+    async def _read_raw_settings(self) -> dict[str, str | None]:
+        loader = getattr(self.db, "get_settings_map", None)
+        if callable(loader):
+            raw = await loader(self.SNAPSHOT_KEYS)
+            return {key: raw.get(key) for key in self.SNAPSHOT_KEYS}
+        raw: dict[str, str | None] = {}
+        for key in self.SNAPSHOT_KEYS:
+            raw[key] = await self.db.get_setting(key)
+        return raw
+
+    async def _write_raw_settings(self, values: dict[str, str]) -> None:
+        if not values:
+            return
+        writer = getattr(self.db, "set_settings", None)
+        if callable(writer):
+            await writer(values)
+            return
+        for key, value in values.items():
+            await self.db.set_setting(key, value)
+
+    def _parse_runtime_snapshot(self, raw: dict[str, str | None]) -> CloneRuntimeSettings:
         return CloneRuntimeSettings(
-            md5_mutation_enabled=self._parse_bool(md5_value, self.DEFAULT_MD5_MUTATION_ENABLED),
-            download_group_concurrency=self._parse_download_group_concurrency(concurrency_value),
-            realtime_retransfer_concurrency=self._parse_realtime_retransfer_concurrency(realtime_value),
-            md5_mutation_concurrency=self._parse_md5_mutation_concurrency(md5_concurrency_value),
-            upload_connections=self._parse_upload_connections(upload_value),
-            temp_cleanup_hours=self._parse_temp_cleanup_hours(cleanup_value),
+            md5_mutation_enabled=self._parse_bool(
+                raw.get(self.KEY_MD5_MUTATION_ENABLED),
+                self.DEFAULT_MD5_MUTATION_ENABLED,
+            ),
+            download_group_concurrency=self._parse_download_group_concurrency(
+                raw.get(self.KEY_DOWNLOAD_GROUP_CONCURRENCY)
+            ),
+            realtime_retransfer_concurrency=self._parse_realtime_retransfer_concurrency(
+                raw.get(self.KEY_REALTIME_RETRANSFER_CONCURRENCY)
+            ),
+            md5_mutation_concurrency=self._parse_md5_mutation_concurrency(
+                raw.get(self.KEY_MD5_MUTATION_CONCURRENCY)
+            ),
+            upload_connections=self._parse_upload_connections(
+                raw.get(self.KEY_UPLOAD_CONNECTIONS)
+            ),
+            temp_cleanup_hours=self._parse_temp_cleanup_hours(
+                raw.get(self.KEY_TEMP_CLEANUP_HOURS)
+            ),
         )
+
+    async def _get_snapshot(self) -> tuple[CloneRuntimeSettings, str]:
+        raw = await self._read_raw_settings()
+        runtime = self._parse_runtime_snapshot(raw)
+        profile = self._normalize_profile_key(raw.get(self.KEY_PERFORMANCE_PROFILE))
+        return runtime, profile
+
+    async def get_settings(self) -> CloneRuntimeSettings:
+        runtime, _ = await self._get_snapshot()
+        return runtime
 
     async def get_effective_settings(self, source_group_id: int | None = None) -> CloneRuntimeSettings:
         base = await self.get_settings()
@@ -246,84 +318,59 @@ class CloneSettingsService:
     async def update_settings(
         self,
         *,
-        md5_mutation_enabled: bool,
-        download_group_concurrency: int,
+        md5_mutation_enabled: bool | None = None,
+        download_group_concurrency: int | None = None,
         realtime_retransfer_concurrency: int | None = None,
         md5_mutation_concurrency: int | None = None,
         upload_connections: int | None = None,
         temp_cleanup_hours: int | None = None,
         performance_profile: str | None = None,
     ) -> CloneRuntimeSettings:
-        validated_concurrency = self.validate_download_group_concurrency(download_group_concurrency)
-        current = await self.get_settings()
-        validated_realtime = (
-            self.validate_realtime_retransfer_concurrency(realtime_retransfer_concurrency)
-            if realtime_retransfer_concurrency is not None
-            else current.realtime_retransfer_concurrency
-        )
-        validated_md5_concurrency = (
-            self.validate_md5_mutation_concurrency(md5_mutation_concurrency)
-            if md5_mutation_concurrency is not None
-            else current.md5_mutation_concurrency
-        )
-        validated_upload = (
-            self.validate_upload_connections(upload_connections)
-            if upload_connections is not None
-            else current.upload_connections
-        )
-        validated_cleanup = (
-            self.validate_temp_cleanup_hours(temp_cleanup_hours)
-            if temp_cleanup_hours is not None
-            else current.temp_cleanup_hours
-        )
+        updates: dict[str, str] = {}
+        if md5_mutation_enabled is not None:
+            if not isinstance(md5_mutation_enabled, bool):
+                raise ValueError("MD5 开关必须是布尔值")
+            updates[self.KEY_MD5_MUTATION_ENABLED] = (
+                "1" if md5_mutation_enabled else "0"
+            )
+        if download_group_concurrency is not None:
+            updates[self.KEY_DOWNLOAD_GROUP_CONCURRENCY] = str(
+                self.validate_download_group_concurrency(download_group_concurrency)
+            )
+        if realtime_retransfer_concurrency is not None:
+            updates[self.KEY_REALTIME_RETRANSFER_CONCURRENCY] = str(
+                self.validate_realtime_retransfer_concurrency(
+                    realtime_retransfer_concurrency
+                )
+            )
+        if md5_mutation_concurrency is not None:
+            updates[self.KEY_MD5_MUTATION_CONCURRENCY] = str(
+                self.validate_md5_mutation_concurrency(md5_mutation_concurrency)
+            )
+        if upload_connections is not None:
+            updates[self.KEY_UPLOAD_CONNECTIONS] = str(
+                self.validate_upload_connections(upload_connections)
+            )
+        if temp_cleanup_hours is not None:
+            updates[self.KEY_TEMP_CLEANUP_HOURS] = str(
+                self.validate_temp_cleanup_hours(temp_cleanup_hours)
+            )
         if performance_profile is not None:
             profile_key = str(performance_profile).strip().lower()
             if profile_key not in self.PERFORMANCE_PROFILES:
                 raise ValueError("性能档位无效，仅支持 saving/balanced/high/full")
-        else:
-            profile_key = self._normalize_profile_key(
-                await self.db.get_setting(self.KEY_PERFORMANCE_PROFILE)
-            )
+            updates[self.KEY_PERFORMANCE_PROFILE] = profile_key
 
-        await self.db.set_setting(
-            self.KEY_MD5_MUTATION_ENABLED,
-            "1" if bool(md5_mutation_enabled) else "0",
-        )
-        await self.db.set_setting(
-            self.KEY_DOWNLOAD_GROUP_CONCURRENCY,
-            str(validated_concurrency),
-        )
-        await self.db.set_setting(
-            self.KEY_REALTIME_RETRANSFER_CONCURRENCY,
-            str(validated_realtime),
-        )
-        await self.db.set_setting(
-            self.KEY_MD5_MUTATION_CONCURRENCY,
-            str(validated_md5_concurrency),
-        )
-        await self.db.set_setting(
-            self.KEY_UPLOAD_CONNECTIONS,
-            str(validated_upload),
-        )
-        await self.db.set_setting(
-            self.KEY_TEMP_CLEANUP_HOURS,
-            str(validated_cleanup),
-        )
-        await self.db.set_setting(self.KEY_PERFORMANCE_PROFILE, profile_key)
-        return CloneRuntimeSettings(
-            md5_mutation_enabled=bool(md5_mutation_enabled),
-            download_group_concurrency=validated_concurrency,
-            realtime_retransfer_concurrency=validated_realtime,
-            md5_mutation_concurrency=validated_md5_concurrency,
-            upload_connections=validated_upload,
-            temp_cleanup_hours=validated_cleanup,
-        )
+        async with self._update_lock:
+            if updates:
+                await self._write_raw_settings(updates)
+            runtime, _ = await self._get_snapshot()
+            if updates:
+                await self._notify_update_listeners(runtime)
+            return runtime
 
     async def get_performance_config(self) -> dict[str, Any]:
-        runtime = await self.get_settings()
-        base_profile = self._normalize_profile_key(
-            await self.db.get_setting(self.KEY_PERFORMANCE_PROFILE)
-        )
+        runtime, base_profile = await self._get_snapshot()
         values = (
             runtime.download_group_concurrency,
             runtime.realtime_retransfer_concurrency,

@@ -78,17 +78,35 @@ async def bind_topic(payload: BindRequest, request: Request):
         username=channel_username or None,
         username_checked=True,
     )
+    existing_binding = await state.db.get_binding(payload.source_group_id, payload.topic_id)
+    same_target = bool(
+        existing_binding
+        and int(existing_binding.get("channel_chat_id") or 0) == int(channel_chat_id)
+    )
     binding = await state.db.upsert_binding(
         source_group_id=payload.source_group_id,
         topic_id=payload.topic_id,
         channel_chat_id=channel_chat_id,
     )
 
-    cleanup = await state.db.resolve_topic_recovery_state(
-        source_group_id=payload.source_group_id,
-        topic_id=payload.topic_id,
-    )
-    return {"ok": True, "binding": binding, "cleanup": cleanup}
+    if same_target:
+        cleanup = {
+            "banned_deleted": 0,
+            "queue_deleted": 0,
+            "running_marked_stopping": 0,
+        }
+    else:
+        cleanup = await state.db.resolve_topic_recovery_state(
+            source_group_id=payload.source_group_id,
+            topic_id=payload.topic_id,
+        )
+    return {
+        "ok": True,
+        "binding": binding,
+        "cleanup": cleanup,
+        "same_target": same_target,
+        "channel_changed": not same_target,
+    }
 
 
 @router.post("/{source_group_id}/{topic_id}/active")

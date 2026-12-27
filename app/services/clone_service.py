@@ -9,7 +9,7 @@ import tempfile
 import time
 from collections import OrderedDict, deque
 from collections.abc import Awaitable, Callable
-from contextlib import asynccontextmanager
+from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -45,7 +45,7 @@ MAX_TRACKED_ALBUM_GROUPS = 256
 
 
 class DynamicConcurrencyLimiter:
-    """运行时可调并发的异步限流器；正在执行的任务不受影响。"""
+    """运行时可调并发的异步限流器；已运行任务自然结束，等待者按共享上限被唤醒。"""
 
     def __init__(self, initial_limit: int):
         self._limit = max(1, int(initial_limit))
@@ -60,14 +60,17 @@ class DynamicConcurrencyLimiter:
             self._condition_loop = loop
         return self._condition
 
-    async def acquire(self, limit: int | None = None) -> None:
+    async def set_limit(self, limit: int) -> None:
+        condition = self._get_condition()
+        desired = max(1, int(limit))
+        async with condition:
+            if desired != self._limit:
+                self._limit = desired
+                condition.notify_all()
+
+    async def acquire(self) -> None:
         condition = self._get_condition()
         async with condition:
-            if limit is not None:
-                desired = max(1, int(limit))
-                if desired != self._limit:
-                    self._limit = desired
-                    condition.notify_all()
             await condition.wait_for(lambda: self._active < self._limit)
             self._active += 1
 
@@ -78,8 +81,8 @@ class DynamicConcurrencyLimiter:
             condition.notify_all()
 
     @asynccontextmanager
-    async def slot(self, limit: int | None = None):
-        await self.acquire(limit)
+    async def slot(self):
+        await self.acquire()
         try:
             yield
         finally:
@@ -147,7 +150,26 @@ class CloneService:
         self.download_temp_dir = str(download_temp_dir or "").strip() or None
         self._mutation_limiter = DynamicConcurrencyLimiter(MAX_CONCURRENT_MUTATIONS)
         self._transfer_limiter = DynamicConcurrencyLimiter(MAX_CONCURRENT_DOWNLOAD_TRANSFERS)
+        self._history_download_limit = CloneSettingsService.DEFAULT_DOWNLOAD_GROUP_CONCURRENCY
+        self._history_limit_event = asyncio.Event()
+        self._runtime_limits_initialized = False
+        add_listener = getattr(self.settings_service, "add_update_listener", None)
+        if callable(add_listener):
+            add_listener(self.apply_runtime_settings)
         self._last_temp_cleanup_at: float | None = None
+
+    async def apply_runtime_settings(self, runtime: CloneRuntimeSettings) -> None:
+        self._runtime_limits_initialized = True
+        history_limit = max(1, int(runtime.download_group_concurrency))
+        if history_limit != self._history_download_limit:
+            self._history_download_limit = history_limit
+            self._history_limit_event.set()
+        await self._mutation_limiter.set_limit(runtime.md5_mutation_concurrency)
+        await self._transfer_limiter.set_limit(runtime.realtime_retransfer_concurrency)
+
+    async def refresh_runtime_limits(self) -> None:
+        runtime = await self.settings_service.get_settings()
+        await self.apply_runtime_settings(runtime)
 
     def _create_temp_dir(self) -> CloneTempDir:
         base_dir = self.download_temp_dir
@@ -285,7 +307,10 @@ class CloneService:
         return bool(text and str(text).strip())
 
     async def _load_runtime_settings(self, source_group_id: int | None = None) -> CloneRuntimeSettings:
-        return await self.settings_service.get_effective_settings(source_group_id)
+        runtime = await self.settings_service.get_effective_settings(source_group_id)
+        if not self._runtime_limits_initialized:
+            await self.apply_runtime_settings(runtime)
+        return runtime
 
     async def _forward_ids_no_reference(
         self,
@@ -637,59 +662,61 @@ class CloneService:
         }
         if upper_bound_id is not None:
             iter_kwargs["max_id"] = upper_bound_id + 1
-        async for message in self.telegram.user_client.iter_messages(
+        messages_iter = self.telegram.user_client.iter_messages(
             source_chat_id,
             **iter_kwargs,
-        ):
-            current_message_id = int(getattr(message, "id", 0) or 0)
-            if current_message_id <= int(effective_start_message_id):
-                continue
-            if upper_bound_id is not None and current_message_id > upper_bound_id:
-                break
-            if not self.in_topic(message, topic_id):
-                continue
-
-            runtime_settings = await self._load_runtime_settings(source_group_id)
-            grouped_id = getattr(message, "grouped_id", None)
-            if grouped_id:
-                grouped_id = int(grouped_id)
-                if grouped_id in recent_groups:
+        )
+        async with aclosing(messages_iter) as iterator:
+            async for message in iterator:
+                current_message_id = int(getattr(message, "id", 0) or 0)
+                if current_message_id <= int(effective_start_message_id):
                     continue
-                recent_groups[grouped_id] = None
-                if len(recent_groups) > MAX_TRACKED_ALBUM_GROUPS:
-                    recent_groups.popitem(last=False)
+                if upper_bound_id is not None and current_message_id > upper_bound_id:
+                    break
+                if not self.in_topic(message, topic_id):
+                    continue
 
-                group_messages = await self._collect_media_group_messages(
-                    source_chat_id=source_chat_id,
-                    topic_id=topic_id,
-                    reference_message=message,
-                    lower_bound_id=lower_bound_id,
-                    upper_bound_id=upper_bound_id,
-                )
-                if not group_messages:
-                    raise RuntimeError(
-                        f"相册消息收集失败: source={source_chat_id} topic={topic_id} grouped_id={grouped_id} ref_msg_id={current_message_id}"
+                runtime_settings = await self._load_runtime_settings(source_group_id)
+                grouped_id = getattr(message, "grouped_id", None)
+                if grouped_id:
+                    grouped_id = int(grouped_id)
+                    if grouped_id in recent_groups:
+                        continue
+                    recent_groups[grouped_id] = None
+                    if len(recent_groups) > MAX_TRACKED_ALBUM_GROUPS:
+                        recent_groups.popitem(last=False)
+
+                    group_messages = await self._collect_media_group_messages(
+                        source_chat_id=source_chat_id,
+                        topic_id=topic_id,
+                        reference_message=message,
+                        lower_bound_id=lower_bound_id,
+                        upper_bound_id=upper_bound_id,
                     )
+                    if not group_messages:
+                        raise RuntimeError(
+                            f"相册消息收集失败: source={source_chat_id} topic={topic_id} grouped_id={grouped_id} ref_msg_id={current_message_id}"
+                        )
 
-                cloneable_messages = [m for m in group_messages if self.is_cloneable(m)]
-                yield HistoryCloneUnit(
-                    messages=cloneable_messages,
-                    checkpoint_message_id=max(int(m.id) for m in group_messages),
-                    total_count=len(group_messages),
-                    skipped_count=len(group_messages) - len(cloneable_messages),
-                    runtime_settings=runtime_settings,
-                    needs_prefetch_download=runtime_settings.md5_mutation_enabled and any(getattr(m, "media", None) for m in cloneable_messages),
-                )
-            else:
-                cloneable_messages = [message] if self.is_cloneable(message) else []
-                yield HistoryCloneUnit(
-                    messages=cloneable_messages,
-                    checkpoint_message_id=current_message_id,
-                    total_count=1,
-                    skipped_count=0 if cloneable_messages else 1,
-                    runtime_settings=runtime_settings,
-                    needs_prefetch_download=runtime_settings.md5_mutation_enabled and bool(getattr(message, "media", None)),
-                )
+                    cloneable_messages = [m for m in group_messages if self.is_cloneable(m)]
+                    yield HistoryCloneUnit(
+                        messages=cloneable_messages,
+                        checkpoint_message_id=max(int(m.id) for m in group_messages),
+                        total_count=len(group_messages),
+                        skipped_count=len(group_messages) - len(cloneable_messages),
+                        runtime_settings=runtime_settings,
+                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and any(getattr(m, "media", None) for m in cloneable_messages),
+                    )
+                else:
+                    cloneable_messages = [message] if self.is_cloneable(message) else []
+                    yield HistoryCloneUnit(
+                        messages=cloneable_messages,
+                        checkpoint_message_id=current_message_id,
+                        total_count=1,
+                        skipped_count=0 if cloneable_messages else 1,
+                        runtime_settings=runtime_settings,
+                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and bool(getattr(message, "media", None)),
+                    )
 
     async def _prepare_history_unit(self, unit: HistoryCloneUnit) -> HistoryCloneUnit:
         if not unit.needs_prefetch_download or not unit.messages:
@@ -719,9 +746,8 @@ class CloneService:
         file_path: str,
         mime_type: str | None,
         work_dir: str,
-        max_concurrency: int = MAX_CONCURRENT_MUTATIONS,
     ) -> str:
-        async with self._mutation_limiter.slot(max_concurrency):
+        async with self._mutation_limiter.slot():
             loop = asyncio.get_running_loop()
             future = loop.run_in_executor(
                 None,
@@ -775,7 +801,6 @@ class CloneService:
                 file_path,
                 mime_type,
                 str(item_dir),
-                runtime_settings.md5_mutation_concurrency,
             )
             if mutated_path != file_path:
                 try:
@@ -816,7 +841,7 @@ class CloneService:
         runtime_settings: CloneRuntimeSettings,
         on_error: Callable[[Exception], None] | None = None,
     ) -> bool:
-        async with self._transfer_limiter.slot(runtime_settings.realtime_retransfer_concurrency):
+        async with self._transfer_limiter.slot():
             temp_dir_obj = self._create_temp_dir()
             try:
                 prepared_items: list[PreparedMediaItem] = []
@@ -984,6 +1009,7 @@ class CloneService:
         progress_hook: Callable[[int], Awaitable[None]] | None = None,
         should_stop: Callable[[], Awaitable[bool]] | None = None,
         source_group_id: int | None = None,
+        checkpoint_every_unit: bool = False,
     ) -> dict[str, Any]:
         total = 0
         cloned = 0
@@ -998,6 +1024,7 @@ class CloneService:
         checkpoint_message_id = effective_start_message_id
         pending_checkpoint_count = 0
         processed_units = 0
+        last_persisted_checkpoint_message_id: int | None = None
         pending_units: deque[HistoryCloneUnit] = deque()
         pending_tasks: deque[asyncio.Task[HistoryCloneUnit]] = deque()
 
@@ -1031,7 +1058,7 @@ class CloneService:
             }
 
         async def finish_prepared_unit(prepared_unit: HistoryCloneUnit) -> None:
-            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units
+            nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units, last_persisted_checkpoint_message_id
             total += prepared_unit.total_count
             skipped += prepared_unit.skipped_count
             ok_count = await self._consume_history_unit(prepared_unit, source_chat_id, target_channel)
@@ -1042,12 +1069,19 @@ class CloneService:
                 )
             cloned += ok_count
             checkpoint_message_id = prepared_unit.checkpoint_message_id
-            pending_checkpoint_count += 1
             processed_units += 1
 
-            if progress_hook and pending_checkpoint_count >= 5:
-                await progress_hook(checkpoint_message_id)
-                pending_checkpoint_count = 0
+            if progress_hook:
+                if checkpoint_every_unit:
+                    await progress_hook(checkpoint_message_id)
+                    last_persisted_checkpoint_message_id = checkpoint_message_id
+                    pending_checkpoint_count = 0
+                else:
+                    pending_checkpoint_count += 1
+                    if pending_checkpoint_count >= 5:
+                        await progress_hook(checkpoint_message_id)
+                        last_persisted_checkpoint_message_id = checkpoint_message_id
+                        pending_checkpoint_count = 0
 
             if processed_units % 20 == 0:
                 logger.info(
@@ -1073,14 +1107,41 @@ class CloneService:
                 raise
             await finish_prepared_unit(prepared_unit)
 
-        try:
-            async for unit in self._iter_history_units(
-                source_chat_id=source_chat_id,
-                topic_id=topic_id,
-                effective_start_message_id=effective_start_message_id,
-                source_group_id=source_group_id,
-                end_message_id=effective_end_message_id,
+        async def wait_for_download_capacity() -> None:
+            while (
+                pending_tasks
+                and len(pending_tasks) >= self._history_download_limit
             ):
+                if should_stop and await should_stop():
+                    raise RuntimeError("任务已手动停止")
+                first_task = pending_tasks[0]
+                if first_task.done():
+                    await consume_next_pending()
+                    await asyncio.sleep(0.03)
+                    continue
+                self._history_limit_event.clear()
+                if len(pending_tasks) < self._history_download_limit:
+                    break
+                event_waiter = asyncio.create_task(self._history_limit_event.wait())
+                try:
+                    await asyncio.wait(
+                        {first_task, event_waiter},
+                        return_when=asyncio.FIRST_COMPLETED,
+                    )
+                finally:
+                    if not event_waiter.done():
+                        event_waiter.cancel()
+                    await asyncio.gather(event_waiter, return_exceptions=True)
+
+        history_units_iter = self._iter_history_units(
+            source_chat_id=source_chat_id,
+            topic_id=topic_id,
+            effective_start_message_id=effective_start_message_id,
+            source_group_id=source_group_id,
+            end_message_id=effective_end_message_id,
+        )
+        try:
+            async for unit in history_units_iter:
                 if should_stop and await should_stop():
                     raise RuntimeError("任务已手动停止")
 
@@ -1096,12 +1157,9 @@ class CloneService:
                     await asyncio.sleep(0.03)
                     continue
 
-                limit = max(1, int(unit.runtime_settings.download_group_concurrency))
-                while pending_tasks and len(pending_tasks) >= limit:
-                    if should_stop and await should_stop():
-                        raise RuntimeError("任务已手动停止")
-                    await consume_next_pending()
-                    await asyncio.sleep(0.03)
+                await wait_for_download_capacity()
+                if should_stop and await should_stop():
+                    raise RuntimeError("任务已手动停止")
 
                 task = asyncio.create_task(self._prepare_history_unit(unit))
                 pending_units.append(unit)
@@ -1112,7 +1170,31 @@ class CloneService:
                     raise RuntimeError("任务已手动停止")
                 await consume_next_pending()
                 await asyncio.sleep(0.03)
+        except BaseException:
+            if (
+                progress_hook
+                and processed_units > 0
+                and checkpoint_message_id != last_persisted_checkpoint_message_id
+            ):
+                try:
+                    await progress_hook(checkpoint_message_id)
+                    last_persisted_checkpoint_message_id = checkpoint_message_id
+                except Exception as hook_exc:
+                    logger.warning(
+                        "异常退出前保存克隆断点失败: source=%s topic=%s checkpoint=%s reason=%s",
+                        source_chat_id,
+                        topic_id,
+                        checkpoint_message_id,
+                        hook_exc,
+                    )
+            raise
         finally:
+            try:
+                aclose_history = getattr(history_units_iter, "aclose", None)
+                if callable(aclose_history):
+                    await aclose_history()
+            except Exception:
+                pass
             for task in pending_tasks:
                 task.cancel()
             if pending_tasks:
@@ -1122,7 +1204,11 @@ class CloneService:
                     unit.temp_dir_obj.cleanup()
                     unit.temp_dir_obj = None
 
-        if progress_hook and checkpoint_message_id > 0:
+        if (
+            progress_hook
+            and checkpoint_message_id > 0
+            and checkpoint_message_id != last_persisted_checkpoint_message_id
+        ):
             await progress_hook(checkpoint_message_id)
 
         logger.info(

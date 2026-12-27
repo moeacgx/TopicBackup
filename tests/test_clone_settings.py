@@ -18,6 +18,19 @@ async def test_db_setting_roundtrip(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_db_batch_settings_snapshot(tmp_path: Path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+
+    await db.set_settings({"batch.a": "1", "batch.b": "2"})
+
+    assert await db.get_settings_map(["batch.a", "batch.b", "batch.missing"]) == {
+        "batch.a": "1",
+        "batch.b": "2",
+    }
+
+
+@pytest.mark.asyncio
 async def test_clone_settings_defaults(tmp_path: Path, monkeypatch):
     monkeypatch.delenv("FAST_TELETHON_CONNECTIONS", raising=False)
     db = Database(str(tmp_path / "test.db"))
@@ -184,3 +197,55 @@ async def test_performance_upload_connections_env_fallback(tmp_path: Path, monke
 
     monkeypatch.setenv("FAST_TELETHON_CONNECTIONS", "99")
     assert CloneSettingsService._default_upload_connections() == 8
+
+
+@pytest.mark.asyncio
+async def test_partial_settings_update_preserves_other_fields_and_notifies_listener(tmp_path: Path):
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    service = CloneSettingsService(db)
+    events = []
+
+    async def listener(runtime):
+        events.append(runtime)
+
+    service.add_update_listener(listener)
+    await service.update_settings(
+        md5_mutation_enabled=True,
+        download_group_concurrency=4,
+        realtime_retransfer_concurrency=5,
+        md5_mutation_concurrency=3,
+        upload_connections=8,
+        temp_cleanup_hours=12,
+        performance_profile="high",
+    )
+    assert len(events) == 1
+
+    # 旧接口只传入 MD5 时不得覆盖其他性能参数。
+    updated_md5 = await service.update_settings(md5_mutation_enabled=False)
+    assert updated_md5.md5_mutation_enabled is False
+    assert updated_md5.download_group_concurrency == 4
+    assert updated_md5.realtime_retransfer_concurrency == 5
+    assert updated_md5.md5_mutation_concurrency == 3
+    assert updated_md5.upload_connections == 8
+    assert updated_md5.temp_cleanup_hours == 12
+
+    # 只传入下载组并发时不得覆盖 MD5 开关或其他参数。
+    updated_concurrency = await service.update_settings(download_group_concurrency=3)
+    assert updated_concurrency.md5_mutation_enabled is False
+    assert updated_concurrency.download_group_concurrency == 3
+    assert updated_concurrency.realtime_retransfer_concurrency == 5
+    assert updated_concurrency.md5_mutation_concurrency == 3
+    assert updated_concurrency.upload_connections == 8
+    assert updated_concurrency.temp_cleanup_hours == 12
+    assert len(events) == 3
+
+    config = await service.get_performance_config()
+    assert config["base_profile"] == "high"
+    assert config["profile"] == "custom"
+    assert config["values"] == {
+        "history_download": 3,
+        "realtime_retransfer": 5,
+        "md5_mutation": 3,
+        "upload_connections": 8,
+    }

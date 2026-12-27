@@ -12,8 +12,8 @@ router = APIRouter(prefix="/api/settings", tags=["settings"], dependencies=[Depe
 
 
 class CloneSettingsPayload(BaseModel):
-    md5_mutation_enabled: bool = False
-    download_group_concurrency: int = Field(default=2, ge=1, le=5)
+    md5_mutation_enabled: bool | None = None
+    download_group_concurrency: int | None = Field(default=None, ge=1, le=5)
 
 
 class AddBotAdminPayload(BaseModel):

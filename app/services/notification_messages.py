@@ -200,17 +200,19 @@ def recovery_completed_notice(
     resumed_from: object,
     last_message_id: object,
     range_text: object = "",
+    checkpoint_continued: bool = True,
 ) -> BotNotification:
     total = int(clone_stats.get("total") or 0)
     cloned = int(clone_stats.get("cloned") or 0)
     skipped = int(clone_stats.get("skipped") or 0)
+    clone_summary = f"已克隆 {cloned} / 共 {total} / 跳过 {skipped}"
+    if checkpoint_continued:
+        clone_summary += f" / 断点续传自 #{resumed_from}"
     details: list[tuple[str, str]] = [
         ("任务编号", f"#{_code(queue_id)}"),
         (
             "克隆统计",
-            _text(
-                f"已克隆 {cloned} / 共 {total} / 跳过 {skipped} / 断点续传自 #{resumed_from}"
-            ),
+            _text(clone_summary),
         ),
         ("最新断点", f"消息 #{_code(last_message_id)}"),
     ]

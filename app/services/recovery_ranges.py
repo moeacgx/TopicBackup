@@ -124,3 +124,8 @@ def clone_bounds_for_job(item: Mapping[str, Any]) -> tuple[int, int | None]:
     if checkpoint > 0:
         return checkpoint, end
     return max(start - 1, 0), end
+
+
+def is_fixed_backfill_job(item: Mapping[str, Any]) -> bool:
+    mode, _, end = normalize_recovery_range(item)
+    return mode in FIXED_BACKFILL_MODES and end is not None

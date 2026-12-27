@@ -5,6 +5,8 @@ from types import SimpleNamespace
 import pytest
 from telethon.tl.types import DocumentAttributeVideo, InputFile, InputMediaUploadedDocument, InputMediaUploadedPhoto
 
+from app.db import Database
+from app.services.clone_settings_service import CloneSettingsService
 from app.services.clone_service import CloneService, DynamicConcurrencyLimiter
 
 
@@ -315,20 +317,138 @@ async def test_clone_topic_history_includes_end_and_clips_album_members():
 async def test_dynamic_concurrency_limiter_applies_new_limit():
     limiter = DynamicConcurrencyLimiter(1)
     await limiter.acquire()
-    waiter = asyncio.create_task(limiter.acquire(1))
+    waiter = asyncio.create_task(limiter.acquire())
     await asyncio.sleep(0.01)
     assert not waiter.done()
-    await limiter.release()
+
+    # 主动提高共享上限后应唤醒等待者并立即允许进入。
+    await limiter.set_limit(2)
     await asyncio.wait_for(waiter, timeout=1)
+    assert limiter._active == 2
+
+    # 降低上限不会打断已运行任务，新任务需等待直到低于新上限。
+    await limiter.set_limit(1)
+    third = asyncio.create_task(limiter.acquire())
+    await asyncio.sleep(0.01)
+    assert not third.done()
+    await limiter.release()
+    await asyncio.sleep(0.01)
+    assert not third.done()
+    await limiter.release()
+    await asyncio.wait_for(third, timeout=1)
     assert limiter._active == 1
     await limiter.release()
     assert limiter._active == 0
 
-    # 提高上限后立即允许新的并发进入。
-    await limiter.acquire()
-    second = asyncio.create_task(limiter.acquire(2))
-    await asyncio.wait_for(second, timeout=1)
-    assert limiter._active == 2
-    await limiter.release()
-    await limiter.release()
-    assert limiter._active == 0
+
+@pytest.mark.asyncio
+async def test_clone_topic_history_saves_every_unit_before_stop():
+    db = DummyDB(md5_enabled=False)
+    reply_to = SimpleNamespace(reply_to_top_id=100, forum_topic=False)
+    first = build_message(101, text="第一条", reply_to=reply_to)
+    second = build_message(102, text="第二条", reply_to=reply_to)
+    bot = DummyUserClient(history_messages=[first, second])
+    service = CloneService(SimpleNamespace(bot_client=bot, user_client=bot), db)
+    updates: list[int] = []
+    stop_state = {"stop": False}
+
+    async def progress_hook(checkpoint: int) -> None:
+        updates.append(checkpoint)
+        stop_state["stop"] = True
+
+    async def should_stop() -> bool:
+        return stop_state["stop"]
+
+    with pytest.raises(RuntimeError, match="任务已手动停止"):
+        await service.clone_topic_history(
+            source_chat_id=-100001,
+            topic_id=100,
+            target_channel=-100777,
+            start_message_id=100,
+            end_message_id=102,
+            progress_hook=progress_hook,
+            should_stop=should_stop,
+            checkpoint_every_unit=True,
+        )
+
+    assert updates == [101]
+    assert len(bot.send_message_calls) == 1
+    assert bot.send_message_calls[0]["message"] == "第一条"
+
+
+@pytest.mark.asyncio
+async def test_clone_topic_history_flushes_last_success_on_failure():
+    class FailingClient(DummyUserClient):
+        async def send_message(self, **kwargs):
+            if kwargs.get("message") == "失败消息":
+                raise RuntimeError("send failed")
+            return await super().send_message(**kwargs)
+
+    db = DummyDB(md5_enabled=False)
+    reply_to = SimpleNamespace(reply_to_top_id=100, forum_topic=False)
+    first = build_message(101, text="成功消息", reply_to=reply_to)
+    second = build_message(102, text="失败消息", reply_to=reply_to)
+    bot = FailingClient(history_messages=[first, second])
+    service = CloneService(SimpleNamespace(bot_client=bot, user_client=bot), db)
+    updates: list[int] = []
+
+    async def progress_hook(checkpoint: int) -> None:
+        updates.append(checkpoint)
+
+    with pytest.raises(RuntimeError, match="单条克隆失败"):
+        await service.clone_topic_history(
+            source_chat_id=-100001,
+            topic_id=100,
+            target_channel=-100777,
+            start_message_id=100,
+            end_message_id=102,
+            progress_hook=progress_hook,
+        )
+
+    # 失败单元 (102) 不得被写入断点，已成功的 101 需要落盘。
+    assert updates == [101]
+    assert len(bot.send_message_calls) == 1
+
+
+@pytest.mark.asyncio
+async def test_clone_service_limit_wakes_after_settings_save(tmp_path):
+    from app.services.clone_runtime_settings import CloneRuntimeSettings
+
+    db = Database(str(tmp_path / "test.db"))
+    await db.init()
+    settings_service = CloneSettingsService(db)
+    await settings_service.update_settings(
+        md5_mutation_enabled=False,
+        download_group_concurrency=2,
+        realtime_retransfer_concurrency=1,
+        md5_mutation_concurrency=1,
+        upload_connections=4,
+        temp_cleanup_hours=24,
+    )
+    telegram = SimpleNamespace(bot_client=SimpleNamespace(), user_client=SimpleNamespace())
+    service = CloneService(telegram, db, settings_service)
+    await service.apply_runtime_settings(
+        CloneRuntimeSettings(
+            md5_mutation_enabled=False,
+            download_group_concurrency=3,
+            realtime_retransfer_concurrency=1,
+            md5_mutation_concurrency=2,
+            upload_connections=4,
+            temp_cleanup_hours=24,
+        )
+    )
+    assert service._history_download_limit == 3
+    assert service._mutation_limiter._limit == 2
+    assert service._transfer_limiter._limit == 1
+
+    await service._transfer_limiter.acquire()
+    waiter = asyncio.create_task(service._transfer_limiter.acquire())
+    await asyncio.sleep(0.01)
+    assert not waiter.done()
+
+    await settings_service.update_settings(realtime_retransfer_concurrency=3)
+    await asyncio.wait_for(waiter, timeout=1)
+    assert service._transfer_limiter._active == 2
+    await service._transfer_limiter.release()
+    await service._transfer_limiter.release()
+    await service._transfer_limiter.set_limit(1)

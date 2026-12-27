@@ -235,6 +235,36 @@ class Database:
         row = await self._fetch_one("SELECT value FROM settings WHERE key=?", (key,))
         return row["value"] if row else None
 
+    async def get_settings_map(self, keys: list[str] | tuple[str, ...]) -> dict[str, str]:
+        key_list = [str(key) for key in keys]
+        if not key_list:
+            return {}
+        placeholders = ",".join("?" for _ in key_list)
+        rows = await self._fetch_all(
+            f"SELECT key, value FROM settings WHERE key IN ({placeholders})",
+            tuple(key_list),
+        )
+        return {str(row["key"]): str(row["value"]) for row in rows}
+
+    async def set_settings(self, values: dict[str, str]) -> None:
+        if not values:
+            return
+        now = self._now()
+        rows = [(str(key), str(value), now) for key, value in values.items()]
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                await conn.executemany(
+                    """
+                    INSERT INTO settings(key, value, updated_at)
+                    VALUES (?, ?, ?)
+                    ON CONFLICT(key) DO UPDATE SET
+                        value=excluded.value,
+                        updated_at=excluded.updated_at
+                    """,
+                    rows,
+                )
+                await conn.commit()
+
     async def add_or_update_source_group(
         self,
         chat_id: int,
@@ -1010,6 +1040,124 @@ class Database:
                     await existing_cur.close()
                     if existing:
                         return int(existing["id"])
+                    raise
+
+    async def enqueue_backfill_recovery(
+        self,
+        *,
+        source_group_id: int,
+        topic_id: int,
+        expected_channel_chat_id: int,
+        reason: str,
+        range_mode: str,
+        range_start: int,
+        range_end: int,
+    ) -> dict[str, Any]:
+        """固定范围回补入队：在同一写事务内核对当前绑定与活跃任务。"""
+        now = self._now()
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    binding_cur = await conn.execute(
+                        """
+                        SELECT channel_chat_id, active
+                        FROM topic_bindings
+                        WHERE source_group_id=? AND topic_id=?
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    binding_row = await binding_cur.fetchone()
+                    await binding_cur.close()
+                    if (
+                        not binding_row
+                        or int(binding_row["active"] or 0) != 1
+                        or int(binding_row["channel_chat_id"] or 0)
+                        != int(expected_channel_chat_id)
+                    ):
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "binding_changed",
+                            "queue_id": None,
+                        }
+
+                    existing_cur = await conn.execute(
+                        """
+                        SELECT id FROM recovery_queue
+                        WHERE source_group_id=? AND topic_id=?
+                          AND status IN ('pending','running','stopping','waiting_standby')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    existing = await existing_cur.fetchone()
+                    await existing_cur.close()
+                    if existing:
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "active_task",
+                            "queue_id": int(existing["id"]),
+                        }
+
+                    try:
+                        insert_cur = await conn.execute(
+                            """
+                            INSERT INTO recovery_queue(
+                                source_group_id, topic_id, old_channel_chat_id, new_channel_chat_id, reason,
+                                status, retry_count, last_cloned_message_id,
+                                range_mode, range_start, range_end, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                source_group_id,
+                                topic_id,
+                                int(expected_channel_chat_id),
+                                int(expected_channel_chat_id),
+                                reason,
+                                range_mode,
+                                range_start,
+                                range_end,
+                                now,
+                                now,
+                            ),
+                        )
+                        queue_id = int(insert_cur.lastrowid)
+                        await insert_cur.close()
+                        await conn.commit()
+                        return {
+                            "created": True,
+                            "conflict": "",
+                            "queue_id": queue_id,
+                        }
+                    except aiosqlite.IntegrityError:
+                        existing_cur = await conn.execute(
+                            """
+                            SELECT id FROM recovery_queue
+                            WHERE source_group_id=? AND topic_id=?
+                              AND status IN ('pending','running','stopping','waiting_standby')
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (source_group_id, topic_id),
+                        )
+                        existing = await existing_cur.fetchone()
+                        await existing_cur.close()
+                        await conn.rollback()
+                        if existing:
+                            return {
+                                "created": False,
+                                "conflict": "active_task",
+                                "queue_id": int(existing["id"]),
+                            }
+                        raise
+                except Exception:
+                    await conn.rollback()
                     raise
 
     async def list_recovery_queue(self) -> list[dict[str, Any]]:

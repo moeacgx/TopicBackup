@@ -77,11 +77,12 @@ async def create_backfill_recovery(payload: BackfillRecoveryRequest, request: Re
         or not binding.get("channel_chat_id")
     ):
         raise HTTPException(status_code=400, detail="该话题尚未绑定目标频道，请先绑定频道")
+    expected_channel_chat_id = int(binding["channel_chat_id"])
 
     existing = await state.db.get_active_recovery_task(payload.source_group_id, payload.topic_id)
     if existing:
         raise HTTPException(
-            status_code=400,
+            status_code=409,
             detail=f"该话题已有恢复任务（#{existing['id']}），请先在恢复队列继续或删除原任务",
         )
 
@@ -106,15 +107,29 @@ async def create_backfill_recovery(payload: BackfillRecoveryRequest, request: Re
         "range": "手动回补历史消息（指定区间）",
         "from_to_latest": "手动回补历史消息（从指定 ID 到最新）",
     }
-    queue_id = await state.db.enqueue_manual_recovery(
+    enqueue_result = await state.db.enqueue_backfill_recovery(
         source_group_id=payload.source_group_id,
         topic_id=payload.topic_id,
-        channel_chat_id=int(binding["channel_chat_id"]),
+        expected_channel_chat_id=expected_channel_chat_id,
         reason=reason_map.get(mode, "手动回补历史消息"),
         range_mode=mode,
         range_start=start_message_id,
         range_end=end_message_id,
     )
+    if not enqueue_result.get("created"):
+        if enqueue_result.get("conflict") == "binding_changed":
+            raise HTTPException(
+                status_code=409,
+                detail="目标频道绑定已变更，请刷新后重试",
+            )
+        existing_id = enqueue_result.get("queue_id")
+        detail = (
+            f"该话题已有恢复任务（#{existing_id}），请先在恢复队列继续或删除原任务"
+            if existing_id
+            else "该话题已有恢复任务，请刷新后重试"
+        )
+        raise HTTPException(status_code=409, detail=detail)
+    queue_id = int(enqueue_result["queue_id"])
     queue_item = await state.db.get_recovery_by_id(queue_id)
     return {
         "ok": True,
