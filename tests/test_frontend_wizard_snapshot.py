@@ -14,6 +14,10 @@ const vm = require("vm");
 const code = fs.readFileSync(process.argv[2], "utf8");
 const requests = [];
 let resolvePreview = null;
+let bindCleanup = {};
+let modalMarkup = "";
+const modalError = { textContent: "" };
+const toastEl = { textContent: "", className: "" };
 
 function makeResponse(data) {
   return {
@@ -50,7 +54,13 @@ function bindPreview(overrides = {}) {
 
 const modal = {
   open: true,
-  innerHTML: "",
+  get innerHTML() {
+    return modalMarkup;
+  },
+  set innerHTML(value) {
+    modalMarkup = String(value);
+    modalError.textContent = "";
+  },
   scrollTop: 0,
   close() {
     this.open = false;
@@ -66,7 +76,16 @@ const modal = {
 
 const documentStub = {
   getElementById(id) {
-    return id === "modal" ? modal : null;
+    if (id === "modal") {
+      return modal;
+    }
+    if (id === "modal-error") {
+      return modalError;
+    }
+    if (id === "toast") {
+      return toastEl;
+    }
+    return null;
   },
   querySelector() {
     return null;
@@ -105,7 +124,7 @@ const context = {
       return makeResponse({ ok: true, topics: [] });
     }
     if (url === "/api/bindings" && method === "POST") {
-      return makeResponse({ ok: true, cleanup: {} });
+      return makeResponse({ ok: true, cleanup: bindCleanup });
     }
     if (url.includes("/enabled")) {
       return makeResponse({ ok: true });
@@ -164,10 +183,20 @@ function resetWizard() {
     textContent: "",
   };
   modal.open = true;
+  modalMarkup = "";
+  modalError.textContent = "";
+  toastEl.textContent = "";
+  toastEl.className = "";
+  bindCleanup = {};
   resolvePreview = null;
   requests.length = 0;
   vm.runInContext(
-    `state.page = 0;
+    `if (typeof toastTimer !== "undefined" && toastTimer) {
+       clearTimeout(toastTimer);
+       toastTimer = null;
+     }
+     state.page = 0;
+     state.topics = [];
      state.topicModal = null;
      state.wizard = {
        step: 2,
@@ -198,6 +227,32 @@ async function waitForPreview(label) {
   }
 }
 
+async function waitForModalText(fragment, label) {
+  for (let index = 0; index < 50; index += 1) {
+    if (modal.innerHTML.includes(fragment)) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(label + ": modal missing " + fragment + "; html=" + modal.innerHTML);
+}
+
+async function confirmDialog(fragment, label) {
+  await waitForModalText(fragment, label);
+  if (!vm.runInContext("!!modalResolver", context)) {
+    throw new Error(label + ": confirm dialog has no modal resolver");
+  }
+  await vm.runInContext('handleAction("modal-confirm", {})', context);
+}
+
+function findRequest(predicate, label) {
+  const request = requests.find(predicate);
+  if (!request) {
+    throw new Error(label + ": missing request " + JSON.stringify(requests));
+  }
+  return request;
+}
+
 function assertNoWriteRequests(label) {
   const writes = requests.filter(
     (item) =>
@@ -215,10 +270,18 @@ function assertStandbyModalIntact(html, label) {
   if (!modal.open || modal.innerHTML !== html || !modal.innerHTML.includes("添加备用频道")) {
     throw new Error(label + ": standby modal was overwritten or closed");
   }
+  if (toastEl.textContent !== "") {
+    throw new Error(label + ": unexpected late toast: " + toastEl.textContent);
+  }
+  if (modalError.textContent !== "") {
+    throw new Error(label + ": unexpected late modal error: " + modalError.textContent);
+  }
 }
 
 (async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
+
+  // 预览期间旁路修改向导状态，确认与提交仍应使用原始快照（含话题名称）。
   resetWizard();
   const firstAdvance = vm.runInContext("wizardAdvance(__button)", context);
   await waitForPreview("snapshot scenario");
@@ -250,46 +313,271 @@ function assertStandbyModalIntact(html, label) {
     context
   );
 
-  resolvePreview(bindPreview());
+  resolvePreview(
+    bindPreview({
+      existing_binding: true,
+      binding_active: true,
+      current_channel_chat_id: -100123,
+    })
+  );
+  await waitForModalText("更换目标频道？", "snapshot confirm");
+  const snapshotConfirmHtml = modal.innerHTML;
+  if (!snapshotConfirmHtml.includes("话题A") || snapshotConfirmHtml.includes("话题B")) {
+    throw new Error("confirm used mutated topic title: " + snapshotConfirmHtml);
+  }
+  await confirmDialog("更换目标频道？", "snapshot confirm");
   await firstAdvance;
 
-  const previewRequest = requests.find((item) => item.url === "/api/bindings/preview");
-  const sourceGroupRequest = requests.find(
-    (item) => item.url === "/api/source-groups" && item.method === "POST"
+  const previewRequest = findRequest(
+    (item) => item.url === "/api/bindings/preview",
+    "snapshot scenario"
   );
-  const bindRequest = requests.find(
-    (item) => item.url === "/api/bindings" && item.method === "POST"
+  const sourceGroupRequest = findRequest(
+    (item) => item.url === "/api/source-groups" && item.method === "POST",
+    "snapshot scenario"
   );
-  const enabledRequest = requests.find((item) => item.url.includes("/enabled"));
+  const bindRequest = findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "snapshot scenario"
+  );
+  const enabledRequest = findRequest(
+    (item) => item.url.includes("/enabled"),
+    "snapshot scenario"
+  );
   if (
-    !previewRequest ||
     previewRequest.body.source_group_id !== 55 ||
     previewRequest.body.topic_id !== 1 ||
     previewRequest.body.channel_ref !== "@chan"
   ) {
     throw new Error("preview used wrong snapshot: " + JSON.stringify(requests));
   }
-  if (!sourceGroupRequest || sourceGroupRequest.body.chat_ref !== "src") {
+  if (sourceGroupRequest.body.chat_ref !== "src") {
     throw new Error("source group used mutated ref: " + JSON.stringify(requests));
   }
   if (
-    !bindRequest ||
     bindRequest.body.topic_id !== 1 ||
     bindRequest.body.source_group_id !== 77 ||
     bindRequest.body.channel_ref !== "@chan"
   ) {
     throw new Error("bind used wrong snapshot: " + JSON.stringify(requests));
   }
-  if (!enabledRequest || !enabledRequest.url.includes("/topics/77/1/enabled")) {
+  if (!enabledRequest.url.includes("/topics/77/1/enabled")) {
     throw new Error("enable used wrong snapshot: " + JSON.stringify(requests));
+  }
+  if (toastEl.textContent !== "已启用「话题A」备份") {
+    throw new Error("success toast used wrong topic snapshot: " + toastEl.textContent);
   }
   if (vm.runInContext("state.wizard", context) !== null) {
     throw new Error("wizard was not cleared after success");
   }
 
-  // 预览尚未返回时关闭向导并打开其他弹窗，成功结果应被丢弃且不覆盖新弹窗。
+  // 向导首次绑定需清理时，正常确认后应继续创建、同步、绑定并启用。
   resetWizard();
   let pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard cleanup confirm");
+  resolvePreview(
+    bindPreview({
+      existing_binding: false,
+      binding_active: false,
+      impact: {
+        queued_tasks: 1,
+        running_tasks: 0,
+        stopping_tasks: 0,
+        banned_records: 2,
+      },
+    })
+  );
+  await waitForModalText("清理并绑定频道？", "wizard cleanup confirm");
+  if (
+    !modal.innerHTML.includes("删除 1 个非运行恢复任务") ||
+    !modal.innerHTML.includes("清除 2 条封禁记录")
+  ) {
+    throw new Error("wizard cleanup confirm missed impact details: " + modal.innerHTML);
+  }
+  await confirmDialog("清理并绑定频道？", "wizard cleanup confirm");
+  await pending;
+  const wizardCleanupSource = findRequest(
+    (item) => item.url === "/api/source-groups" && item.method === "POST",
+    "wizard cleanup confirm"
+  );
+  findRequest(
+    (item) => item.url === "/api/source-groups/77/sync-topics" && item.method === "POST",
+    "wizard cleanup confirm"
+  );
+  const wizardCleanupBind = findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "wizard cleanup confirm"
+  );
+  const wizardCleanupEnabled = findRequest(
+    (item) => item.url === "/api/topics/77/1/enabled",
+    "wizard cleanup confirm"
+  );
+  if (wizardCleanupSource.body.chat_ref !== "src") {
+    throw new Error("wizard cleanup created wrong source group: " + JSON.stringify(requests));
+  }
+  if (
+    wizardCleanupBind.body.source_group_id !== 77 ||
+    wizardCleanupBind.body.topic_id !== 1 ||
+    wizardCleanupBind.body.channel_ref !== "@chan"
+  ) {
+    throw new Error("wizard cleanup bound wrong topic: " + JSON.stringify(requests));
+  }
+  if (!wizardCleanupEnabled.body || wizardCleanupEnabled.body.enabled !== true) {
+    throw new Error("wizard cleanup did not enable topic: " + JSON.stringify(requests));
+  }
+  if (toastEl.textContent !== "已启用「话题A」备份") {
+    throw new Error("wizard cleanup success toast mismatch: " + toastEl.textContent);
+  }
+
+  // 话题设置正常确认换绑后应完成绑定，并按接口清理结果显示提示。
+  resetWizard();
+  bindCleanup = { banned_deleted: 1, queue_deleted: 2 };
+  vm.runInContext(
+    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
+     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
+    context
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic rebind confirm");
+  resolvePreview(
+    bindPreview({
+      existing_binding: true,
+      binding_active: true,
+      current_channel_chat_id: -100123,
+    })
+  );
+  await waitForModalText("更换目标频道？", "topic rebind confirm");
+  if (!modal.innerHTML.includes("话题A")) {
+    throw new Error("topic rebind confirm missed topic title: " + modal.innerHTML);
+  }
+  await confirmDialog("更换目标频道？", "topic rebind confirm");
+  await pending;
+  const topicRebindRequest = findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "topic rebind confirm"
+  );
+  if (
+    topicRebindRequest.body.source_group_id !== 55 ||
+    topicRebindRequest.body.topic_id !== 1 ||
+    topicRebindRequest.body.channel_ref !== "@chan"
+  ) {
+    throw new Error("topic rebind used wrong values: " + JSON.stringify(requests));
+  }
+  if (requests.some((item) => item.url.includes("/enabled"))) {
+    throw new Error("active topic rebind should not call enabled");
+  }
+  if (
+    toastEl.textContent !==
+    "已保存话题绑定（清理封禁记录 1 条，清理旧恢复任务 2 个）"
+  ) {
+    throw new Error("topic rebind success toast mismatch: " + toastEl.textContent);
+  }
+  if (vm.runInContext("state.topicModal", context) !== null) {
+    throw new Error("topicModal was not cleared after rebind success");
+  }
+
+  // 话题设置确认清理遗留记录后应绑定并启用该话题。
+  resetWizard();
+  bindCleanup = { banned_deleted: 2, queue_deleted: 1 };
+  vm.runInContext(
+    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
+     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
+    context
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic cleanup confirm");
+  resolvePreview(
+    bindPreview({
+      existing_binding: false,
+      binding_active: false,
+      impact: {
+        queued_tasks: 1,
+        running_tasks: 0,
+        stopping_tasks: 0,
+        banned_records: 2,
+      },
+    })
+  );
+  await waitForModalText("清理并绑定频道？", "topic cleanup confirm");
+  if (
+    !modal.innerHTML.includes("删除 1 个非运行恢复任务") ||
+    !modal.innerHTML.includes("清除 2 条封禁记录")
+  ) {
+    throw new Error("topic cleanup confirm missed impact details: " + modal.innerHTML);
+  }
+  await confirmDialog("清理并绑定频道？", "topic cleanup confirm");
+  await pending;
+  const topicCleanupBind = findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "topic cleanup confirm"
+  );
+  const topicCleanupEnabled = findRequest(
+    (item) => item.url === "/api/topics/55/1/enabled",
+    "topic cleanup confirm"
+  );
+  if (
+    topicCleanupBind.body.source_group_id !== 55 ||
+    topicCleanupBind.body.topic_id !== 1 ||
+    topicCleanupBind.body.channel_ref !== "@chan"
+  ) {
+    throw new Error("topic cleanup bound wrong values: " + JSON.stringify(requests));
+  }
+  if (!topicCleanupEnabled.body || topicCleanupEnabled.body.enabled !== true) {
+    throw new Error("topic cleanup did not enable topic: " + JSON.stringify(requests));
+  }
+  if (
+    toastEl.textContent !==
+    "已绑定并启用（清理封禁记录 2 条，清理旧恢复任务 1 个）"
+  ) {
+    throw new Error("topic cleanup success toast mismatch: " + toastEl.textContent);
+  }
+
+  // 有效向导提交中的预览失败应显示 Toast 与弹窗错误，并保留向导。
+  resetWizard();
+  pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard valid failure");
+  resolvePreview(Promise.reject(new Error("preview failed")));
+  await pending;
+  if (toastEl.textContent !== "绑定频道失败：preview failed") {
+    throw new Error("valid wizard failure toast mismatch: " + toastEl.textContent);
+  }
+  if (modalError.textContent !== "preview failed") {
+    throw new Error("valid wizard failure modal error mismatch: " + modalError.textContent);
+  }
+  if (!modal.open || vm.runInContext("state.wizard", context) === null) {
+    throw new Error("valid wizard failure closed or cleared wizard");
+  }
+  if (vm.runInContext("state.wizard.saving", context) !== false) {
+    throw new Error("valid wizard failure left saving flag set");
+  }
+
+  // 有效话题设置的预览失败应显示 Toast 与弹窗错误，并保留话题弹窗。
+  resetWizard();
+  vm.runInContext(
+    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
+     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
+    context
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic valid failure");
+  resolvePreview(Promise.reject(new Error("topic preview failed")));
+  await pending;
+  if (toastEl.textContent !== "检查目标频道失败：topic preview failed") {
+    throw new Error("valid topic failure toast mismatch: " + toastEl.textContent);
+  }
+  if (modalError.textContent !== "topic preview failed") {
+    throw new Error("valid topic failure modal error mismatch: " + modalError.textContent);
+  }
+  if (!modal.open || vm.runInContext("state.topicModal", context) === null) {
+    throw new Error("valid topic failure closed or cleared topic modal");
+  }
+  if (vm.runInContext("state.topicModal.saving", context) !== false) {
+    throw new Error("valid topic failure left saving flag set");
+  }
+
+  // 预览尚未返回时关闭向导并打开其他弹窗，成功结果应被丢弃且不覆盖新弹窗。
+  resetWizard();
+  pending = vm.runInContext("wizardAdvance(__button)", context);
   await waitForPreview("wizard close success");
   vm.runInContext("modalDismiss()", context);
   vm.runInContext("openStandbyAdd()", context);
@@ -302,7 +590,7 @@ function assertStandbyModalIntact(html, label) {
     throw new Error("wizard was not cleared after cancel");
   }
 
-  // 通过关闭按钮取消向导后预览失败，不应重新打开向导或覆盖新弹窗。
+  // 通过关闭按钮取消向导后预览失败，不应写入提示、重新打开向导或覆盖新弹窗。
   resetWizard();
   pending = vm.runInContext("wizardAdvance(__button)", context);
   await waitForPreview("wizard close failure");
@@ -336,7 +624,7 @@ function assertStandbyModalIntact(html, label) {
     throw new Error("topicModal was not cleared after cancel");
   }
 
-  // 话题设置预览失败时，已关闭的弹窗不应被重新打开。
+  // 话题设置预览失败时，已关闭的弹窗不应被重新打开或写入迟到错误。
   resetWizard();
   vm.runInContext(
     'state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };',
@@ -355,6 +643,10 @@ function assertStandbyModalIntact(html, label) {
     throw new Error("cancelled topicModal was restored after preview failure");
   }
 
+  vm.runInContext(
+    'if (typeof toastTimer !== "undefined" && toastTimer) { clearTimeout(toastTimer); toastTimer = null; }',
+    context
+  );
   console.log("ok");
 })().catch((error) => {
   console.error(error && error.stack ? error.stack : error);

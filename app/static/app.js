@@ -283,19 +283,11 @@ function cancelModalOperations() {
 }
 
 function wizardSubmissionActive(wizard) {
-  return (
-    state.wizard === wizard &&
-    !wizard.cancelled &&
-    !!document.getElementById("modal")?.open
-  );
+  return state.wizard === wizard && !wizard.cancelled;
 }
 
 function topicModalActive(tm) {
-  return (
-    state.topicModal === tm &&
-    !tm.cancelled &&
-    !!document.getElementById("modal")?.open
-  );
+  return state.topicModal === tm && !tm.cancelled;
 }
 
 function resolveModal(result) {
