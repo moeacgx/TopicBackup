@@ -3,6 +3,7 @@ import json
 import logging
 from pathlib import Path
 import re
+import time
 from datetime import datetime, timezone
 from typing import Any
 from urllib import error as urlerror
@@ -15,6 +16,16 @@ from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
 from app.db import Database
+from app.services.bounded_client import fail_on_flood_wait
+from app.services.channel_usernames import (
+    UsernameRuleError,
+    describe_username_error,
+    normalize_username_rule,
+    render_username_candidate,
+    topic_username_rule,
+)
+from app.services.notification_messages import channel_probe_message
+from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -24,14 +35,23 @@ class ChannelService:
     def __init__(self, db: Database, telegram: TelegramManager):
         self.db = db
         self.telegram = telegram
+        self._pending_channel_usernames: dict[int, dict[str, Any]] = {}
 
     async def _is_bot_admin(self, chat_id: int) -> bool:
+        is_admin, _username, _resolved = await self._get_bot_channel_info(chat_id)
+        return is_admin
+
+    async def _get_bot_channel_info(self, chat_id: int) -> tuple[bool, str, bool]:
         try:
             bot_entity = await self.telegram.bot_client.get_entity(chat_id)
             permissions = await self.telegram.bot_client.get_permissions(bot_entity, "me")
-            return bool(permissions and permissions.is_admin)
+            return (
+                bool(permissions and permissions.is_admin),
+                extract_public_username(bot_entity),
+                True,
+            )
         except Exception:
-            return False
+            return False, "", False
 
     async def refresh_standby_channels(self) -> dict[str, Any]:
         if not await self.telegram.is_bot_authorized():
@@ -58,7 +78,7 @@ class ChannelService:
             chat_id = int(channel_row["chat_id"])
             title = str(channel_row.get("title") or chat_id)
             checked_permissions += 1
-            is_admin = await self._is_bot_admin(chat_id)
+            is_admin, username, identity_resolved = await self._get_bot_channel_info(chat_id)
 
             active_bindings = await self.db.get_binding_by_channel(chat_id)
             if not is_admin:
@@ -69,6 +89,8 @@ class ChannelService:
                         is_standby=False,
                         in_use=True,
                         admin_check_at=now_iso,
+                        username=username or None,
+                        username_checked=identity_resolved,
                     )
                 else:
                     await self.db.delete_channel(chat_id)
@@ -81,6 +103,8 @@ class ChannelService:
                 is_standby=not bool(active_bindings),
                 in_use=bool(active_bindings),
                 admin_check_at=now_iso,
+                username=username or None,
+                username_checked=identity_resolved,
             )
 
         return {
@@ -125,6 +149,7 @@ class ChannelService:
 
                 chat_id = int(get_peer_id(entity))
                 title = (getattr(entity, "title", None) or str(chat_id)).strip()
+                username = extract_public_username(entity)
                 if not await self._is_bot_admin(chat_id):
                     raise ValueError("Bot 不是该频道管理员，请先在 Telegram 里设置 Bot 为管理员")
 
@@ -136,6 +161,8 @@ class ChannelService:
                     is_standby=not bool(active_bindings),
                     in_use=bool(active_bindings),
                     admin_check_at=now_iso,
+                    username=username or None,
+                    username_checked=True,
                 )
                 if existed:
                     updated += 1
@@ -304,6 +331,393 @@ class ChannelService:
             avatar_applied = True
         return {"title_applied": True, "avatar_applied": avatar_applied}
 
+    async def _persist_channel_username(self, channel_chat_id: int, username: str) -> None:
+        updater = getattr(self.db, "set_channel_username", None)
+        if callable(updater):
+            await updater(channel_chat_id, username)
+            return
+        marker = getattr(self.db, "mark_channel_last_seen", None)
+        if callable(marker):
+            await marker(channel_chat_id, username=username, username_checked=True)
+            return
+        raise RuntimeError("数据库不支持保存频道用户名")
+
+    @staticmethod
+    def _stopped_username_result(
+        previous_username: str,
+        attempts: int,
+    ) -> dict[str, Any]:
+        return {
+            "attempted": bool(attempts),
+            "ok": False,
+            "changed": False,
+            "skipped": False,
+            "stopped": True,
+            "username": previous_username or None,
+            "previous_username": previous_username or None,
+            "attempts": attempts,
+            "reason_code": "stopped",
+            "message": "任务已停止，未继续修改频道用户名",
+            "local_saved": True,
+            "storage_error": "",
+        }
+
+    def _remember_pending_username(
+        self,
+        channel_chat_id: int,
+        rule: dict[str, Any],
+        result: dict[str, Any],
+    ) -> dict[str, Any]:
+        self._pending_channel_usernames[int(channel_chat_id)] = {
+            "rule": dict(rule),
+            "result": dict(result),
+        }
+        return result
+
+    async def sync_confirmed_channel_username(
+        self,
+        channel_chat_id: int,
+        username: str,
+    ) -> dict[str, Any]:
+        """Telegram 已确认改名但本地写入失败时，仅补写数据库，不再次请求改名。"""
+        normalized = str(username or "").strip().lstrip("@")
+        if not normalized:
+            return {
+                "ok": False,
+                "local_saved": False,
+                "storage_error": "缺少已确认的频道用户名",
+            }
+        try:
+            await self._persist_channel_username(channel_chat_id, normalized)
+        except Exception as exc:
+            logger.warning(
+                "补写已确认频道用户名失败: channel=%s username=@%s reason=%s",
+                channel_chat_id,
+                normalized,
+                exc,
+            )
+            return {
+                "ok": False,
+                "local_saved": False,
+                "storage_error": str(exc),
+            }
+        self._pending_channel_usernames.pop(int(channel_chat_id), None)
+        return {"ok": True, "local_saved": True, "storage_error": ""}
+
+    async def set_channel_username(
+        self,
+        channel_chat_id: int,
+        rule: dict[str, Any],
+        *,
+        current_username: str | None = None,
+        base_seconds: int | None = None,
+        channel_entity: Any | None = None,
+        should_stop: Any | None = None,
+    ) -> dict[str, Any]:
+        """按话题规则设置频道公开用户名；仅明确被占用时重试，其余错误立即停止。"""
+        normalized_rule = normalize_username_rule(
+            enabled=bool((rule or {}).get("enabled")),
+            pattern=(rule or {}).get("pattern"),
+            retries=(rule or {}).get("retries"),
+        )
+        previous_username = str(current_username or "").strip().lstrip("@")
+        if not previous_username:
+            getter = getattr(self.db, "get_channel", None)
+            if callable(getter):
+                row = await getter(channel_chat_id)
+                previous_username = str((row or {}).get("username") or "").strip().lstrip("@")
+
+        pending_entry = self._pending_channel_usernames.get(int(channel_chat_id))
+        if pending_entry and pending_entry.get("rule") == normalized_rule:
+            pending_result = dict(pending_entry.get("result") or {})
+            sync_result = await self.sync_confirmed_channel_username(
+                channel_chat_id,
+                str(pending_result.get("username") or ""),
+            )
+            if sync_result.get("ok"):
+                pending_result.update(
+                    local_saved=True,
+                    storage_error="",
+                    reason_code="",
+                    message="本地频道链接已补写同步",
+                )
+            else:
+                pending_result.update(
+                    local_saved=False,
+                    storage_error=str(
+                        sync_result.get("storage_error")
+                        or pending_result.get("storage_error")
+                        or ""
+                    ),
+                )
+            return pending_result
+
+        if not normalized_rule["enabled"]:
+            return {
+                "attempted": False,
+                "ok": True,
+                "changed": False,
+                "skipped": True,
+                "username": previous_username or None,
+                "previous_username": previous_username or None,
+                "attempts": 0,
+                "reason_code": "",
+                "message": "",
+                "local_saved": True,
+                "storage_error": "",
+            }
+
+        base = int(base_seconds) if base_seconds is not None else int(time.time())
+        user_client = self.telegram.user_client
+        channel_arg: Any = channel_entity
+        if channel_arg is None:
+            get_entity = getattr(user_client, "get_entity", None)
+            if callable(get_entity):
+                try:
+                    channel_arg = await get_entity(channel_chat_id)
+                except Exception:
+                    channel_arg = channel_chat_id
+            else:
+                channel_arg = channel_chat_id
+
+        tried: set[str] = set()
+        attempts = 0
+        max_retries = int(normalized_rule["retries"])
+        for attempt in range(max_retries + 1):
+            if should_stop is not None and await should_stop():
+                return self._stopped_username_result(previous_username, attempts)
+            try:
+                candidate = render_username_candidate(
+                    normalized_rule,
+                    seconds=base + attempt,
+                    avoid=tried,
+                )
+            except UsernameRuleError as exc:
+                message = str(exc) or "用户名规则无效"
+                logger.warning(
+                    "自动设置用户名生成候选失败: channel=%s attempt=%s reason=%s",
+                    channel_chat_id,
+                    attempt + 1,
+                    message,
+                )
+                return {
+                    "attempted": bool(attempts),
+                    "ok": False,
+                    "changed": False,
+                    "skipped": False,
+                    "username": previous_username or None,
+                    "previous_username": previous_username or None,
+                    "attempts": attempts,
+                    "reason_code": "invalid",
+                    "message": f"用户名候选生成失败：{message}",
+                    "local_saved": True,
+                    "storage_error": "",
+                }
+
+            tried.add(candidate)
+            attempts += 1
+            try:
+                with fail_on_flood_wait():
+                    rpc_result = await user_client(
+                        functions.channels.UpdateUsernameRequest(
+                            channel=channel_arg,
+                            username=candidate,
+                        )
+                    )
+            except Exception as exc:
+                reason_code, reason_text = describe_username_error(exc)
+                if reason_code == "not_modified":
+                    try:
+                        await self._persist_channel_username(channel_chat_id, candidate)
+                    except Exception as persist_exc:
+                        logger.warning(
+                            "频道用户名已是目标值但保存记录失败: channel=%s username=@%s reason=%s",
+                            channel_chat_id,
+                            candidate,
+                            persist_exc,
+                        )
+                        result = {
+                            "attempted": True,
+                            "ok": True,
+                            "changed": candidate != previous_username,
+                            "skipped": False,
+                            "username": candidate,
+                            "previous_username": previous_username or None,
+                            "attempts": attempts,
+                            "reason_code": "storage_failed",
+                            "message": f"Telegram 已确认频道用户名为 @{candidate}，但保存本地频道链接失败：{persist_exc}",
+                            "local_saved": False,
+                            "storage_error": str(persist_exc),
+                            "candidate": candidate,
+                        }
+                        return self._remember_pending_username(
+                            channel_chat_id,
+                            normalized_rule,
+                            result,
+                        )
+                    self._pending_channel_usernames.pop(int(channel_chat_id), None)
+                    return {
+                        "attempted": True,
+                        "ok": True,
+                        "changed": candidate != previous_username,
+                        "skipped": False,
+                        "username": candidate,
+                        "previous_username": previous_username or None,
+                        "attempts": attempts,
+                        "reason_code": "",
+                        "message": "频道用户名已是目标值",
+                        "local_saved": True,
+                        "storage_error": "",
+                    }
+
+                if reason_code == "occupied" and attempt < max_retries:
+                    logger.info(
+                        "自动设置用户名遇到重名，改用下一个候选: channel=%s username=@%s attempt=%s/%s",
+                        channel_chat_id,
+                        candidate,
+                        attempt + 1,
+                        max_retries + 1,
+                    )
+                    continue
+
+                if reason_code == "occupied":
+                    reason_text = (
+                        f"用户名 @{candidate} 已被占用，额外重试 {max_retries} 次后仍失败"
+                    )
+                logger.warning(
+                    "自动设置用户名失败: channel=%s attempt=%s code=%s reason=%s",
+                    channel_chat_id,
+                    attempts,
+                    reason_code,
+                    reason_text,
+                )
+                return {
+                    "attempted": True,
+                    "ok": False,
+                    "changed": False,
+                    "skipped": False,
+                    "username": previous_username or None,
+                    "previous_username": previous_username or None,
+                    "attempts": attempts,
+                    "reason_code": reason_code,
+                    "message": reason_text,
+                    "candidate": candidate,
+                    "local_saved": True,
+                    "storage_error": "",
+                }
+
+            if rpc_result is False:
+                return {
+                    "attempted": True,
+                    "ok": False,
+                    "changed": False,
+                    "skipped": False,
+                    "username": previous_username or None,
+                    "previous_username": previous_username or None,
+                    "attempts": attempts,
+                    "reason_code": "not_confirmed",
+                    "message": f"Telegram 未确认频道用户名 @{candidate} 的修改（返回 False），已保留原记录",
+                    "candidate": candidate,
+                    "local_saved": True,
+                    "storage_error": "",
+                }
+
+            try:
+                await self._persist_channel_username(channel_chat_id, candidate)
+            except Exception as exc:
+                logger.exception(
+                    "频道用户名已更新但保存数据库失败: channel=%s username=@%s",
+                    channel_chat_id,
+                    candidate,
+                )
+                result = {
+                    "attempted": True,
+                    "ok": True,
+                    "changed": candidate != previous_username,
+                    "skipped": False,
+                    "username": candidate,
+                    "previous_username": previous_username or None,
+                    "attempts": attempts,
+                    "reason_code": "storage_failed",
+                    "message": f"Telegram 已确认频道用户名改为 @{candidate}，但保存本地频道链接失败：{exc}",
+                    "local_saved": False,
+                    "storage_error": str(exc),
+                    "candidate": candidate,
+                }
+                return self._remember_pending_username(
+                    channel_chat_id,
+                    normalized_rule,
+                    result,
+                )
+            changed = candidate != previous_username
+            self._pending_channel_usernames.pop(int(channel_chat_id), None)
+            logger.info(
+                "频道用户名设置成功: channel=%s username=@%s changed=%s attempts=%s",
+                channel_chat_id,
+                candidate,
+                changed,
+                attempts,
+            )
+            return {
+                "attempted": True,
+                "ok": True,
+                "changed": changed,
+                "skipped": False,
+                "username": candidate,
+                "previous_username": previous_username or None,
+                "attempts": attempts,
+                "reason_code": "",
+                "message": "频道用户名已是目标值" if not changed else f"频道用户名已更新为 @{candidate}",
+                "local_saved": True,
+                "storage_error": "",
+            }
+
+        return {
+            "attempted": True,
+            "ok": False,
+            "changed": False,
+            "skipped": False,
+            "username": previous_username or None,
+            "previous_username": previous_username or None,
+            "attempts": attempts,
+            "reason_code": "occupied",
+            "message": "候选用户名已用尽",
+            "local_saved": True,
+            "storage_error": "",
+        }
+
+    async def apply_auto_username(
+        self,
+        topic: dict[str, Any] | None,
+        channel_chat_id: int,
+        *,
+        current_username: str | None = None,
+        channel_entity: Any | None = None,
+        should_stop: Any | None = None,
+    ) -> dict[str, Any]:
+        rule = topic_username_rule(topic)
+        if not rule["enabled"]:
+            return {
+                "attempted": False,
+                "ok": True,
+                "changed": False,
+                "skipped": True,
+                "username": current_username or None,
+                "previous_username": current_username or None,
+                "attempts": 0,
+                "reason_code": "",
+                "message": "",
+                "local_saved": True,
+                "storage_error": "",
+            }
+        return await self.set_channel_username(
+            channel_chat_id,
+            rule,
+            current_username=current_username,
+            channel_entity=channel_entity,
+            should_stop=should_stop,
+        )
+
     @staticmethod
     def _friendly_channel_access_error(exc: Exception, actor: str) -> str:
         text = str(exc).strip()
@@ -442,10 +856,10 @@ class ChannelService:
             raise RuntimeError(self._extract_bot_api_http_error(http_exc)) from http_exc
         except urlerror.URLError as net_exc:
             reason = str(getattr(net_exc, "reason", "") or "").strip()
-            raise RuntimeError(reason or "Bot API 网络请求失败") from net_exc
+            raise RuntimeError(reason or "Bot 接口网络请求失败") from net_exc
         data = json.loads(raw)
         if not data.get("ok"):
-            raise RuntimeError(data.get("description") or f"Bot API {method} 失败")
+            raise RuntimeError(data.get("description") or f"Bot 接口调用失败（{method}）")
         return data.get("result")
 
     async def _delete_probe_message_with_retry(
@@ -526,10 +940,10 @@ class ChannelService:
     async def _probe_bot_send_then_delete(
         self,
         channel_chat_id: int,
-    ) -> tuple[bool, str | None, str | None]:
+    ) -> tuple[bool, str | None, str | None, str | None]:
         for attempt in range(2):
             try:
-                probe_text = f"[AutoClone Probe] {datetime.now(timezone.utc).isoformat(timespec='seconds')}"
+                probe_text = channel_probe_message(datetime.now(timezone.utc).isoformat(timespec="seconds"))
                 probe_message = await self._bot_api_request(
                     "sendMessage",
                     {
@@ -542,9 +956,10 @@ class ChannelService:
                 )
                 message_id = int((probe_message or {}).get("message_id") or 0)
                 chat_title = str((((probe_message or {}).get("chat") or {}).get("title") or "")).strip()
+                chat_username = str((((probe_message or {}).get("chat") or {}).get("username") or "")).strip().lstrip("@")
                 await self._delete_probe_message_with_retry(channel_chat_id, message_id)
                 title = chat_title or str(channel_chat_id)
-                return True, title, None
+                return True, title, chat_username or None, None
             except Exception as exc:
                 wait_seconds = self._extract_retry_after_seconds(exc)
                 if attempt == 0 and 0 < wait_seconds <= 15:
@@ -556,18 +971,23 @@ class ChannelService:
                     await asyncio.sleep(wait_seconds + 1)
                     continue
                 if wait_seconds > 0:
-                    return False, None, f"Bot请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
-                return False, None, self._friendly_bot_probe_error(exc)
-        return False, None, "Bot 发送探测消息失败"
+                    return False, None, None, f"Bot 请求过于频繁，请 {max(wait_seconds, 1)} 秒后重试"
+                return False, None, None, self._friendly_bot_probe_error(exc)
+        return False, None, None, "Bot 发送探测消息失败"
 
     async def check_channel_access(self, channel_chat_id: int) -> tuple[bool, str | None]:
         # 用户要求：以 Bot 实发测试消息+立即删除来判定频道是否可用。
-        bot_ok, bot_title, bot_error = await self._probe_bot_send_then_delete(channel_chat_id)
+        bot_ok, bot_title, bot_username, bot_error = await self._probe_bot_send_then_delete(channel_chat_id)
         if not bot_ok:
             return False, bot_error or "Bot 无法访问目标频道"
 
-        if bot_title:
-            await self.db.mark_channel_last_seen(channel_chat_id, title=bot_title)
+        if bot_title or bot_username:
+            await self.db.mark_channel_last_seen(
+                channel_chat_id,
+                title=bot_title,
+                username=bot_username,
+                username_checked=True,
+            )
         else:
             await self.db.mark_channel_last_seen(channel_chat_id)
 

@@ -1,4 +1,4 @@
-﻿__pycache__/
+__pycache__/
 *.py[cod]
 .codex
 .serena
@@ -6,3 +6,4 @@
 .env
 data/
 sessions/
+.tmp/

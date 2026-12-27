@@ -15,7 +15,13 @@ class FakeDB:
     def __init__(self) -> None:
         self.marked: list[tuple[int, str | None]] = []
 
-    async def mark_channel_last_seen(self, chat_id: int, title: str | None = None) -> None:
+    async def mark_channel_last_seen(
+        self,
+        chat_id: int,
+        title: str | None = None,
+        username: str | None = None,
+        username_checked: bool = False,
+    ) -> None:
         self.marked.append((chat_id, title))
 
 
@@ -108,5 +114,5 @@ async def test_check_channel_access_rate_limit_message() -> None:
     ok, error_text = await service.check_channel_access(-100126)
 
     assert not ok
-    assert "Bot请求过于频繁" in str(error_text)
+    assert "Bot 请求过于频繁" in str(error_text)
     assert db.marked == []
