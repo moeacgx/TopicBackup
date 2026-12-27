@@ -841,15 +841,25 @@ class TelegramManager:
         return NotificationTarget.from_env(self.settings)
 
     @staticmethod
-    def _describe_notification_error(exc: Exception, thread_id: int | None) -> str:
-        raw = str(exc).strip() or "未知错误"
-        low = raw.lower()
+    def describe_notification_error(exc: Exception, thread_id: int | None) -> str:
+        """只返回适合面板展示的错误，避免泄露请求地址中的 Bot 令牌。"""
+        low = str(exc).lower()
+        if "bot_token 未配置" in low:
+            return "请先配置 Telegram Bot 令牌。"
+        if "unauthorized" in low:
+            return "Telegram Bot 认证失败，请检查令牌。"
+        if "too many requests" in low:
+            return "Telegram 限制了发送频率，请稍后再试。"
+        if "timed out" in low or "timeout" in low:
+            return "Telegram 请求超时，请先检查目标会话是否已收到消息。"
         if (
             "message thread not found" in low
             or "thread not found" in low
             or "thread_invalid" in low
             or "topic not found" in low
             or "topic deleted" in low
+            or "topic closed" in low
+            or "topic invalid" in low
             or "topic_closed" in low
             or "topic_deleted" in low
             or "topic_id_invalid" in low
@@ -858,12 +868,9 @@ class TelegramManager:
             or "message thread id is invalid" in low
             or "invalid message_thread_id" in low
         ):
-            return (
-                f"接收话题无效或已被删除（话题 ID：{thread_id}），已停止发送，"
-                f"不会改发到默认会话。原始错误：{raw}"
-            )
+            return f"接收话题不可用，请检查话题 ID（{thread_id}）和话题状态。"
         if "chat not found" in low:
-            return f"接收通知的群或频道不存在。原始错误：{raw}"
+            return "找不到接收通知的群或频道，请检查 ID 和 Bot 是否已加入。"
         if any(
             marker in low
             for marker in (
@@ -877,8 +884,18 @@ class TelegramManager:
                 "forbidden",
             )
         ):
-            return f"Bot 没有在通知目标中发言或发帖的权限。原始错误：{raw}"
-        return f"发送失败：{raw}"
+            return "Bot 没有在通知目标中发言或发帖的权限。"
+        return "Telegram 通知发送失败，请查看服务日志。"
+
+    async def send_rich_notification(self, target: NotificationTarget, message: BotNotification) -> None:
+        if target.chat_id is None:
+            raise ValueError("请填写接收通知的群或频道 ID")
+        await self._bot_api.send_rich_message(
+            target.chat_id,
+            message.rich_html,
+            fallback_html=message.fallback_html,
+            message_thread_id=target.message_thread_id,
+        )
 
     async def send_notification(self, message: str | BotNotification) -> bool:
         target = self._notification_target()
@@ -890,12 +907,7 @@ class TelegramManager:
             return False
         try:
             if isinstance(message, BotNotification):
-                await self._bot_api.send_rich_message(
-                    target.chat_id,
-                    message.rich_html,
-                    fallback_html=message.fallback_html,
-                    message_thread_id=target.message_thread_id,
-                )
+                await self.send_rich_notification(target, message)
             else:
                 await self._bot_api.send_message(
                     target.chat_id, text, message_thread_id=target.message_thread_id
@@ -903,11 +915,12 @@ class TelegramManager:
             return True
         except Exception as exc:
             logger.error(
-                "发送 Telegram 通知失败(chat_id=%s, message_thread_id=%s, 模式=%s): %s",
+                "发送 Telegram 通知失败(chat_id=%s, message_thread_id=%s, 模式=%s): %s 原始错误：%s",
                 target.chat_id,
                 target.message_thread_id,
                 "话题" if target.message_thread_id is not None else "普通会话",
-                self._describe_notification_error(exc, target.message_thread_id),
+                self.describe_notification_error(exc, target.message_thread_id),
+                exc,
             )
             return False
 

@@ -31,6 +31,18 @@ class NotificationTarget:
             return cls(chat_id=settings.notify_chat_id, source="env")
         return cls()
 
+    @classmethod
+    def from_panel(
+        cls, *, chat_id: object, topic_enabled: bool, message_thread_id: object = ""
+    ) -> "NotificationTarget":
+        chat = validate_notify_chat_id(chat_id)
+        thread = None
+        if chat is not None and topic_enabled:
+            thread = validate_notify_thread_id(message_thread_id)
+            if thread is None:
+                raise ValueError("开启话题模式时必须填写正整数话题 ID")
+        return cls(chat_id=chat, message_thread_id=thread, source="panel")
+
     @property
     def enabled(self) -> bool:
         return self.chat_id is not None
@@ -113,26 +125,17 @@ class NotificationSettingsService:
         topic_enabled: bool,
         message_thread_id: object = "",
     ) -> dict[str, Any]:
-        chat_value = validate_notify_chat_id(chat_id)
-        thread_value: int | None = None
-        if chat_value is not None and topic_enabled:
-            thread_value = validate_notify_thread_id(message_thread_id)
-            if thread_value is None:
-                raise ValueError("开启话题模式时必须填写正整数话题 ID")
+        target = NotificationTarget.from_panel(
+            chat_id=chat_id, topic_enabled=topic_enabled, message_thread_id=message_thread_id
+        )
         async with self._lock:
             await self.db.set_settings(
                 {
-                    self.KEY_CHAT_ID: "" if chat_value is None else str(chat_value),
-                    self.KEY_MESSAGE_THREAD_ID: (
-                        "" if thread_value is None else str(thread_value)
-                    ),
+                    self.KEY_CHAT_ID: str(target.chat_id or ""),
+                    self.KEY_MESSAGE_THREAD_ID: str(target.message_thread_id or ""),
                 }
             )
-            self._target = NotificationTarget(
-                chat_id=chat_value,
-                message_thread_id=thread_value,
-                source="panel",
-            )
+            self._target = target
             return self.to_dict()
 
     def to_dict(self) -> dict[str, Any]:
