@@ -339,6 +339,57 @@ function assertStandbyModalIntact(html, label) {
   }
 }
 
+function hasDisabledInput(html, inputMarker) {
+  const markerIndex = html.indexOf(inputMarker);
+  if (markerIndex < 0) {
+    return false;
+  }
+  const tagStart = html.lastIndexOf("<input", markerIndex);
+  const tagEnd = html.indexOf(">", markerIndex);
+  return (
+    tagStart >= 0 &&
+    tagEnd > markerIndex &&
+    html.slice(tagStart, tagEnd).includes(" disabled")
+  );
+}
+
+function assertTopicSubmitting(label) {
+  const html = modal.innerHTML;
+  if (
+    !modal.open ||
+    !hasDisabledInput(html, 'data-input="topic-channel"') ||
+    !html.includes('data-action="topic-save" disabled') ||
+    !html.includes("保存中...")
+  ) {
+    throw new Error(label + ": topic controls were not disabled during submit: " + html);
+  }
+}
+
+function assertTopicEditable(label) {
+  const html = modal.innerHTML;
+  if (
+    !modal.open ||
+    hasDisabledInput(html, 'data-input="topic-channel"') ||
+    html.includes('data-action="topic-save" disabled') ||
+    html.includes("保存中...") ||
+    !html.includes("保存设置")
+  ) {
+    throw new Error(label + ": topic modal did not return to editable state: " + html);
+  }
+}
+
+function assertWizardSubmitting(label) {
+  const html = modal.innerHTML;
+  if (
+    !modal.open ||
+    !hasDisabledInput(html, 'data-input="wizard-channel"') ||
+    !html.includes('data-action="wizard-next" disabled') ||
+    !html.includes("绑定中...")
+  ) {
+    throw new Error(label + ": wizard controls were not disabled during submit: " + html);
+  }
+}
+
 (async () => {
   await new Promise((resolve) => setTimeout(resolve, 0));
 
@@ -346,6 +397,7 @@ function assertStandbyModalIntact(html, label) {
   resetWizard();
   const firstAdvance = vm.runInContext("wizardAdvance(__button)", context);
   await waitForPreview("snapshot scenario");
+  assertWizardSubmitting("snapshot preview");
 
   vm.runInContext("wizardPrev()", context);
   await vm.runInContext(
@@ -434,6 +486,36 @@ function assertStandbyModalIntact(html, label) {
   }
   if (vm.runInContext("state.wizard", context) !== null) {
     throw new Error("wizard was not cleared after success");
+  }
+
+  // 向导首次建组（无 existingGroupId）提交期间，目标频道输入框也应保持禁用。
+  resetWizard();
+  vm.runInContext("state.wizard.existingGroupId = null;", context);
+  holdNextRequest(
+    (url, method) => url === "/api/source-groups" && method === "POST",
+    "wizard first create disabled"
+  );
+  const firstCreatePending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForHeldRequest("wizard first create disabled");
+  assertWizardSubmitting("wizard first create disabled");
+  resolveHeldRequest(makeResponse({ id: 77, title: "G" }));
+  await firstCreatePending;
+  findRequest(
+    (item) => item.url === "/api/source-groups/77/sync-topics" && item.method === "POST",
+    "wizard first create disabled"
+  );
+  findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "wizard first create disabled"
+  );
+  findRequest(
+    (item) => item.url === "/api/topics/77/1/enabled",
+    "wizard first create disabled"
+  );
+  if (toastEl.textContent !== "已启用「话题A」备份") {
+    throw new Error(
+      "wizard first create disabled toast mismatch: " + toastEl.textContent
+    );
   }
 
   // 向导首次绑定需清理时，正常确认后应继续创建、同步、绑定并启用。
@@ -639,6 +721,7 @@ function assertStandbyModalIntact(html, label) {
   );
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic other modal close");
+  assertTopicSubmitting("topic other modal close preview");
   resolvePreview(
     bindPreview({
       existing_binding: false,
@@ -675,6 +758,48 @@ function assertStandbyModalIntact(html, label) {
   }
   if (vm.runInContext("state.topicModal", context) !== null) {
     throw new Error("topic other modal close did not clear state");
+  }
+
+  // 预览等待期间点击解除绑定并取消，随后预览失败时应恢复可编辑界面。
+  resetTopicModal();
+  vm.runInContext(
+    `state.bindings = [{
+       source_group_id: 55,
+       topic_id: 1,
+       active: 1,
+       channel_chat_id: -100777,
+       channel_title: "频道A"
+     }];
+     state.topicModal.channelValue = "@bad";
+     renderTopicModal();`,
+    context
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic preview failure after unbind cancel");
+  assertTopicSubmitting("topic preview failure after unbind cancel");
+  const unbindPending = vm.runInContext("unbindTopic()", context);
+  await waitForModalText("解除绑定？", "topic preview failure after unbind cancel");
+  await vm.runInContext('handleAction("modal-cancel", {})', context);
+  await unbindPending;
+  assertTopicSubmitting("topic preview failure after unbind cancel confirm");
+  resolvePreview(Promise.reject(new Error("preview failed")));
+  await pending;
+  if (toastEl.textContent !== "检查目标频道失败：preview failed") {
+    throw new Error(
+      "unbind cancel preview failure toast mismatch: " + toastEl.textContent
+    );
+  }
+  if (modalError.textContent !== "preview failed") {
+    throw new Error(
+      "unbind cancel preview failure modal error mismatch: " + modalError.textContent
+    );
+  }
+  assertTopicEditable("unbind cancel preview failure");
+  if (!modal.innerHTML.includes('value="@bad"')) {
+    throw new Error("topic editable UI lost channel value: " + modal.innerHTML);
+  }
+  if (vm.runInContext("state.topicModal && state.topicModal.saving", context) !== false) {
+    throw new Error("topic saving flag was not cleared after preview failure");
   }
 
   // 向导确认换绑后保持新弹窗（含删除确认）打开，原操作成功不得关闭或清理其 resolver。

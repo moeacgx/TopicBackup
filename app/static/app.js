@@ -2126,10 +2126,8 @@ async function saveTopic(button) {
   if (tm.saving) {
     return;
   }
-  tm.saving = true;
   const channelRef = String(tm.channelValue || "").trim();
   if (!channelRef) {
-    tm.saving = false;
     setModalError("请填写目标频道");
     const input = document.querySelector('#modal [data-input="topic-channel"]');
     if (input) {
@@ -2137,8 +2135,9 @@ async function saveTopic(button) {
     }
     return;
   }
+  tm.saving = true;
   setModalError("");
-  setBusy(button, true, "检查中...");
+  renderTopicModal();
   let preview;
   try {
     preview = await api("/api/bindings/preview", {
@@ -2159,7 +2158,7 @@ async function saveTopic(button) {
       state.topicModal = null;
       return;
     }
-    setBusy(button, false);
+    renderTopicModal();
     setModalError(errorMessage(error));
     return;
   }
@@ -2199,7 +2198,6 @@ async function saveTopic(button) {
     preview.reactivated ||
     (preview.same_target && !preview.binding_active)
   );
-  setBusy(button, true, "保存中...");
   try {
     const result = await api("/api/bindings", {
       method: "POST",
@@ -2255,7 +2253,6 @@ async function saveTopic(button) {
       state.topicModal = null;
       return;
     }
-    setBusy(button, false);
     renderTopicModal();
     setModalError(errorMessage(error));
   }
@@ -2626,13 +2623,8 @@ async function wizardAdvance(button) {
     setModalError("请填写目标频道");
     return;
   }
-  document
-    .querySelectorAll('#modal [data-action="wizard-prev"], #modal input[data-change="wizard-topic"]')
-    .forEach((element) => {
-      element.disabled = true;
-    });
-  setBusy(button, true, "绑定中...");
   setModalError("");
+  renderWizardDialog();
   try {
     if (submission.existingGroupId) {
       const preview = await api("/api/bindings/preview", {
@@ -2732,7 +2724,6 @@ async function wizardAdvance(button) {
     }
     renderWizardDialog();
     setModalError(errorMessage(error));
-    setBusy(button, false);
   }
 }
 
