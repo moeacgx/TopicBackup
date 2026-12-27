@@ -85,11 +85,14 @@ async def bind_topic(payload: BindRequest, request: Request):
         username_checked=True,
     )
     existing_binding = await state.db.get_binding(payload.source_group_id, payload.topic_id)
+    binding_was_active = bool(
+        existing_binding and int(existing_binding.get("active", 0)) == 1
+    )
     same_target = bool(
         existing_binding
-        and int(existing_binding.get("active", 0)) == 1
         and int(existing_binding.get("channel_chat_id") or 0) == int(channel_chat_id)
     )
+    reactivated = bool(same_target and not binding_was_active)
     binding = await state.db.upsert_binding(
         source_group_id=payload.source_group_id,
         topic_id=payload.topic_id,
@@ -113,6 +116,7 @@ async def bind_topic(payload: BindRequest, request: Request):
         "cleanup": cleanup,
         "same_target": same_target,
         "channel_changed": not same_target,
+        "reactivated": reactivated,
     }
 
 
@@ -130,15 +134,17 @@ async def preview_bind_topic(payload: BindRequest, request: Request):
         channel_ref,
     )
     existing_binding = await state.db.get_binding(payload.source_group_id, payload.topic_id)
-    has_active_binding = bool(
+    has_binding = existing_binding is not None
+    binding_active = bool(
         existing_binding and int(existing_binding.get("active", 0)) == 1
     )
     current_channel_chat_id = (
         int(existing_binding["channel_chat_id"]) if existing_binding else None
     )
     same_target = bool(
-        has_active_binding and current_channel_chat_id == channel_chat_id
+        existing_binding and current_channel_chat_id == channel_chat_id
     )
+    reactivated = bool(same_target and not binding_active)
     impact = await state.db.get_topic_recovery_impact(
         payload.source_group_id,
         payload.topic_id,
@@ -148,9 +154,11 @@ async def preview_bind_topic(payload: BindRequest, request: Request):
         "channel_chat_id": channel_chat_id,
         "channel_title": channel_title,
         "channel_username": channel_username or None,
-        "current_channel_chat_id": current_channel_chat_id if has_active_binding else None,
-        "existing_binding": has_active_binding,
+        "current_channel_chat_id": current_channel_chat_id,
+        "existing_binding": has_binding,
+        "binding_active": binding_active,
         "same_target": same_target,
+        "reactivated": reactivated,
         "requires_cleanup": not same_target,
         "impact": impact,
     }

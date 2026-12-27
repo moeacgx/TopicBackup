@@ -2114,7 +2114,7 @@ async function saveTopic(button) {
     setModalError(errorMessage(error));
     return;
   }
-  if (preview.same_target) {
+  if (preview.same_target && preview.binding_active) {
     tm.saving = false;
     state.topicModal = null;
     closeModal();
@@ -2129,7 +2129,10 @@ async function saveTopic(button) {
     renderTopicModal();
     return;
   }
-  const hadBinding = !!preview.existing_binding;
+  const reactivated = !!(
+    preview.reactivated ||
+    (preview.same_target && !preview.binding_active)
+  );
   setBusy(button, true, "保存中...");
   try {
     const result = await api("/api/bindings", {
@@ -2140,7 +2143,7 @@ async function saveTopic(button) {
         channel_ref: channelRef,
       }),
     });
-    if (!hadBinding) {
+    if (!preview.binding_active) {
       await api(
         `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/enabled`,
         { method: "POST", body: JSON.stringify({ enabled: true }) }
@@ -2162,7 +2165,7 @@ async function saveTopic(button) {
       extras.push(`标记停止运行中任务 ${cleanup.running_marked_stopping} 个`);
     }
     toast(
-      `${hadBinding ? "已保存话题绑定" : "已绑定并启用"}${extras.length ? `（${extras.join("，")}）` : ""}`,
+      `${reactivated ? "已重新绑定并启用" : preview.binding_active ? "已保存话题绑定" : "已绑定并启用"}${extras.length ? `（${extras.join("，")}）` : ""}`,
       "success"
     );
   } catch (error) {
@@ -2512,27 +2515,45 @@ async function wizardAdvance(button) {
     return;
   }
   wizard.saving = true;
-  const channelRef = String(wizard.channelRef || "").trim();
+  const submission = {
+    sourceRef: String(wizard.sourceRef || "").trim(),
+    existingGroupId: wizard.existingGroupId ?? null,
+    selectedTopicId: Number(wizard.selectedTopicId),
+    selectedTopicTitle: String(wizard.selectedTopicTitle || ""),
+    channelRef: String(wizard.channelRef || "").trim(),
+  };
+  const channelRef = submission.channelRef;
   if (!channelRef) {
     wizard.saving = false;
     setModalError("请填写目标频道");
     return;
   }
+  document
+    .querySelectorAll('#modal [data-action="wizard-prev"], #modal input[data-change="wizard-topic"]')
+    .forEach((element) => {
+      element.disabled = true;
+    });
   setBusy(button, true, "绑定中...");
   setModalError("");
   try {
-    if (wizard.existingGroupId) {
+    if (submission.existingGroupId) {
       const preview = await api("/api/bindings/preview", {
         method: "POST",
         body: JSON.stringify({
-          source_group_id: wizard.existingGroupId,
-          topic_id: wizard.selectedTopicId,
-          channel_ref: channelRef,
+          source_group_id: submission.existingGroupId,
+          topic_id: submission.selectedTopicId,
+          channel_ref: submission.channelRef,
         }),
       });
+      if (state.wizard !== wizard || !document.getElementById("modal")?.open) {
+        if (state.wizard === wizard) {
+          wizard.saving = false;
+        }
+        return;
+      }
       const confirmed = await confirmBindingPreview(preview, {
-        topicTitle: wizard.selectedTopicTitle,
-        channelRef,
+        topicTitle: submission.selectedTopicTitle,
+        channelRef: submission.channelRef,
       });
       if (!confirmed) {
         wizard.saving = false;
@@ -2542,7 +2563,7 @@ async function wizardAdvance(button) {
     }
     const group = await api("/api/source-groups", {
       method: "POST",
-      body: JSON.stringify({ chat_ref: wizard.sourceRef }),
+      body: JSON.stringify({ chat_ref: submission.sourceRef }),
     });
     wizard.groupId = group.id;
     await api(
@@ -2553,16 +2574,16 @@ async function wizardAdvance(button) {
       method: "POST",
       body: JSON.stringify({
         source_group_id: wizard.groupId,
-        topic_id: wizard.selectedTopicId,
-        channel_ref: channelRef,
+        topic_id: submission.selectedTopicId,
+        channel_ref: submission.channelRef,
       }),
     });
     await api(
-      `/api/topics/${encodeURIComponent(wizard.groupId)}/${encodeURIComponent(wizard.selectedTopicId)}/enabled`,
+      `/api/topics/${encodeURIComponent(wizard.groupId)}/${encodeURIComponent(submission.selectedTopicId)}/enabled`,
       { method: "POST", body: JSON.stringify({ enabled: true }) }
     );
     const groupId = wizard.groupId;
-    const topicTitle = wizard.selectedTopicTitle;
+    const topicTitle = submission.selectedTopicTitle;
     state.wizard = null;
     closeModal();
     state.page = 0;
@@ -2582,7 +2603,7 @@ async function wizardAdvance(button) {
 
 function wizardPrev() {
   const wizard = state.wizard;
-  if (!wizard) {
+  if (!wizard || wizard.saving) {
     return;
   }
   if (wizard.step > 0) {
@@ -3918,7 +3939,7 @@ async function handleChangeEvent(event) {
     return;
   }
   if (type === "wizard-topic") {
-    if (state.wizard) {
+    if (state.wizard && !state.wizard.saving) {
       state.wizard.selectedTopicId = Number(el.value);
       const topic = state.wizard.topics.find(
         (item) => Number(item.topic_id) === Number(el.value)
