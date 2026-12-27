@@ -16,6 +16,7 @@ const requests = [];
 let resolvePreview = null;
 let bindCleanup = {};
 let modalMarkup = "";
+let requestHold = null;
 const modalError = { textContent: "" };
 const toastEl = { textContent: "", className: "" };
 
@@ -112,6 +113,12 @@ const context = {
       }
     }
     requests.push({ url, method, body });
+    if (requestHold && requestHold.matcher(url, method) && !requestHold.resolve) {
+      return await new Promise((resolve, reject) => {
+        requestHold.resolve = resolve;
+        requestHold.reject = reject;
+      });
+    }
     if (url === "/api/bindings/preview") {
       return await new Promise((resolve) => {
         resolvePreview = resolve;
@@ -175,7 +182,7 @@ const context = {
 vm.createContext(context);
 vm.runInContext(code, context);
 
-function resetWizard() {
+function resetBase() {
   context.__button = {
     dataset: {},
     disabled: false,
@@ -188,6 +195,7 @@ function resetWizard() {
   toastEl.textContent = "";
   toastEl.className = "";
   bindCleanup = {};
+  requestHold = null;
   resolvePreview = null;
   requests.length = 0;
   vm.runInContext(
@@ -196,9 +204,19 @@ function resetWizard() {
        toastTimer = null;
      }
      state.page = 0;
+     state.sourceGroups = [{ id: 55, title: "测试组", enabled: 1 }];
      state.topics = [];
+     state.bindings = [];
      state.topicModal = null;
-     state.wizard = {
+     state.wizard = null;`,
+    context
+  );
+}
+
+function resetWizard() {
+  resetBase();
+  vm.runInContext(
+    `state.wizard = {
        step: 2,
        saving: false,
        groupId: null,
@@ -213,7 +231,18 @@ function resetWizard() {
        selectedTopicId: 1,
        selectedTopicTitle: "话题A",
        channelRef: "@chan"
-     };`,
+     };
+     renderWizardDialog();`,
+    context
+  );
+}
+
+function resetTopicModal() {
+  resetBase();
+  vm.runInContext(
+    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
+     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };
+     renderTopicModal();`,
     context
   );
 }
@@ -243,6 +272,38 @@ async function confirmDialog(fragment, label) {
     throw new Error(label + ": confirm dialog has no modal resolver");
   }
   await vm.runInContext('handleAction("modal-confirm", {})', context);
+}
+
+function holdNextRequest(matcher, label) {
+  requestHold = { matcher, label, resolve: null, reject: null };
+}
+
+async function waitForHeldRequest(label) {
+  for (let index = 0; index < 50; index += 1) {
+    if (requestHold && requestHold.resolve) {
+      return;
+    }
+    await new Promise((resolve) => setTimeout(resolve, 1));
+  }
+  throw new Error(label + ": held request was not issued");
+}
+
+function resolveHeldRequest(response) {
+  if (!requestHold || !requestHold.resolve) {
+    throw new Error("no held request to resolve");
+  }
+  const hold = requestHold;
+  requestHold = null;
+  hold.resolve(response);
+}
+
+function rejectHeldRequest(error) {
+  if (!requestHold || !requestHold.reject) {
+    throw new Error("no held request to reject");
+  }
+  const hold = requestHold;
+  requestHold = null;
+  hold.reject(error);
 }
 
 function findRequest(predicate, label) {
@@ -334,6 +395,10 @@ function assertStandbyModalIntact(html, label) {
   );
   const sourceGroupRequest = findRequest(
     (item) => item.url === "/api/source-groups" && item.method === "POST",
+    "snapshot scenario"
+  );
+  findRequest(
+    (item) => item.url === "/api/source-groups/77/sync-topics" && item.method === "POST",
     "snapshot scenario"
   );
   const bindRequest = findRequest(
@@ -430,13 +495,8 @@ function assertStandbyModalIntact(html, label) {
   }
 
   // 话题设置正常确认换绑后应完成绑定，并按接口清理结果显示提示。
-  resetWizard();
+  resetTopicModal();
   bindCleanup = { banned_deleted: 1, queue_deleted: 2 };
-  vm.runInContext(
-    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
-     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
-    context
-  );
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic rebind confirm");
   resolvePreview(
@@ -477,13 +537,8 @@ function assertStandbyModalIntact(html, label) {
   }
 
   // 话题设置确认清理遗留记录后应绑定并启用该话题。
-  resetWizard();
+  resetTopicModal();
   bindCleanup = { banned_deleted: 2, queue_deleted: 1 };
-  vm.runInContext(
-    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
-     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
-    context
-  );
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic cleanup confirm");
   resolvePreview(
@@ -532,6 +587,180 @@ function assertStandbyModalIntact(html, label) {
     throw new Error("topic cleanup success toast mismatch: " + toastEl.textContent);
   }
 
+  // 向导确认换绑提交中打开并关闭其他弹窗，不应中断原向导后续绑定与启用。
+  resetWizard();
+  holdNextRequest(
+    (url, method) => url === "/api/source-groups/77/sync-topics" && method === "POST",
+    "wizard other modal close"
+  );
+  pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard other modal close");
+  resolvePreview(
+    bindPreview({
+      existing_binding: true,
+      binding_active: true,
+      current_channel_chat_id: -100123,
+    })
+  );
+  await confirmDialog("更换目标频道？", "wizard other modal close");
+  await waitForHeldRequest("wizard other modal close");
+  if (!modal.open || !modal.innerHTML.includes("绑定中...")) {
+    throw new Error(
+      "wizard submitting UI was not restored after confirm: " + modal.innerHTML
+    );
+  }
+  vm.runInContext("openGroupOptions(55)", context);
+  if (!modal.innerHTML.includes("测试组")) {
+    throw new Error("wizard other modal was not opened: " + modal.innerHTML);
+  }
+  vm.runInContext("modalDismiss()", context);
+  resolveHeldRequest(makeResponse({ ok: true, topics: [] }));
+  await pending;
+  findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "wizard other modal close"
+  );
+  findRequest(
+    (item) => item.url === "/api/topics/77/1/enabled",
+    "wizard other modal close"
+  );
+  if (toastEl.textContent !== "已启用「话题A」备份") {
+    throw new Error("wizard other modal close toast mismatch: " + toastEl.textContent);
+  }
+  if (vm.runInContext("state.wizard", context) !== null) {
+    throw new Error("wizard other modal close did not clear state");
+  }
+
+  // 话题设置确认清理提交中打开并关闭其他弹窗，关闭不应取消原话题提交与启用。
+  resetTopicModal();
+  holdNextRequest(
+    (url, method) => url === "/api/bindings" && method === "POST",
+    "topic other modal close"
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic other modal close");
+  resolvePreview(
+    bindPreview({
+      existing_binding: false,
+      binding_active: false,
+      impact: {
+        queued_tasks: 1,
+        running_tasks: 0,
+        stopping_tasks: 0,
+        banned_records: 2,
+      },
+    })
+  );
+  await confirmDialog("清理并绑定频道？", "topic other modal close");
+  await waitForHeldRequest("topic other modal close");
+  if (
+    !modal.open ||
+    !modal.innerHTML.includes("保存中...") ||
+    !modal.innerHTML.includes('data-action="topic-save" disabled')
+  ) {
+    throw new Error(
+      "topic submitting UI was not restored after confirm: " + modal.innerHTML
+    );
+  }
+  vm.runInContext("openGroupOptions(55)", context);
+  vm.runInContext("modalDismiss()", context);
+  resolveHeldRequest(makeResponse({ ok: true, cleanup: {} }));
+  await pending;
+  findRequest(
+    (item) => item.url === "/api/topics/55/1/enabled",
+    "topic other modal close"
+  );
+  if (toastEl.textContent !== "已绑定并启用") {
+    throw new Error("topic other modal close toast mismatch: " + toastEl.textContent);
+  }
+  if (vm.runInContext("state.topicModal", context) !== null) {
+    throw new Error("topic other modal close did not clear state");
+  }
+
+  // 向导确认换绑后保持新弹窗（含删除确认）打开，原操作成功不得关闭或清理其 resolver。
+  resetWizard();
+  holdNextRequest(
+    (url, method) => url === "/api/source-groups/77/sync-topics" && method === "POST",
+    "wizard delete confirm hold"
+  );
+  pending = vm.runInContext("wizardAdvance(__button)", context);
+  await waitForPreview("wizard delete confirm hold");
+  resolvePreview(
+    bindPreview({
+      existing_binding: true,
+      binding_active: true,
+      current_channel_chat_id: -100123,
+    })
+  );
+  await confirmDialog("更换目标频道？", "wizard delete confirm hold");
+  await waitForHeldRequest("wizard delete confirm hold");
+  vm.runInContext("openGroupOptions(55)", context);
+  const deletePending = vm.runInContext("deleteGroup(55)", context);
+  await waitForModalText("删除任务组？", "wizard delete confirm hold");
+  const deleteConfirmHtml = modal.innerHTML;
+  if (!vm.runInContext("!!modalResolver", context)) {
+    throw new Error("delete confirm modal resolver was not created");
+  }
+  resolveHeldRequest(makeResponse({ ok: true, topics: [] }));
+  await pending;
+  findRequest(
+    (item) => item.url === "/api/bindings" && item.method === "POST",
+    "wizard delete confirm hold"
+  );
+  if (!modal.open || modal.innerHTML !== deleteConfirmHtml) {
+    throw new Error("original wizard success closed or overwrote delete confirm");
+  }
+  if (!vm.runInContext("!!modalResolver", context)) {
+    throw new Error("original wizard success cleared unrelated modalResolver");
+  }
+  if (toastEl.textContent !== "已启用「话题A」备份") {
+    throw new Error("wizard delete confirm hold toast mismatch: " + toastEl.textContent);
+  }
+  await vm.runInContext('handleAction("modal-cancel", {})', context);
+  await deletePending;
+
+  // 话题设置确认换绑后保持其他弹窗打开，原操作失败不得覆盖新弹窗。
+  resetTopicModal();
+  holdNextRequest(
+    (url, method) => url === "/api/bindings" && method === "POST",
+    "topic failure other modal"
+  );
+  pending = vm.runInContext("saveTopic(__button)", context);
+  await waitForPreview("topic failure other modal");
+  resolvePreview(
+    bindPreview({
+      existing_binding: true,
+      binding_active: true,
+      current_channel_chat_id: -100123,
+    })
+  );
+  await confirmDialog("更换目标频道？", "topic failure other modal");
+  await waitForHeldRequest("topic failure other modal");
+  if (!modal.open || !modal.innerHTML.includes("保存中...")) {
+    throw new Error(
+      "topic submitting UI was not restored for failure case: " + modal.innerHTML
+    );
+  }
+  vm.runInContext("openGroupOptions(55)", context);
+  const otherModalHtml = modal.innerHTML;
+  rejectHeldRequest(new Error("bind failed"));
+  await pending;
+  if (!modal.open || modal.innerHTML !== otherModalHtml) {
+    throw new Error("topic failure overwrote other modal");
+  }
+  if (modalError.textContent !== "") {
+    throw new Error("topic failure wrote error into other modal: " + modalError.textContent);
+  }
+  if (toastEl.textContent !== "保存话题失败：bind failed") {
+    throw new Error("topic failure other modal toast mismatch: " + toastEl.textContent);
+  }
+  if (vm.runInContext("state.topicModal", context) !== null) {
+    throw new Error("topic failure other modal did not clear old topic state");
+  }
+  if (requests.some((item) => item.url.includes("/enabled"))) {
+    throw new Error("failed topic bind should not call enabled");
+  }
+
   // 有效向导提交中的预览失败应显示 Toast 与弹窗错误，并保留向导。
   resetWizard();
   pending = vm.runInContext("wizardAdvance(__button)", context);
@@ -552,12 +781,7 @@ function assertStandbyModalIntact(html, label) {
   }
 
   // 有效话题设置的预览失败应显示 Toast 与弹窗错误，并保留话题弹窗。
-  resetWizard();
-  vm.runInContext(
-    `state.topics = [{ source_group_id: 55, topic_id: 1, title: "话题A" }];
-     state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };`,
-    context
-  );
+  resetTopicModal();
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic valid failure");
   resolvePreview(Promise.reject(new Error("topic preview failed")));
@@ -606,11 +830,7 @@ function assertStandbyModalIntact(html, label) {
   }
 
   // 话题设置预览挂起时关闭弹窗并打开其他弹窗，成功结果不应继续绑定或启用。
-  resetWizard();
-  vm.runInContext(
-    'state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };',
-    context
-  );
+  resetTopicModal();
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic close success");
   await vm.runInContext('handleAction("modal-close", {})', context);
@@ -625,11 +845,7 @@ function assertStandbyModalIntact(html, label) {
   }
 
   // 话题设置预览失败时，已关闭的弹窗不应被重新打开或写入迟到错误。
-  resetWizard();
-  vm.runInContext(
-    'state.topicModal = { groupId: 55, topicId: 1, channelValue: "@chan" };',
-    context
-  );
+  resetTopicModal();
   pending = vm.runInContext("saveTopic(__button)", context);
   await waitForPreview("topic close failure");
   vm.runInContext("modalDismiss()", context);

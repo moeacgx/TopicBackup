@@ -90,6 +90,7 @@ const state = {
 
 let modalResolver = null;
 let toastTimer = null;
+let modalRenderSeq = 0;
 
 function icon(key, cls = "") {
   return `<svg aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="${
@@ -233,6 +234,7 @@ function setModal({ title, body = "", footer = "" }) {
   if (!modal) {
     return;
   }
+  modalRenderSeq += 1;
   modal.innerHTML = `
     <div class="top between">
       <h2 id="modal-heading">${esc(title)}</h2>
@@ -272,11 +274,11 @@ function modalDismiss() {
 }
 
 function cancelModalOperations() {
-  if (state.wizard) {
+  if (state.wizard && state.wizard.modalToken === modalRenderSeq) {
     state.wizard.cancelled = true;
     state.wizard = null;
   }
-  if (state.topicModal) {
+  if (state.topicModal && state.topicModal.modalToken === modalRenderSeq) {
     state.topicModal.cancelled = true;
     state.topicModal = null;
   }
@@ -288,6 +290,14 @@ function wizardSubmissionActive(wizard) {
 
 function topicModalActive(tm) {
   return state.topicModal === tm && !tm.cancelled;
+}
+
+function wizardOwnsModal(wizard) {
+  return wizardSubmissionActive(wizard) && wizard.modalToken === modalRenderSeq;
+}
+
+function topicModalOwns(tm) {
+  return topicModalActive(tm) && tm.modalToken === modalRenderSeq;
 }
 
 function resolveModal(result) {
@@ -1655,6 +1665,8 @@ function renderTopicModal() {
   const binding = getBinding(tm.groupId, tm.topicId);
   const hasBinding = !!binding;
   const topicTitle = String(topic.title || `话题 ${topic.topic_id}`);
+  const saving = !!tm.saving;
+  const disabled = saving ? " disabled" : "";
   const avatarConfigured = !!(topic.avatar_path && String(topic.avatar_path).trim());
   const avatarVersion = encodeURIComponent(topic.avatar_updated_at || topic.updated_at || "");
   const avatarUrl = avatarConfigured
@@ -1665,30 +1677,31 @@ function renderTopicModal() {
       <summary>话题头像${icon("right", "fold")}</summary>
       <div class="body">
         ${avatarConfigured ? `<img class="topic-avatar-preview" src="${esc(avatarUrl)}" alt="话题头像预览" />` : ""}
-        <label class="field">选择本地图片<input id="topic-photo" type="file" accept="image/*" /></label>
+        <label class="field">选择本地图片<input id="topic-photo" type="file" accept="image/*"${disabled} /></label>
         <small>${avatarConfigured ? "已配置头像，绑定或恢复频道时会同步。" : "支持 JPG/PNG/WebP，最大 15MB。"}</small>
         <div class="line" style="margin-top:12px">
-          <button type="button" class="outline sm" data-action="topic-upload-avatar">${avatarConfigured ? "更新头像" : "上传头像"}</button>
-          ${avatarConfigured ? `<button type="button" class="red sm" data-action="topic-clear-avatar">清除头像</button>` : ""}
+          <button type="button" class="outline sm" data-action="topic-upload-avatar"${disabled}>${avatarConfigured ? "更新头像" : "上传头像"}</button>
+          ${avatarConfigured ? `<button type="button" class="red sm" data-action="topic-clear-avatar"${disabled}>清除头像</button>` : ""}
         </div>
       </div>
     </details>
   `;
   const ops = hasBinding
     ? `
-      <button type="button" class="option" data-action="topic-backfill">${icon("timer")}回补历史消息${icon("right", "fold")}</button>
-      <button type="button" class="option red" data-action="topic-unbind">${icon("close")}解除绑定${icon("right", "fold")}</button>
+      <button type="button" class="option" data-action="topic-backfill"${disabled}>${icon("timer")}回补历史消息${icon("right", "fold")}</button>
+      <button type="button" class="option red" data-action="topic-unbind"${disabled}>${icon("close")}解除绑定${icon("right", "fold")}</button>
     `
     : "";
   const body = `
     <p class="muted">${esc(group.title || "未命名任务组")}　/　# ${esc(topicTitle)}</p>
-    <label class="field">目标频道<input data-input="topic-channel" value="${esc(tm.channelValue)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off" /></label>
+    <label class="field">目标频道<input data-input="topic-channel" value="${esc(tm.channelValue)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
     <div class="note">绑定后会将频道标题同步为「${esc(topicTitle)}」。配置了话题头像时也会同步头像。</div>
     ${avatarBox}
     ${ops}
   `;
-  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save">${hasBinding ? "保存设置" : "绑定并启用"}</button>`;
+  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save"${disabled}>${saving ? "保存中..." : hasBinding ? "保存设置" : "绑定并启用"}</button>`;
   setModal({ title: hasBinding ? "管理话题" : "绑定频道", body, footer });
+  tm.modalToken = modalRenderSeq;
 }
 
 function openTopicModal(groupId, topicId) {
@@ -1728,6 +1741,8 @@ function renderWizardDialog() {
   if (!wizard) {
     return;
   }
+  const saving = !!wizard.saving;
+  const disabled = saving ? " disabled" : "";
   const stepLabels = ["选择来源", "选择话题", "绑定频道"];
   const steps = `<div class="steps">${stepLabels
     .map(
@@ -1737,7 +1752,7 @@ function renderWizardDialog() {
     .join("")}</div>`;
   let content = "";
   if (wizard.step === 0) {
-    content = `<label class="field">源超级群<input data-input="wizard-source" value="${esc(wizard.sourceRef)}" placeholder="输入群 ID、@用户名或链接" autocomplete="off" /></label>`;
+    content = `<label class="field">源超级群<input data-input="wizard-source" value="${esc(wizard.sourceRef)}" placeholder="输入群 ID、@用户名或链接" autocomplete="off"${disabled} /></label>`;
   } else if (wizard.step === 1) {
     const topicsHtml = wizard.topics.length
       ? wizard.topics
@@ -1745,7 +1760,7 @@ function renderWizardDialog() {
             (topic) =>
               `<label class="choice"><input type="radio" name="wizard-topic" data-change="wizard-topic" value="${esc(topic.topic_id)}" ${
                 Number(wizard.selectedTopicId) === Number(topic.topic_id) ? "checked" : ""
-              } />${esc(topic.title || `话题 ${topic.topic_id}`)}</label>`
+              }${disabled} />${esc(topic.title || `话题 ${topic.topic_id}`)}</label>`
           )
           .join("")
       : `<div class="empty">该任务组暂无话题，请确认来源群已开启论坛话题且用户账号可访问。</div>`;
@@ -1753,18 +1768,25 @@ function renderWizardDialog() {
   } else {
     content = `
       <p class="muted">${esc(wizard.sourceTitle)}　/　# ${esc(wizard.selectedTopicTitle)}</p>
-      <label class="field">目标频道<input data-input="wizard-channel" value="${esc(wizard.channelRef)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off" /></label>
+      <label class="field">目标频道<input data-input="wizard-channel" value="${esc(wizard.channelRef)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
       <p class="note">确认后开始备份新消息。频道标题将同步为「${esc(wizard.selectedTopicTitle)}」，历史消息可在话题详情中回补。</p>
     `;
   }
-  const nextLabel = wizard.step === 0 ? "同步话题" : wizard.step === 1 ? "下一步" : "绑定并启用";
+  const nextLabel = saving
+    ? "绑定中..."
+    : wizard.step === 0
+      ? "同步话题"
+      : wizard.step === 1
+        ? "下一步"
+        : "绑定并启用";
   const backLabel = wizard.step > 0 ? "上一步" : "取消";
-  const nextDisabled = wizard.step === 1 && !wizard.selectedTopicId;
+  const nextDisabled = saving || (wizard.step === 1 && !wizard.selectedTopicId);
   const footer = `
-    <button type="button" class="outline" data-action="${wizard.step > 0 ? "wizard-prev" : "wizard-cancel"}">${backLabel}</button>
+    <button type="button" class="outline" data-action="${wizard.step > 0 ? "wizard-prev" : "wizard-cancel"}"${disabled}>${backLabel}</button>
     <button type="button" class="primary" data-action="wizard-next" ${nextDisabled ? "disabled" : ""}>${esc(nextLabel)}</button>
   `;
   setModal({ title: "新建任务组", body: steps + content, footer });
+  wizard.modalToken = modalRenderSeq;
 }
 
 function renderRangeFieldsHtml() {
@@ -2133,12 +2155,21 @@ async function saveTopic(button) {
       return;
     }
     showError(error, "检查目标频道失败");
+    if (!topicModalOwns(tm)) {
+      state.topicModal = null;
+      return;
+    }
     setBusy(button, false);
     setModalError(errorMessage(error));
     return;
   }
   if (!topicModalActive(tm)) {
     tm.saving = false;
+    return;
+  }
+  if (!topicModalOwns(tm)) {
+    tm.saving = false;
+    state.topicModal = null;
     return;
   }
   if (preview.same_target && preview.binding_active) {
@@ -2163,6 +2194,7 @@ async function saveTopic(button) {
     tm.saving = false;
     return;
   }
+  renderTopicModal();
   const reactivated = !!(
     preview.reactivated ||
     (preview.same_target && !preview.binding_active)
@@ -2191,9 +2223,12 @@ async function saveTopic(button) {
         return;
       }
     }
+    const ownsModal = topicModalOwns(tm);
     tm.saving = false;
     state.topicModal = null;
-    closeModal();
+    if (ownsModal) {
+      closeModal();
+    }
     await reloadAndRender();
     const cleanup = (result && result.cleanup) || {};
     const extras = [];
@@ -2216,6 +2251,10 @@ async function saveTopic(button) {
       return;
     }
     showError(error, "保存话题失败");
+    if (!topicModalOwns(tm)) {
+      state.topicModal = null;
+      return;
+    }
     setBusy(button, false);
     renderTopicModal();
     setModalError(errorMessage(error));
@@ -2533,6 +2572,10 @@ async function wizardAdvance(button) {
       if (!wizardSubmissionActive(wizard)) {
         return;
       }
+      if (!wizardOwnsModal(wizard)) {
+        state.wizard = null;
+        return;
+      }
       wizard.sourceRef = sourceRef;
       wizard.sourceChatId = preview.chat_id ?? null;
       wizard.existingGroupId = preview.existing_group_id ?? null;
@@ -2548,6 +2591,10 @@ async function wizardAdvance(button) {
         return;
       }
       showError(error, "预览来源群失败");
+      if (!wizardOwnsModal(wizard)) {
+        state.wizard = null;
+        return;
+      }
       setModalError(errorMessage(error));
       setBusy(button, false);
     }
@@ -2600,6 +2647,11 @@ async function wizardAdvance(button) {
         wizard.saving = false;
         return;
       }
+      if (!wizardOwnsModal(wizard)) {
+        wizard.saving = false;
+        state.wizard = null;
+        return;
+      }
       const confirmed = await confirmBindingPreview(preview, {
         topicTitle: submission.selectedTopicTitle,
         channelRef: submission.channelRef,
@@ -2616,6 +2668,7 @@ async function wizardAdvance(button) {
         wizard.saving = false;
         return;
       }
+      renderWizardDialog();
     }
     const group = await api("/api/source-groups", {
       method: "POST",
@@ -2654,10 +2707,13 @@ async function wizardAdvance(button) {
       wizard.saving = false;
       return;
     }
+    const ownsModal = wizardOwnsModal(wizard);
     const groupId = wizard.groupId;
     const topicTitle = submission.selectedTopicTitle;
     state.wizard = null;
-    closeModal();
+    if (ownsModal) {
+      closeModal();
+    }
     state.page = 0;
     state.filter = 0;
     state.query = "";
@@ -2670,6 +2726,10 @@ async function wizardAdvance(button) {
       return;
     }
     showError(error, "绑定频道失败");
+    if (!wizardOwnsModal(wizard)) {
+      state.wizard = null;
+      return;
+    }
     renderWizardDialog();
     setModalError(errorMessage(error));
     setBusy(button, false);
