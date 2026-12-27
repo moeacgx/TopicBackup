@@ -21,6 +21,7 @@ from app.services.clone_settings_service import CloneSettingsService
 from app.services.clone_service import CloneService
 from app.services.listener_service import ListenerService
 from app.services.monitor_service import MonitorService
+from app.services.notification_settings_service import NotificationSettingsService
 from app.services.bot_channel_sync_service import BotChannelSyncService
 from app.services.recovery_worker import RecoveryWorker
 from app.services.telegram_manager import TelegramManager
@@ -46,7 +47,12 @@ async def lifespan(app: FastAPI):
     db = Database(settings_obj.database_path)
     await db.init()
 
-    telegram = TelegramManager(settings_obj)
+    notification_settings_service = NotificationSettingsService(db, settings_obj)
+    await notification_settings_service.load()
+    telegram = TelegramManager(
+        settings_obj,
+        notification_settings=notification_settings_service,
+    )
     await telegram.start()
 
     topic_service = TopicService(db, telegram, settings_obj.topic_avatar_dir)
@@ -99,6 +105,7 @@ async def lifespan(app: FastAPI):
     app.state.settings = settings_obj
     app.state.db = db
     app.state.telegram = telegram
+    app.state.notification_settings = notification_settings_service
     app.state.topic_service = topic_service
     app.state.channel_service = channel_service
     app.state.clone_settings_service = clone_settings_service

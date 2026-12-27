@@ -2,16 +2,36 @@
 
 import asyncio
 import logging
+import math
+from contextlib import contextmanager
+from contextvars import ContextVar
 
 from telethon import TelegramClient
 from telethon.errors import InvalidBufferError
+from telethon.network.connection import ConnectionTcpAbridged, ConnectionTcpFull
 
 logger = logging.getLogger(__name__)
+_fail_on_flood = ContextVar("fail_on_telegram_flood", default=False)
+
+
+@contextmanager
+def fail_on_flood_wait():
+    """只关闭当前请求的自动等待，不影响并行的备份和登录。"""
+    token = _fail_on_flood.set(True)
+    try:
+        yield
+    finally:
+        _fail_on_flood.reset(token)
 
 
 class BoundedClient(TelegramClient):
     connect_timeout = 30
     reconnect_sleep = staticmethod(asyncio.sleep)
+
+    @TelegramClient.flood_sleep_threshold.getter
+    def flood_sleep_threshold(self):
+        # Telethon 捕获服务端限流时会再次读取客户端属性。
+        return 0 if _fail_on_flood.get() else super().flood_sleep_threshold
 
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
@@ -22,6 +42,7 @@ class BoundedClient(TelegramClient):
         self._probe = None
         self._failures = 0
         self._next_open = 0.0
+        self._login_retry_available = False
         self.reconnects = 0
         self.last_failure = 'none'
         # 1.41.2's default _start_reconnect drops the task handle. Keep it
@@ -65,7 +86,7 @@ class BoundedClient(TelegramClient):
         finally:
             self._probe = None
 
-    async def connect(self):
+    async def connect(self, *, for_login=False):
         # Telethon may reconnect recursively during a DC migration.
         if self._opening_task is asyncio.current_task():
             self._closing = False
@@ -73,16 +94,27 @@ class BoundedClient(TelegramClient):
         async with self._opening:
             if self.is_connected():
                 return
-            if self.loop.time() < self._next_open:
-                raise ConnectionError('Telegram reconnect cooldown')
+            remaining = self._next_open - self.loop.time()
+            if for_login and self._login_retry_available:
+                # 初始化超时后，允许用户主动登录时用同一会话尝试一次精简传输。
+                self._connection = ConnectionTcpAbridged
+                self._login_retry_available = False
+            elif remaining > 0:
+                raise ConnectionError(f'Telegram 连接正在恢复，请在 {math.ceil(remaining)} 秒后重试')
             self._closing = False
             self._opening_task = asyncio.current_task()
             try:
-                async with asyncio.timeout(self.connect_timeout):
+                async with asyncio.timeout(10 if for_login else self.connect_timeout):
                     await super().connect()
+                self._login_retry_available = False
+                self._next_open = 0.0
                 self._failures = 0
             except (Exception, asyncio.CancelledError) as exc:
                 self._next_open = self.loop.time() + 30
+                if isinstance(exc, TimeoutError):
+                    self._login_retry_available = self._connection is ConnectionTcpFull
+                if self._connection is ConnectionTcpAbridged:
+                    self._connection = ConnectionTcpFull
                 if self.last_failure == 'none':
                     self.last_failure = type(exc).__name__
                 # Initialization hasn't finished. Do not persist empty update

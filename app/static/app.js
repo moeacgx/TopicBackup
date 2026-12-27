@@ -29,7 +29,17 @@ const SVG_PATHS = {
   folder: "M3 5h7l2 3h9v12H3z",
   timer: "M20 12a8 8 0 1 1-16 0 8 8 0 1 1 16 0 M12 8v5l3 1",
   ok: "M4 12l5 5L20 6",
+  bell: "M5 10a7 7 0 0 1 14 0c0 3 1 5 2 7H3c1-2 2-4 2-7 M10 20q2 3 4 0",
+  out: "M14 4h6v6M20 4L9 15M10 5H5a1 1 0 0 0-1 1v13a1 1 0 0 0 1 1h13a1 1 0 0 0 1-1v-5",
 };
+
+const TOPIC_AVATAR_FILTERS = ["all", "yes", "no"];
+const DEFAULT_USERNAME_PATTERN = "habit{字母:3}{数字:4}{时间戳}";
+const DEFAULT_AUTO_USERNAME_RETRIES = 3;
+const MAX_AUTO_USERNAME_RETRIES = 10;
+const MAX_USERNAME_PATTERN_LENGTH = 160;
+const USERNAME_PLACEHOLDER_RE = /\{(字母|数字)(?::([1-9][0-9]?))?\}|\{时间戳\}/g;
+const FINAL_USERNAME_RE = /^[a-zA-Z][a-zA-Z0-9_]*$/;
 
 const PERF_PROFILES = [
   { key: "saving", name: "节省", values: [1, 1, 1, 1] },
@@ -44,6 +54,101 @@ const PERF_LIMITS = [
   { name: "单文件上传", unit: "条连接", max: 8, hint: "每个文件的连接上限，小文件自动减少。" },
 ];
 const PERF_CLEANUP_OPTIONS = [1, 6, 12, 24, 48, 72];
+const NOTIFY_MAX_CHAT_ABS = 4503599627370495;
+const NOTIFY_MAX_THREAD_ID = 2147483647;
+const NOTIFY_EXAMPLES = [
+  {
+    event: "恢复完成",
+    topic: "设计灵感日刊",
+    summary: "已恢复 502 条，跳过 1 条。",
+    links: [
+      { label: "新频道", url: "https://t.me/demo_studio_new" },
+      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
+      { label: "源话题", url: "https://t.me/c/1234567892/42" },
+    ],
+    rows: [
+      ["任务组", "设计资料库"],
+      ["任务编号", "#824"],
+      ["消息范围", "#14499 至 #15001"],
+      ["续传断点", "#14498"],
+      ["新用户名", "@demo_studio_new"],
+    ],
+  },
+  {
+    event: "频道失效",
+    topic: "设计灵感日刊",
+    summary: "无法发帖，已加入恢复队列。",
+    links: [
+      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
+      { label: "源话题", url: "https://t.me/c/1234567892/42" },
+    ],
+    rows: [
+      ["任务组", "设计资料库"],
+      ["检测时间", "今天 14:26"],
+      ["失效原因", "机器人已失去发帖权限"],
+      ["任务编号", "#824"],
+    ],
+  },
+  {
+    event: "恢复停止",
+    topic: "设计灵感日刊",
+    summary: "已恢复 218 条，可从断点继续。",
+    links: [
+      { label: "新频道", url: "https://t.me/demo_studio_new" },
+      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
+      { label: "源话题", url: "https://t.me/c/1234567892/42" },
+    ],
+    rows: [
+      ["任务编号", "#824"],
+      ["停止原因", "管理员手动停止"],
+      ["最近断点", "#14716"],
+      ["剩余消息", "285 条"],
+    ],
+  },
+  {
+    event: "恢复失败",
+    topic: "设计灵感日刊",
+    summary: "新频道无法发帖，请检查权限。",
+    links: [
+      { label: "新频道", url: "https://t.me/demo_studio_new" },
+      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
+      { label: "源话题", url: "https://t.me/c/1234567892/42" },
+    ],
+    rows: [
+      ["任务编号", "#824"],
+      ["失败原因", "当前账号缺少在目标频道发布消息的权限。"],
+      ["重试次数", "3 次"],
+      ["最近断点", "#14716"],
+    ],
+  },
+  {
+    event: "用户名已更新",
+    topic: "设计灵感日刊",
+    summary: "新地址已启用。",
+    links: [
+      { label: "当前频道", url: "https://t.me/demo_studio" },
+      { label: "源话题", url: "https://t.me/c/1234567892/42" },
+    ],
+    rows: [
+      ["原用户名", "@demo_daily"],
+      ["新用户名", "@demo_studio"],
+      ["重试记录", "候选名被占用，第 2 次设置成功。"],
+    ],
+  },
+  {
+    event: "发现新版本",
+    topic: "TopicBackup",
+    summary: "可在系统设置中查看更新。",
+    links: [
+      { label: "版本说明", url: "https://github.com/moeacgx/TopicBackup/releases" },
+    ],
+    rows: [
+      ["当前版本", "v1.1.7"],
+      ["可用版本", "v1.1.8（示例）"],
+      ["更新源", "moeacgx/TopicBackup"],
+    ],
+  },
+];
 const QUEUE_STATUS_META = {
   pending: { label: "待执行", tone: "info" },
   running: { label: "执行中", tone: "warning" },
@@ -75,7 +180,16 @@ const state = {
     tempDir: "",
     saving: false,
   },
+  notify: {
+    saved: null,
+    draft: null,
+    saving: false,
+    exampleIndex: 0,
+    feedback: "",
+    error: "",
+  },
   filter: 0,
+  avatarFilter: "all",
   query: "",
   openedGroupId: null,
   openedQueueId: null,
@@ -229,11 +343,13 @@ function isEditingField() {
   return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT";
 }
 
-function setModal({ title, body = "", footer = "" }) {
+function setModal({ title, body = "", footer = "", login = null }) {
+  if (state.login !== login) clearLogin();
   const modal = document.getElementById("modal");
   if (!modal) {
     return;
   }
+  modal.classList?.remove("channel4");
   modalRenderSeq += 1;
   modal.innerHTML = `
     <div class="top between">
@@ -257,6 +373,10 @@ function setModalError(message) {
 }
 
 function closeModal() {
+  if (state.login) {
+    clearLogin();
+    document.getElementById("modal")?.replaceChildren();
+  }
   const modal = document.getElementById("modal");
   if (!modal || !modal.open) {
     return;
@@ -425,6 +545,7 @@ function applyPerfFromApi(data, force = false) {
 }
 
 async function loadAll() {
+  const savedNotify = state.notify.saved;
   const specs = [
     ["sourceGroups", "/api/source-groups"],
     ["topics", "/api/topics"],
@@ -434,12 +555,26 @@ async function loadAll() {
     ["banned", "/api/channels/banned"],
     ["authStatus", "/api/auth/status"],
     ["adminData", "/api/settings/bot-admins"],
+    ["notify", "/api/settings/telegram-notify"],
     ["updateStatus", "/api/update/status"],
   ];
   const results = await Promise.allSettled(specs.map(([, url]) => api(url)));
   let firstError = null;
   results.forEach((result, index) => {
     const key = specs[index][0];
+    if (key === "notify") {
+      // 保存开始前发出的查询可能更晚返回，避免把旧目标写回界面。
+      if (state.notify.saving || state.notify.saved !== savedNotify) return;
+      if (result.status === "fulfilled") {
+        if (!savedNotify) state.notify.error = "";
+        applyNotifyFromApi(result.value);
+      } else if (!savedNotify) {
+        state.notify.error = errorMessage(result.reason);
+      } else if (!firstError) {
+        firstError = result.reason;
+      }
+      return;
+    }
     if (result.status === "fulfilled") {
       state[key] = result.value;
     } else if (!firstError) {
@@ -503,15 +638,16 @@ function findTopic(groupId, topicId) {
   );
 }
 
-function getBinding(groupId, topicId) {
-  return (
-    state.bindings.find(
-      (item) =>
-        Number(item.source_group_id) === Number(groupId) &&
-        Number(item.topic_id) === Number(topicId) &&
-        Number(item.active) === 1
-    ) || null
+function findBinding(groupId, topicId) {
+  return state.bindings.find(
+    (item) => Number(item.source_group_id) === Number(groupId) &&
+      Number(item.topic_id) === Number(topicId)
   );
+}
+
+function getBinding(groupId, topicId) {
+  const binding = findBinding(groupId, topicId);
+  return Number(binding?.active) === 1 ? binding : null;
 }
 
 function topicsForGroup(groupId) {
@@ -596,6 +732,434 @@ function queueStatusMeta(status) {
   return QUEUE_STATUS_META[status] || { label: status || "未知状态", tone: "paused" };
 }
 
+/* ---------- 频道头像、链接与存活时间 ---------- */
+
+function topicAvatarConfigured(topic) {
+  return !!(topic && String(topic.avatar_path || "").trim());
+}
+
+function topicAvatarUrl(topic) {
+  if (!topicAvatarConfigured(topic)) {
+    return "";
+  }
+  const version = encodeURIComponent(String(topic.avatar_updated_at || ""));
+  return `/api/topics/${encodeURIComponent(topic.source_group_id)}/${encodeURIComponent(
+    topic.topic_id
+  )}/avatar?v=${version}`;
+}
+
+function topicAvatarPicture(topic, extraClass = "") {
+  const title = String((topic && topic.title) || "话题");
+  const extra = extraClass ? ` ${extraClass}` : "";
+  if (topicAvatarConfigured(topic)) {
+    return `<img class="pic4${extra}" src="${esc(topicAvatarUrl(topic))}" alt="${esc(
+      title
+    )} 头像" loading="lazy" decoding="async" />`;
+  }
+  return `<span class="pic4 missing${extra}" role="img" aria-label="未配置头像" title="未配置头像">${icon(
+    "image"
+  )}</span>`;
+}
+
+function channelUrlFor(chatId, username, providedUrl = "") {
+  const given = String(providedUrl || "").trim();
+  if (given) {
+    return given;
+  }
+  const rawUsername = String(username || "")
+    .trim()
+    .replace(/^https?:\/\/t\.me\//i, "")
+    .split(/[/?#]/, 1)[0]
+    .replace(/^@/, "");
+  if (/^[A-Za-z][A-Za-z0-9_]*$/.test(rawUsername)) {
+    return `https://t.me/${rawUsername}`;
+  }
+  const match = String(chatId ?? "").trim().match(/^-100(\d+)$/);
+  if (match) {
+    return `https://t.me/c/${match[1]}`;
+  }
+  return "";
+}
+
+function bindingChannelUrl(binding) {
+  if (!binding) {
+    return "";
+  }
+  return channelUrlFor(
+    binding.channel_chat_id,
+    binding.channel_username,
+    binding.channel_url
+  );
+}
+
+function previousBindingChannelUrl(binding) {
+  if (!binding) {
+    return "";
+  }
+  const previous = binding.previous && typeof binding.previous === "object"
+    ? binding.previous
+    : null;
+  return channelUrlFor(
+    (previous && previous.channel_chat_id) || binding.previous_channel_chat_id,
+    (previous && previous.channel_username) || binding.previous_channel_username,
+    (previous && previous.channel_url) || binding.previous_channel_url || ""
+  );
+}
+
+function channelLinkHtml(url) {
+  if (!url) {
+    return `<small class="muted">暂无频道链接</small>`;
+  }
+  return `<a class="url4" href="${esc(url)}" target="_blank" rel="noopener noreferrer" title="${esc(
+    url
+  )}"><span>${esc(url)}</span>${icon("out")}</a>`;
+}
+
+function formatLifecycleTime(value, full = false) {
+  if (!value) {
+    return "暂无记录";
+  }
+  const date = new Date(value);
+  if (Number.isNaN(date.getTime())) {
+    return "暂无记录";
+  }
+  const shifted = new Date(date.getTime() + 8 * 3600000).toISOString();
+  return `${full ? shifted.slice(0, 10) : shifted.slice(5, 10)} ${shifted.slice(11, 16)}`;
+}
+
+function durationLabel(start, end, { ongoing = false } = {}) {
+  if (!start) {
+    return "暂无记录";
+  }
+  const startMs = new Date(start).getTime();
+  if (Number.isNaN(startMs)) {
+    return "暂无记录";
+  }
+  let endMs;
+  if (end) {
+    endMs = new Date(end).getTime();
+    if (Number.isNaN(endMs) || endMs < startMs) {
+      return "暂无记录";
+    }
+  } else if (ongoing) {
+    endMs = Date.now();
+    if (endMs < startMs) {
+      return "暂无记录";
+    }
+  } else {
+    return "暂无记录";
+  }
+  const hours = Math.floor((endMs - startMs) / 3600000);
+  if (hours < 1) {
+    return "不足 1 小时";
+  }
+  if (hours < 24) {
+    return `${hours} 小时`;
+  }
+  const days = Math.floor(hours / 24);
+  const rest = hours % 24;
+  return `${days} 天${rest ? ` ${rest} 小时` : ""}`;
+}
+
+function bindingLifecycle(binding) {
+  const data = binding || {};
+  const previous = data.previous && typeof data.previous === "object" ? data.previous : null;
+  const previousBound =
+    (previous && (previous.bound_at || previous.bound)) ||
+    data.previous_bound_at ||
+    data.previous_bound ||
+    "";
+  const previousRestored =
+    (previous && (previous.restored_at || previous.restored)) ||
+    data.previous_restored_at ||
+    data.previous_restored ||
+    "";
+  const previousFailed =
+    (previous && (previous.failed_at || previous.failed || previous.end)) ||
+    data.previous_failed_at ||
+    data.previous_failed ||
+    "";
+  const previousChannelId =
+    (previous && (previous.channel_chat_id || previous.chat)) ||
+    data.previous_channel_chat_id ||
+    data.previous_chat ||
+    "";
+  const previousTitle =
+    (previous && previous.channel_title) || data.previous_channel_title || "";
+  const previousStartAlias = data.previous_start || "";
+  const previousEndAlias = data.previous_end || "";
+  const previousExists = !!(
+    previous ||
+    previousChannelId ||
+    previousBound ||
+    previousRestored ||
+    previousFailed ||
+    previousStartAlias ||
+    previousEndAlias
+  );
+  return {
+    bound: data.bound_at || data.bound || "",
+    restored: data.restored_at || data.restored || "",
+    failed: data.failed_at || data.failed || "",
+    previousExists,
+    previousBound,
+    previousRestored,
+    previousFailed,
+    previousStart:
+      previousRestored || previousBound || previousStartAlias || "",
+    previousEnd: previousFailed || previousEndAlias || "",
+    previousChannelId,
+    previousTitle,
+    previousUrl: previousExists ? previousBindingChannelUrl(data) : "",
+  };
+}
+
+function renderLifeOverview(binding) {
+  if (!binding) {
+    return `<span class="muted">—</span>`;
+  }
+  const lc = bindingLifecycle(binding);
+  const start = lc.restored || lc.bound;
+  const stateText = lc.failed ? "已失效" : start ? "已运行" : "";
+  const age = start
+    ? durationLabel(start, lc.failed || null, { ongoing: !lc.failed })
+    : "暂无记录";
+  const from = lc.restored
+    ? `恢复 ${formatLifecycleTime(lc.restored)}`
+    : lc.bound
+      ? `绑定 ${formatLifecycleTime(lc.bound)}`
+      : "暂无恢复记录";
+  const details = lc.failed
+    ? `失效 ${formatLifecycleTime(lc.failed)}`
+    : lc.previousExists && lc.previousEnd
+      ? `上一频道失效 ${formatLifecycleTime(lc.previousEnd)}`
+      : "暂无失效记录";
+  const ageClass = lc.failed ? "age4 lost4" : "age4";
+  const ageText = lc.failed
+    ? `${stateText} · 存活 ${age}`.trim()
+    : [stateText, age].filter(Boolean).join(" ");
+  return `<span class="${ageClass}">${esc(ageText)}</span><small>${esc(
+    from
+  )}</small><small>${esc(details)}</small>`;
+}
+
+function renderLifecycleTiming(binding) {
+  const lc = bindingLifecycle(binding);
+  const start = lc.restored || lc.bound;
+  const firstLabel = lc.restored ? "上次恢复" : lc.bound ? "首次绑定" : "上次恢复";
+  const secondLabel = lc.failed ? "失效前存活" : "当前已运行";
+  const thirdLabel = lc.failed ? "本频道失效" : "上一频道失效";
+  const fourthLabel = lc.failed ? "当前状态" : "上一频道存活";
+  const fourthValue = lc.failed
+    ? "已失效"
+    : lc.previousExists
+      ? durationLabel(lc.previousStart, lc.previousEnd, { ongoing: false })
+      : "暂无记录";
+  const previousParts = [];
+  if (lc.previousTitle) {
+    previousParts.push(esc(lc.previousTitle));
+  }
+  if (lc.previousUrl) {
+    previousParts.push(channelLinkHtml(lc.previousUrl));
+  } else if (lc.previousExists) {
+    previousParts.push(esc(lc.previousChannelId || "暂无记录"));
+  }
+  if (lc.previousExists) {
+    if (lc.previousRestored) {
+      previousParts.push(
+        `恢复 ${formatLifecycleTime(lc.previousRestored, true)}`
+      );
+    } else if (lc.previousBound) {
+      previousParts.push(
+        `绑定 ${formatLifecycleTime(lc.previousBound, true)}`
+      );
+    } else {
+      previousParts.push("上次时间 暂无记录");
+    }
+    if (lc.previousEnd) {
+      previousParts.push(`失效 ${formatLifecycleTime(lc.previousEnd, true)}`);
+    } else {
+      previousParts.push("失效 暂无记录");
+    }
+  }
+  const previousLine = lc.previousExists
+    ? `<small class="zone4">上一频道：${previousParts.join(" · ") || "暂无记录"}</small>`
+    : "";
+  return `<div class="history4">
+    <div><small>${esc(firstLabel)}</small><strong>${esc(
+      formatLifecycleTime(start, true)
+    )}</strong></div>
+    <div><small>${esc(secondLabel)}</small><strong>${esc(
+      durationLabel(start, lc.failed || null, { ongoing: !lc.failed })
+    )}</strong></div>
+    <div><small>${esc(thirdLabel)}</small><strong>${esc(
+      formatLifecycleTime(
+        lc.failed || (lc.previousExists ? lc.previousEnd : ""),
+        true
+      )
+    )}</strong></div>
+    <div><small>${esc(fourthLabel)}</small><strong>${esc(fourthValue)}</strong></div>
+  </div><small class="zone4">时间按 UTC+8 显示，失效时间取首次检测到异常的时间。</small>${previousLine}`;
+}
+
+/* ---------- 自动设置用户名规则 ---------- */
+
+function usernameRuleFromTopic(topic) {
+  const data = topic || {};
+  const enabled = !!(
+    data.auto_username_enabled === true ||
+    Number(data.auto_username_enabled) === 1 ||
+    data.auto_username_enabled === "1"
+  );
+  const pattern =
+    data.auto_username_pattern === null || data.auto_username_pattern === undefined
+      ? DEFAULT_USERNAME_PATTERN
+      : String(data.auto_username_pattern);
+  const rawRetries = data.auto_username_retries;
+  let retries =
+    rawRetries === null || rawRetries === undefined || rawRetries === ""
+      ? DEFAULT_AUTO_USERNAME_RETRIES
+      : Number(rawRetries);
+  if (
+    !Number.isInteger(retries) ||
+    retries < 0 ||
+    retries > MAX_AUTO_USERNAME_RETRIES
+  ) {
+    retries = DEFAULT_AUTO_USERNAME_RETRIES;
+  }
+  return { enabled, pattern, retries };
+}
+
+function usernameRulesEqual(left, right) {
+  return (
+    !!left &&
+    !!right &&
+    !!left.enabled === !!right.enabled &&
+    String(left.pattern ?? "") === String(right.pattern ?? "") &&
+    Number(left.retries) === Number(right.retries)
+  );
+}
+
+function validateFinalUsername(name) {
+  if (!FINAL_USERNAME_RE.test(name) || name.endsWith("_") || name.includes("__")) {
+    throw new Error("用英文字母开头，仅用字母、数字和单个下划线，末尾不能是下划线");
+  }
+  if (name.length < 5 || name.length > 32) {
+    throw new Error(`生成后为 ${name.length} 位，长度应为 5 到 32 位`);
+  }
+}
+
+function validateUsernameRule(rule, seconds) {
+  const pattern = String((rule && rule.pattern) ?? "").trim();
+  const retries = Number(rule && rule.retries);
+  if (!Number.isInteger(retries) || retries < 0 || retries > MAX_AUTO_USERNAME_RETRIES) {
+    throw new Error(`重名重试次数需为 0 到 ${MAX_AUTO_USERNAME_RETRIES} 次`);
+  }
+  if (!pattern) {
+    throw new Error("请填写用户名模板");
+  }
+  if (pattern.length > MAX_USERNAME_PATTERN_LENGTH) {
+    throw new Error(`用户名模板不能超过 ${MAX_USERNAME_PATTERN_LENGTH} 个字符`);
+  }
+  let placeholders = 0;
+  const sample = pattern.replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
+    placeholders += 1;
+    if (token === "{时间戳}") {
+      return String(seconds);
+    }
+    return (kind === "字母" ? "a" : "0").repeat(Number(count || 1));
+  });
+  if (/[{}]/.test(sample)) {
+    throw new Error("变量格式有误，可点击上方按钮插入变量");
+  }
+  if (placeholders === 0 && retries !== 0) {
+    throw new Error("固定名称请将重名重试设为 0 次");
+  }
+  validateFinalUsername(sample);
+  return { placeholders };
+}
+
+function randomUsernameCandidate(rule, seconds) {
+  const pattern = String((rule && rule.pattern) ?? "").trim();
+  return pattern.replace(USERNAME_PLACEHOLDER_RE, (token, kind, count) => {
+    if (token === "{时间戳}") {
+      return String(seconds);
+    }
+    const chars = kind === "字母" ? "abcdefghijklmnopqrstuvwxyz" : "0123456789";
+    const length = Number(count || 1);
+    let output = "";
+    for (let index = 0; index < length; index += 1) {
+      output += chars[Math.floor(Math.random() * chars.length)];
+    }
+    return output;
+  });
+}
+
+function previewUsernameRule(rule, seconds, avoid = "") {
+  try {
+    validateUsernameRule(rule, seconds);
+    let candidate = "";
+    for (let draw = 0; draw < 40; draw += 1) {
+      candidate = randomUsernameCandidate(rule, seconds);
+      if (candidate !== avoid) {
+        break;
+      }
+    }
+    validateFinalUsername(candidate);
+    return { candidate, error: "" };
+  } catch (error) {
+    return { candidate: "", error: errorMessage(error) };
+  }
+}
+
+function usernameResultSuffix(result) {
+  if (!result || !result.attempted) {
+    return "";
+  }
+  const localFailed = result.ok === true && result.local_saved === false;
+  if (result.ok) {
+    if (result.changed && result.username) {
+      if (localFailed) {
+        return `，Telegram 已确认频道用户名更新为 @${result.username}（新链接），但本地记录同步失败：${
+          result.storage_error || result.message || "未知原因"
+        }；后续只需补写本地数据库，不会再次改名`;
+      }
+      return `，频道用户名已更新为 @${result.username}，已更新频道链接`;
+    }
+    if (localFailed) {
+      return `，Telegram 已确认频道用户名为 ${
+        result.username ? `@${result.username}` : "目标值"
+      }，但本地记录同步失败：${
+        result.storage_error || result.message || "未知原因"
+      }；后续只需补写本地数据库，不会再次改名`;
+    }
+    return "";
+  }
+  if (result.reason_code === "stopped") {
+    return `；${result.message || "任务已停止，未继续修改频道用户名"}`;
+  }
+  return `；自动设置用户名失败：${
+    result.message || "未知原因"
+  }（已保留原链接，备份不受影响）`;
+}
+
+function patchBindingUsernameDisplay(response) {
+  const saved = response?.binding;
+  const result = response?.username_result;
+  if (!saved || !result?.ok || !result.username || result.local_saved !== false) {
+    return;
+  }
+  const binding = getBinding(saved.source_group_id, saved.topic_id);
+  if (!binding || binding.channel_chat_id !== saved.channel_chat_id ||
+      binding.binding_revision !== saved.binding_revision) {
+    return;
+  }
+  const username = String(result.username).replace(/^@/, "");
+  binding.channel_username = username;
+  binding.channel_url = `https://t.me/${username}`;
+  render();
+}
+
 /* ---------- 顶部栏、页脚与页面渲染 ---------- */
 
 function renderBar() {
@@ -657,6 +1221,7 @@ function render() {
   pageEl.innerHTML = body + renderFooter();
   if (state.page === 3) {
     updatePerformanceView();
+    updateNotifyView();
     updateUpdateSummaryDom();
   }
   bindPageToggleEvents();
@@ -718,13 +1283,29 @@ function renderTasksPage() {
         `<button type="button" class="${index === state.filter ? "on" : ""}" data-action="task-filter" data-filter="${index}">${esc(label)}</button>`
     )
     .join("");
+  const avatarFilter = TOPIC_AVATAR_FILTERS.includes(state.avatarFilter)
+    ? state.avatarFilter
+    : "all";
+  const avatarOptions = [
+    ["all", "全部头像"],
+    ["yes", "已配置头像"],
+    ["no", "未配置头像"],
+  ]
+    .map(
+      ([value, label]) =>
+        `<option value="${value}" ${avatarFilter === value ? "selected" : ""}>${esc(label)}</option>`
+    )
+    .join("");
   return (
     pageHeader(
       `${groups.length} 个任务组　${boundCount} 个频道绑定`,
       `<button type="button" class="primary" data-action="wizard-open">${icon("plus")}新建任务组</button>`
     ) +
     `<div class="quick">
-      <div class="filters" role="group" aria-label="任务组筛选">${filters}</div>
+      <div class="filter4">
+        <div class="filters" role="group" aria-label="任务组筛选">${filters}</div>
+        <select id="avatarFilterSelect" data-change="topic-avatar-filter" aria-label="筛选话题头像">${avatarOptions}</select>
+      </div>
       <label class="search">${icon("search")}<input id="searchInput" data-input="search" aria-label="搜索任务组或话题" placeholder="搜索任务组或话题" value="${esc(state.query)}" autocomplete="off"></label>
     </div>
     <div id="groups">${renderGroupCards()}</div>`
@@ -735,13 +1316,21 @@ function topicMatchesQuery(topic, binding, query) {
   if (!query) {
     return true;
   }
-  const haystack = `${topic.title || ""} ${bindingLabel(binding)}`.toLowerCase();
+  const haystack = `${topic.title || ""} ${bindingLabel(binding)} ${
+    binding && binding.channel_chat_id ? binding.channel_chat_id : ""
+  } ${binding && binding.channel_username ? `@${binding.channel_username}` : ""} ${
+    bindingChannelUrl(binding)
+  }`.toLowerCase();
   return haystack.includes(query);
 }
 
 function renderGroupCards() {
   const groups = state.sourceGroups || [];
   const query = state.query.trim().toLowerCase();
+  const avatarFilter = TOPIC_AVATAR_FILTERS.includes(state.avatarFilter)
+    ? state.avatarFilter
+    : "all";
+  const filteringAvatar = avatarFilter !== "all";
   const rendered = [];
   groups.forEach((group, groupIndex) => {
     if (state.filter === 1 && Number(group.enabled) !== 1) {
@@ -754,15 +1343,26 @@ function renderGroupCards() {
     const groupTitle = String(group.title || "未命名任务组");
     const groupMatches = query && groupTitle.toLowerCase().includes(query);
     const visibleTopics = topics.filter((topic) => {
+      const avatarMatches =
+        !filteringAvatar ||
+        (avatarFilter === "yes") === topicAvatarConfigured(topic);
+      if (!avatarMatches) {
+        return false;
+      }
       if (!query || groupMatches) {
         return true;
       }
       return topicMatchesQuery(topic, getBinding(group.id, topic.topic_id), query);
     });
+    if (filteringAvatar && visibleTopics.length === 0) {
+      return;
+    }
     if (query && !groupMatches && visibleTopics.length === 0) {
       return;
     }
-    const expanded = query ? true : Number(state.openedGroupId) === Number(group.id);
+    const expanded = query || filteringAvatar
+      ? true
+      : Number(state.openedGroupId) === Number(group.id);
     const boundTopics = topics.filter((topic) => getBinding(group.id, topic.topic_id));
     const iconKey = GROUP_ICONS[groupIndex % GROUP_ICONS.length];
     const colorClass = GROUP_COLORS[groupIndex % GROUP_COLORS.length];
@@ -790,7 +1390,7 @@ function renderGroupCards() {
         ? `<div class="empty">该任务组暂无话题，请点击同步话题获取。</div>`
         : "";
       table = `
-        <div class="mapping labels"><span>源话题</span><i></i><span>目标频道</span><span>启用</span><i></i></div>
+        <div class="mapping labels"><span>源话题</span><i></i><span>目标频道</span><span>存活时间</span><span>启用</span><i></i></div>
         ${rows}${emptyRow}
         <div class="between groupfoot">
           <button type="button" class="link" data-action="sync-group" data-group-id="${esc(group.id)}">${icon("refresh")}同步话题</button>
@@ -813,16 +1413,24 @@ function renderMappingRow(group, topic) {
   const binding = getBinding(group.id, topic.topic_id);
   const enabled = Number(topic.enabled) === 1;
   const title = String(topic.title || `话题 ${topic.topic_id}`);
+  const avatarConfigured = topicAvatarConfigured(topic);
   const target = binding
-    ? `<button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${icon("plane", "plane")}<span>${esc(bindingLabel(binding))}</span></button>`
-    : `<button type="button" class="name link" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${icon("plus")}绑定频道</button>`;
+    ? `<button type="button" class="chan4" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${esc(bindingLabel(binding))}</button>${channelLinkHtml(bindingChannelUrl(binding))}`
+    : `<button type="button" class="chan4 link" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">${icon("plus")}绑定频道</button>`;
+  const dest = `
+    <div class="dest4">
+      <button type="button" class="picbtn4" data-action="topic-open" data-section="avatar" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}" aria-label="${avatarConfigured ? "查看头像" : "设置头像"} · ${esc(title)}">${topicAvatarPicture(topic)}</button>
+      <div>${target}${avatarConfigured ? "" : `<small class="nop4">未配置头像</small>`}</div>
+    </div>
+  `;
   return `
-    <div class="mapping">
+    <div class="mapping entry4">
       <button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">
         <b class="hash">#</b><span>${esc(title)}</span>
       </button>
       <span class="arrow">${icon("arrow")}</span>
-      ${target}
+      ${dest}
+      <button type="button" class="life4" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}" title="查看频道时间 · ${esc(title)}">${renderLifeOverview(binding)}</button>
       <button type="button" class="switch${enabled ? " active" : ""}" role="switch" aria-checked="${enabled}" aria-label="启用 ${esc(title)}" data-action="toggle-topic" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}"></button>
       <button type="button" class="icon" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}" aria-label="管理 ${esc(title)}">${icon("right")}</button>
     </div>
@@ -1319,10 +1927,429 @@ function renderUpdatePanelHtml() {
   `;
 }
 
+function notifyFromApi(data) {
+  const chatId = String((data && data.chat_id) || "").trim();
+  const threadId = String((data && data.message_thread_id) || "").trim();
+  return {
+    chatId,
+    topicEnabled: !!(data && data.topic_enabled) && !!chatId,
+    threadId: chatId ? threadId : "",
+    enabled: !!(data && data.enabled) && !!chatId,
+    source: String((data && data.source) || "none"),
+  };
+}
+
+function cloneNotifyDraft(saved) {
+  return {
+    chatId: saved ? saved.chatId : "",
+    topicEnabled: saved ? !!saved.topicEnabled : false,
+    threadId: saved ? saved.threadId : "",
+  };
+}
+
+function notifyDraftDirty(draft, saved) {
+  if (!draft || !saved) {
+    return false;
+  }
+  const chat = String(draft.chatId ?? "").trim();
+  if (chat !== saved.chatId) {
+    return true;
+  }
+  if (!!draft.topicEnabled !== !!saved.topicEnabled) {
+    return true;
+  }
+  if (chat && draft.topicEnabled && String(draft.threadId ?? "").trim() !== saved.threadId) {
+    return true;
+  }
+  return false;
+}
+
+function notifyDirty() {
+  return notifyDraftDirty(state.notify.draft, state.notify.saved);
+}
+
+function applyNotifyFromApi(data, force = false) {
+  const incoming = notifyFromApi(data);
+  const previousSaved = state.notify.saved;
+  const previousDraft = state.notify.draft;
+  state.notify.saved = incoming;
+  if (force || !previousSaved || !previousDraft) {
+    state.notify.draft = cloneNotifyDraft(incoming);
+    return;
+  }
+  if (!notifyDraftDirty(previousDraft, previousSaved)) {
+    state.notify.draft = cloneNotifyDraft(incoming);
+  }
+}
+
+function validateNotifyChatId(raw) {
+  const text = String(raw ?? "").trim();
+  if (!text) {
+    return { ok: true, value: "", message: "" };
+  }
+  if (!/^-?[1-9]\d*$/.test(text)) {
+    return {
+      ok: false,
+      value: "",
+      message: "请填写有效的数字 ID，保留开头的负号；留空可关闭通知。",
+    };
+  }
+  if (Math.abs(Number(text)) > NOTIFY_MAX_CHAT_ABS) {
+    return {
+      ok: false,
+      value: "",
+      message: "群或频道 ID 超出有效范围，请检查是否填写正确。",
+    };
+  }
+  return { ok: true, value: text, message: "" };
+}
+
+function validateNotifyThreadId(raw) {
+  const text = String(raw ?? "").trim();
+  if (!/^[1-9]\d*$/.test(text)) {
+    return { ok: false, value: "", message: "请填写有效的正整数话题 ID。" };
+  }
+  if (Number(text) > NOTIFY_MAX_THREAD_ID) {
+    return {
+      ok: false,
+      value: "",
+      message: "接收话题 ID 不能超过 2147483647。",
+    };
+  }
+  return { ok: true, value: text, message: "" };
+}
+
+function notifyValidation(draft) {
+  const chat = validateNotifyChatId(draft ? draft.chatId : "");
+  const topicEnabled = !!(draft && draft.topicEnabled);
+  const thread = topicEnabled
+    ? validateNotifyThreadId(draft ? draft.threadId : "")
+    : { ok: true, value: "", message: "" };
+  const disabled = chat.ok && !chat.value;
+  const ok = chat.ok && (disabled || !topicEnabled || thread.ok);
+  return { ok, disabled, chat, topicEnabled, thread };
+}
+
+function notifyTargetText(validation) {
+  if (!validation.ok) {
+    return "等待填写接收位置";
+  }
+  if (validation.disabled) {
+    return "通知已关闭 · 不会发送消息";
+  }
+  const chat = validation.chat.value;
+  if (validation.topicEnabled) {
+    return `${chat}  /  话题 #${validation.thread.value}`;
+  }
+  return `${chat}  /  普通会话`;
+}
+
+function notifySavedLabel() {
+  const saved = state.notify.saved;
+  if (!saved) {
+    return state.notify.error ? "读取失败" : "加载中...";
+  }
+  if (!saved.enabled || !saved.chatId) {
+    return saved.source === "none" ? "未配置 · 已关闭" : "已关闭";
+  }
+  const route = saved.topicEnabled
+    ? `文章模式 · 话题 #${saved.threadId}`
+    : "文章模式 · 普通会话";
+  return saved.source === "env" ? `来自 NOTIFY_CHAT_ID · ${route}` : `已开启 · ${route}`;
+}
+
+function notifyStateText() {
+  const notify = state.notify;
+  if (!notify.saved || !notify.draft) {
+    return "正在读取通知设置...";
+  }
+  if (notify.saving) {
+    return "保存中...";
+  }
+  if (notifyDirty()) {
+    return "有待保存的更改";
+  }
+  const saved = notify.saved;
+  if (!saved.enabled || !saved.chatId) {
+    return saved.source === "none" ? "尚未配置 · 通知保持关闭" : "已保存 · 通知已关闭";
+  }
+  if (saved.source === "env") {
+    return "当前来自环境变量 NOTIFY_CHAT_ID · 保存后以面板设置为准";
+  }
+  return "已保存 · 即时生效";
+}
+
+function renderNotifyPreviewHtml() {
+  const example = NOTIFY_EXAMPLES[state.notify.exampleIndex] || NOTIFY_EXAMPLES[0];
+  const links = example.links
+    .map(
+      (link) =>
+        `<button type="button" data-action="notify-example-link" data-label="${esc(link.label)}" data-url="${esc(link.url)}" title="${esc(link.url)}">${esc(link.label)}${icon("out")}</button>`
+    )
+    .join("");
+  const rows = example.rows
+    .map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`)
+    .join("");
+  return `<h3>${esc(example.event)} · ${esc(example.topic)}</h3><p>${esc(example.summary)}</p><div class="notify-links">${links}</div><details><summary>${icon("book")}<span class="when-shut">展开详情</span><span class="when-open">收起详情</span>${icon("right", "fold")}</summary><dl>${rows}</dl></details>`;
+}
+
+function renderNotifyPanelBody() {
+  const notify = state.notify;
+  if (!notify.saved || !notify.draft) {
+    if (notify.error) {
+      return `<p class="error" role="alert">读取通知设置失败，${esc(notify.error)}</p><button type="button" class="outline sm" data-action="notify-reload">重新读取</button>`;
+    }
+    return `<section class="notify-grid" id="notifyPanel"><div class="notify-form"><p class="empty">正在读取通知设置...</p></div></section>`;
+  }
+  const draft = notify.draft;
+  const validation = notifyValidation(draft);
+  const threadErrorText =
+    validation.topicEnabled && !validation.disabled && !validation.thread.ok
+      ? validation.thread.message
+      : "";
+  const options = NOTIFY_EXAMPLES.map(
+    (item, index) =>
+      `<option value="${index}" ${index === notify.exampleIndex ? "selected" : ""}>${esc(item.event)}</option>`
+  ).join("");
+  return `
+    <section class="notify-grid" id="notifyPanel">
+      <div class="notify-form">
+        <label for="noticeChat">接收通知的群或频道 ID</label>
+        <input id="noticeChat" data-input="notify-chat" value="${esc(draft.chatId)}" autocomplete="off" inputmode="text" placeholder="例如 -1001234567890" aria-describedby="noticeChatHint noticeChatError" aria-invalid="${validation.chat.ok ? "false" : "true"}" />
+        <p class="error" id="noticeChatError" role="alert">${esc(validation.chat.message)}</p>
+        <small id="noticeChatHint">群或频道 ID 请保留负号。留空保存可关闭通知。</small>
+        <button type="button" id="topicMode" role="switch" aria-checked="${draft.topicEnabled ? "true" : "false"}" aria-controls="threadFields" class="topic-mode" data-action="notify-topic-toggle">话题模式<span aria-hidden="true" class="switch${draft.topicEnabled ? " active" : ""}"></span></button>
+        <div id="threadFields" ${draft.topicEnabled ? "" : "hidden"}>
+          <label for="noticeThread">接收话题 ID</label>
+          <input id="noticeThread" data-input="notify-thread" inputmode="numeric" placeholder="例如 128" autocomplete="off" value="${esc(draft.threadId)}" aria-describedby="noticeThreadError threadHint" aria-invalid="${threadErrorText ? "true" : "false"}" />
+          <p class="error" id="noticeThreadError" role="alert">${esc(threadErrorText)}</p>
+          <small id="threadHint">填写通知群里的话题 ID。话题不可用时，发送失败原因会记入日志。</small>
+        </div>
+        <div class="notify-actions">
+          <button type="button" class="outline sm" data-action="notify-simulate">${icon("plane")}模拟发送</button>
+          <button type="button" id="noticeSave" class="primary sm" data-action="notify-save" ${notify.saving || !notifyDirty() ? "disabled" : ""}>${notify.saving ? "保存中..." : "保存设置"}</button>
+        </div>
+        <p class="error${notify.error ? "" : " is-hidden"}" id="noticeSaveError" role="alert">${esc(notify.error)}</p>
+        <small id="noticeState" role="status">${esc(notifyStateText())}</small>
+        <small class="notify-demo-note">模拟发送仅预览接收位置和样式。</small>
+      </div>
+      <div class="notify-sample">
+        <div class="between"><strong>文章预览</strong><select id="noticeKind" data-change="notify-example" aria-label="通知示例">${options}</select></div>
+        <p class="notify-destination" id="noticeTarget">${esc(notifyTargetText(validation))}</p>
+        <article class="notify-story" id="noticeStory">${renderNotifyPreviewHtml()}</article>
+        <p id="noticeFeedback" class="notify-feedback" role="status">${esc(notify.feedback)}</p>
+      </div>
+    </section>
+  `;
+}
+
+function updateNotifyView() {
+  const root = document.getElementById("notifyPanel");
+  const notify = state.notify;
+  if (!root || !notify.saved || !notify.draft) {
+    return;
+  }
+  const draft = notify.draft;
+  const validation = notifyValidation(draft);
+  const threadErrorText =
+    validation.topicEnabled && !validation.disabled && !validation.thread.ok
+      ? validation.thread.message
+      : "";
+  const summaryLabel = document.querySelector("[data-notify-saved-label]");
+  if (summaryLabel) {
+    summaryLabel.textContent = notifySavedLabel();
+  }
+  const chatInput = root.querySelector("#noticeChat");
+  if (chatInput) {
+    chatInput.disabled = notify.saving;
+    chatInput.setAttribute("aria-invalid", validation.chat.ok ? "false" : "true");
+  }
+  const threadInput = root.querySelector("#noticeThread");
+  if (threadInput) {
+    threadInput.disabled = notify.saving;
+    threadInput.setAttribute("aria-invalid", threadErrorText ? "true" : "false");
+  }
+  const chatError = root.querySelector("#noticeChatError");
+  if (chatError) {
+    chatError.textContent = validation.chat.message || "";
+  }
+  const threadError = root.querySelector("#noticeThreadError");
+  if (threadError) {
+    threadError.textContent = threadErrorText;
+  }
+  const threadFields = root.querySelector("#threadFields");
+  if (threadFields) {
+    threadFields.hidden = !draft.topicEnabled;
+  }
+  const topicMode = root.querySelector("#topicMode");
+  if (topicMode) {
+    topicMode.disabled = notify.saving;
+    topicMode.setAttribute("aria-checked", draft.topicEnabled ? "true" : "false");
+    const sw = topicMode.querySelector(".switch");
+    if (sw) {
+      sw.classList.toggle("active", draft.topicEnabled);
+    }
+  }
+  const stateEl = root.querySelector("#noticeState");
+  if (stateEl) {
+    stateEl.textContent = notifyStateText();
+  }
+  const saveError = root.querySelector("#noticeSaveError");
+  if (saveError) {
+    saveError.textContent = notify.error || "";
+    saveError.classList.toggle("is-hidden", !notify.error);
+  }
+  const saveBtn = root.querySelector("#noticeSave");
+  if (saveBtn) {
+    saveBtn.disabled = notify.saving || !notifyDirty();
+    saveBtn.textContent = notify.saving ? "保存中..." : "保存设置";
+  }
+  const target = root.querySelector("#noticeTarget");
+  if (target) {
+    target.textContent = notifyTargetText(validation);
+  }
+  const feedback = root.querySelector("#noticeFeedback");
+  if (feedback) {
+    feedback.textContent = notify.feedback || "";
+  }
+}
+
+function updateNotifyStory() {
+  const root = document.getElementById("notifyPanel");
+  if (!root) {
+    return;
+  }
+  const story = root.querySelector("#noticeStory");
+  if (story) {
+    story.innerHTML = renderNotifyPreviewHtml();
+  }
+  const select = root.querySelector("#noticeKind");
+  if (select) {
+    select.value = String(state.notify.exampleIndex);
+  }
+  updateNotifyView();
+}
+
+function toggleNotifyTopic() {
+  const notify = state.notify;
+  if (!notify.draft || notify.saving) {
+    return;
+  }
+  notify.draft.topicEnabled = !notify.draft.topicEnabled;
+  notify.feedback = "";
+  notify.error = "";
+  updateNotifyView();
+  if (notify.draft.topicEnabled) {
+    const input = document.getElementById("noticeThread");
+    if (input) {
+      input.focus();
+    }
+  }
+}
+
+function simulateNotifySend() {
+  const notify = state.notify;
+  if (!notify.draft || !notify.saved) {
+    return;
+  }
+  const validation = notifyValidation(notify.draft);
+  if (!validation.ok) {
+    notify.error = "";
+    updateNotifyView();
+    const root = document.getElementById("notifyPanel");
+    const invalid = root && root.querySelector('.notify-form [aria-invalid="true"]');
+    if (invalid) {
+      invalid.focus();
+    }
+    return;
+  }
+  if (validation.disabled) {
+    notify.feedback = "当前通知已关闭，请先填写接收通知的群或频道 ID 再模拟发送。";
+    notify.error = "";
+    updateNotifyView();
+    const chatInput = document.getElementById("noticeChat");
+    if (chatInput) {
+      chatInput.focus();
+    }
+    return;
+  }
+  notify.feedback = `模拟发送成功 · ${notifyTargetText(validation)} · 仅本地模拟，未向 Telegram 发送消息`;
+  notify.error = "";
+  updateNotifyStory();
+  const story = document.getElementById("noticeStory");
+  if (story && story.scrollIntoView) {
+    story.scrollIntoView({ block: "nearest" });
+  }
+}
+
+async function saveNotifySettings() {
+  const notify = state.notify;
+  if (!notify.draft || !notify.saved || notify.saving) {
+    return;
+  }
+  const validation = notifyValidation(notify.draft);
+  if (!validation.ok) {
+    const root = document.getElementById("notifyPanel");
+    const invalid = root && root.querySelector('.notify-form [aria-invalid="true"]');
+    if (invalid) {
+      invalid.focus();
+    }
+    return;
+  }
+  if (!notifyDirty()) {
+    toast("当前设置已保存", "info");
+    return;
+  }
+  const topicEnabled = !validation.disabled && !!validation.topicEnabled;
+  const payload = {
+    chat_id: validation.disabled ? "" : validation.chat.value,
+    topic_enabled: topicEnabled,
+    message_thread_id: topicEnabled ? validation.thread.value : "",
+  };
+  notify.saving = true;
+  notify.error = "";
+  notify.feedback = "";
+  updateNotifyView();
+  try {
+    const result = await api("/api/settings/telegram-notify", {
+      method: "PUT",
+      body: JSON.stringify(payload),
+    });
+    notify.saving = false;
+    applyNotifyFromApi(result, true);
+    notify.feedback = "";
+    notify.error = "";
+    updateNotifyView();
+    const chatInput = document.getElementById("noticeChat");
+    const threadInput = document.getElementById("noticeThread");
+    if (chatInput) chatInput.value = notify.draft.chatId;
+    if (threadInput) threadInput.value = notify.draft.threadId;
+    const saved = notify.saved || {};
+    const label =
+      !saved.enabled || !saved.chatId
+        ? "通知已关闭"
+        : saved.topicEnabled
+          ? `话题 #${saved.threadId}`
+          : "普通会话";
+    toast(`已保存 Telegram 通知设置 · ${label}`, "success");
+  } catch (error) {
+    notify.saving = false;
+    notify.error = errorMessage(error);
+    updateNotifyView();
+    showError(error, "保存 Telegram 通知设置失败");
+  }
+}
+
 function renderSettingsPage() {
   const admins = (state.adminData && state.adminData.admins) || [];
   const version = normalizeVersionText((state.updateStatus && state.updateStatus.current_version) || "") || "-";
   const rows = [
+    {
+      iconKey: "bell",
+      title: "Telegram 通知",
+      subtitle: `<span class="muted" data-notify-saved-label>${esc(notifySavedLabel())}</span>`,
+      body: renderNotifyPanelBody(),
+    },
     {
       iconKey: "user",
       title: "Telegram 账号",
@@ -1498,10 +2525,10 @@ function updateFooterDom() {
 
 function openProfileDialog() {
   const options = [
-    ["user", "Telegram 登录状态", 0],
-    ["users", "Bot 管理员", 1],
-    ["setting", "性能设置", 2],
-    ["up", "版本更新", 3],
+    ["user", "Telegram 登录状态", 1],
+    ["users", "Bot 管理员", 2],
+    ["setting", "性能设置", 3],
+    ["up", "版本更新", 4],
   ]
     .map(
       ([iconKey, label, section]) =>
@@ -1512,58 +2539,75 @@ function openProfileDialog() {
   setModal({ title: "管理账号", body });
 }
 
+function clearLogin() {
+  const login = state.login;
+  if (!login) return;
+  clearTimeout(login.pollTimer);
+  // 创建请求返回后才有流程编号，关闭时让迟到的响应负责释放自己的流程。
+  if (login.flowId) login.request?.abort();
+  state.login = null;
+  if (!login.completed) cancelLoginFlow(login.flowId);
+}
+
+function cancelLoginFlow(flowId) {
+  if (!flowId) return;
+  fetch("/api/auth/login/cancel", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    credentials: "same-origin",
+    body: JSON.stringify({ flow_id: flowId }),
+    keepalive: true,
+  }).catch(() => {});
+}
+
 function openLoginDialog(step = "choose") {
-  state.login = {
-    step,
-    phone: "",
-    code: "",
-    password: "",
-    qrSessionId: null,
-    qrImage: "",
-    qrStatus: "",
-    qrPassword: "",
-  };
+  clearLogin();
+  state.login = { step, phone: "", qrSessionId: null, qrImage: "" };
   renderLoginDialog();
 }
 
 function renderLoginDialog() {
   const login = state.login;
-  if (!login) {
-    return;
-  }
+  const back = `<button type="button" class="outline" data-action="login-back">切换方式</button>`;
   if (login.step === "choose") {
     const body = `
       <p class="muted">选择登录方式</p>
       <button type="button" class="option" data-action="login-phone">${icon("user")}手机号登录${icon("right", "fold")}</button>
-      <button type="button" class="option" data-action="login-qr">${icon("box")}扫码登录${icon("right", "fold")}</button>
-    `;
+      <button type="button" class="option" data-action="login-qr">${icon("box")}扫码登录${icon("right", "fold")}</button>`;
     const footer = `<button type="button" class="outline" data-action="modal-close">取消</button>`;
-    setModal({ title: "登录 Telegram", body, footer });
+    setModal({ login, title: "登录 Telegram", body, footer });
     return;
   }
+  // 账号与二步验证分开渲染，避免密码管理器将面板账号配对填入。
+  const manual = 'readonly data-tg-manual data-1p-ignore data-lpignore="true" data-bwignore="true" spellcheck="false" autocapitalize="off"';
   if (login.step === "phone") {
-    const body = `
-      <label class="field">手机号<input id="loginPhone" data-input="login-phone" inputmode="tel" autocomplete="tel" placeholder="例如 +8613800000000" value="${esc(login.phone)}" /></label>
-      <div class="line" style="margin:-6px 0 10px"><button type="button" class="outline sm" data-action="login-send-code">发送验证码</button></div>
-      <label class="field">验证码<input id="loginCode" data-input="login-code" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码" value="${esc(login.code)}" /></label>
-      <label class="field">二步验证密码<input id="loginPassword" data-input="login-password" type="password" autocomplete="current-password" placeholder="未开启可留空" value="${esc(login.password)}" /></label>
-    `;
-    const footer = `<button type="button" class="outline" data-action="login-back">切换方式</button><button type="button" class="primary" data-action="login-phone-submit">登录</button>`;
-    setModal({ title: "手机号登录", body, footer });
+    const body = `<label class="field">手机号<input id="tgNumber" type="tel" inputmode="tel" autocomplete="off" ${manual} placeholder="含国家区号，例如 +8613800000000" /></label>`;
+    const footer = `${back}<button type="button" class="primary" data-action="login-send-code">发送验证码</button>`;
+    setModal({ login, title: "手机号登录", body, footer });
     return;
   }
-  const hasQr = !!login.qrSessionId;
-  const body = `
-    <p class="note" id="loginQrStatus" style="margin-top:0">${esc(login.qrStatus || "点击生成扫码登录二维码")}</p>
-    <div class="qr-wrap">${login.qrImage ? `<img id="loginQrImage" src="${esc(login.qrImage)}" alt="登录二维码" />` : ""}</div>
-    <div class="line">
-      <button type="button" class="outline sm" data-action="login-qr-create">${hasQr ? "重新生成二维码" : "生成扫码登录二维码"}</button>
-      <button type="button" class="outline sm" data-action="login-qr-poll" ${hasQr ? "" : "disabled"}>检查扫码状态</button>
-    </div>
-    <label class="field">二步验证密码<input id="loginQrPassword" data-input="login-qr-password" type="password" autocomplete="current-password" placeholder="扫码提示需要时填写" value="${esc(login.qrPassword)}" /></label>
-  `;
-  const footer = `<button type="button" class="outline" data-action="login-back">切换方式</button><button type="button" class="primary" data-action="login-qr-submit" ${hasQr ? "" : "disabled"}>扫码后提交二级密码</button>`;
-  setModal({ title: "扫码登录", body, footer });
+  if (login.step === "code") {
+    const body = `
+      <p class="muted">验证码已发送至尾号 ${esc(login.phone.slice(-4))} 的账号，请查看 Telegram 消息。</p>
+      <label class="field">验证码<input id="tgCode" inputmode="numeric" autocomplete="one-time-code" placeholder="请输入验证码" /></label>
+      <button type="button" class="link" data-action="login-phone">修改号码或重新发送</button>`;
+    const footer = `${back}<button type="button" class="primary" data-action="login-submit">验证并登录</button>`;
+    setModal({ login, title: "手机号登录", body, footer });
+    return;
+  }
+  if (login.step === "two-factor") {
+    const body = `<label class="field">Telegram 二步验证密码<input id="tgSecondFactor" type="password" autocomplete="new-password" ${manual} placeholder="请输入二步验证密码" /></label>`;
+    const footer = `${back}<button type="button" class="primary" data-action="login-submit">确认登录</button>`;
+    setModal({ login, title: "二步验证", body, footer });
+    return;
+  }
+  const check = login.qrSessionId ? '<button type="button" class="link" data-action="login-qr-poll">检查扫码状态</button>' : "";
+  const body = login.qrImage ? `
+    <div class="qr-wrap"><img src="${esc(login.qrImage)}" alt="Telegram 登录二维码" /></div>
+    <p class="note">请在 Telegram 的「设置 → 设备」中扫码确认，页面会自动检查状态。 ${check}</p>`
+    : `<p class="note" style="margin-top:0">${esc(login.qrStatus)} ${check}</p>`;
+  const footer = `${back}<button type="button" class="primary" data-action="login-qr-create" ${login.generating ? "disabled" : ""}>${login.generating ? "生成中…" : "重新生成二维码"}</button>`;
+  setModal({ login, title: "扫码登录", body, footer });
 }
 
 function md5OverrideMode(group) {
@@ -1651,6 +2695,283 @@ function openGroupOptions(groupId) {
   setModal({ title: group.title || "任务组操作", body });
 }
 
+function ensureUsernameRuleState(target) {
+  if (!target) {
+    return null;
+  }
+  if (typeof target.ruleEnabled !== "boolean") {
+    target.ruleEnabled = false;
+  }
+  if (typeof target.rulePattern !== "string") {
+    target.rulePattern = DEFAULT_USERNAME_PATTERN;
+  }
+  const rawRetries = target.ruleRetries;
+  let retries =
+    rawRetries === null || rawRetries === undefined || rawRetries === ""
+      ? DEFAULT_AUTO_USERNAME_RETRIES
+      : Number(rawRetries);
+  if (
+    !Number.isInteger(retries) ||
+    retries < 0 ||
+    retries > MAX_AUTO_USERNAME_RETRIES
+  ) {
+    retries = DEFAULT_AUTO_USERNAME_RETRIES;
+  }
+  target.ruleRetries = retries;
+  if (typeof target.ruleApply !== "boolean") {
+    target.ruleApply = false;
+  }
+  if (
+    !Number.isInteger(target.previewNonce) ||
+    target.previewNonce < 0
+  ) {
+    target.previewNonce = 0;
+  }
+  if (typeof target.lastRulePreview !== "string") {
+    target.lastRulePreview = "";
+  }
+  return target;
+}
+
+function usernameRuleScopeState(scope) {
+  return ensureUsernameRuleState(scope === "wizard" ? state.wizard : state.topicModal);
+}
+
+function currentUsernameRule(scope) {
+  const ruleState = usernameRuleScopeState(scope);
+  if (!ruleState) {
+    return {
+      enabled: false,
+      pattern: DEFAULT_USERNAME_PATTERN,
+      retries: DEFAULT_AUTO_USERNAME_RETRIES,
+    };
+  }
+  return {
+    enabled: !!ruleState.ruleEnabled,
+    pattern: String(ruleState.rulePattern ?? ""),
+    retries: Number(ruleState.ruleRetries),
+  };
+}
+
+function bindingForUsernameScope(scope) {
+  if (scope === "wizard") {
+    const wizard = state.wizard;
+    if (!wizard || !wizard.selectedTopicId) {
+      return null;
+    }
+    const groupId = wizard.groupId ?? wizard.existingGroupId;
+    if (groupId === null || groupId === undefined || groupId === "") {
+      return null;
+    }
+    return getBinding(groupId, wizard.selectedTopicId);
+  }
+  const tm = state.topicModal;
+  if (!tm) {
+    return null;
+  }
+  return getBinding(tm.groupId, tm.topicId);
+}
+
+function channelInputForUsernameScope(scope) {
+  if (scope === "wizard") {
+    return String((state.wizard && state.wizard.channelRef) || "").trim();
+  }
+  return String((state.topicModal && state.topicModal.channelValue) || "").trim();
+}
+
+function channelInputMatchesBinding(binding, channelInput) {
+  if (!binding) {
+    return false;
+  }
+  const input = String(channelInput ?? "").trim();
+  if (!input) {
+    return false;
+  }
+  const candidates = [
+    binding.channel_chat_id === null || binding.channel_chat_id === undefined
+      ? ""
+      : String(binding.channel_chat_id),
+    binding.channel_username ? `@${binding.channel_username}` : "",
+    binding.channel_username ? String(binding.channel_username) : "",
+    binding.channel_url ? String(binding.channel_url) : "",
+    bindingChannelUrl(binding),
+  ];
+  return candidates.some((item) => item && item === input);
+}
+
+function usernameApplyVisible(scope) {
+  const rule = currentUsernameRule(scope);
+  const binding = bindingForUsernameScope(scope);
+  return (
+    rule.enabled &&
+    !!binding &&
+    channelInputMatchesBinding(binding, channelInputForUsernameScope(scope))
+  );
+}
+
+function usernameApplyHint(scope) {
+  const ruleState = usernameRuleScopeState(scope);
+  const rule = currentUsernameRule(scope);
+  const binding = bindingForUsernameScope(scope);
+  const unchanged =
+    !!binding &&
+    channelInputMatchesBinding(binding, channelInputForUsernameScope(scope));
+  if (rule.enabled && unchanged) {
+    return ruleState && ruleState.ruleApply
+      ? "保存后将更新当前频道链接。私有频道会变为公开频道。"
+      : "当前链接继续使用。下次绑定或恢复换绑时，设置用户名会让私有频道公开。";
+  }
+  return "新绑定的频道将使用此模板。设置公开用户名会让私有频道公开。";
+}
+
+function updateUsernameRuleUi(scope, { reroll = false, skipPreview = false } = {}) {
+  const ruleState = usernameRuleScopeState(scope);
+  if (!ruleState) {
+    return;
+  }
+  if (reroll) {
+    ruleState.previewNonce = Number(ruleState.previewNonce || 0) + 1;
+  }
+  const enabled = !!ruleState.ruleEnabled;
+  const fields = document.getElementById(`${scope}-rule-fields`);
+  const stateLabel = document.getElementById(`${scope}-rule-state`);
+  if (fields) {
+    fields.hidden = !enabled;
+  }
+  if (stateLabel) {
+    stateLabel.textContent = enabled ? "已开启" : "已关闭";
+  }
+  const applyVisible = usernameApplyVisible(scope);
+  const applyRow = document.getElementById(`${scope}-apply-row`);
+  const applyInput = document.getElementById(`${scope}-apply-current`);
+  if (applyInput) {
+    applyInput.checked = !!ruleState.ruleApply;
+  }
+  if (applyRow) {
+    applyRow.hidden = !applyVisible;
+  }
+  const applyText = document.getElementById(`${scope}-apply-text`);
+  if (applyText) {
+    applyText.textContent = usernameApplyHint(scope);
+  }
+  const previewEl = document.getElementById(`${scope}-candidate`);
+  if (!previewEl) {
+    return;
+  }
+  if (!enabled) {
+    previewEl.textContent = "";
+    previewEl.className = "";
+    return;
+  }
+  if (skipPreview) {
+    return;
+  }
+  const seconds =
+    Math.floor(Date.now() / 1000) + Number(ruleState.previewNonce || 0);
+  const preview = previewUsernameRule(
+    currentUsernameRule(scope),
+    seconds,
+    ruleState.lastRulePreview
+  );
+  if (preview.error) {
+    previewEl.textContent = preview.error;
+    previewEl.className = "bad";
+    ruleState.lastRulePreview = "";
+    return;
+  }
+  previewEl.textContent = `@${preview.candidate}`;
+  previewEl.className = "";
+  ruleState.lastRulePreview = preview.candidate;
+}
+
+function renderUsernameRuleSection(scope, ruleState, { disabled = false, open = false } = {}) {
+  const disabledAttr = disabled ? " disabled" : "";
+  const rule = {
+    enabled: !!ruleState.ruleEnabled,
+    pattern: String(ruleState.rulePattern ?? ""),
+    retries: Number(ruleState.ruleRetries),
+  };
+  const tokens = [
+    ["字母:3", "+ 字母"],
+    ["数字:4", "+ 数字"],
+    ["时间戳", "+ 时间戳"],
+  ]
+    .map(
+      ([token, label]) =>
+        `<button type="button" data-action="username-rule-insert" data-scope="${scope}" data-token="${esc(token)}"${disabledAttr}>${esc(label)}</button>`
+    )
+    .join("");
+  const retriesOptions = Array.from(
+    { length: MAX_AUTO_USERNAME_RETRIES + 1 },
+    (_, count) =>
+      `<option value="${count}" ${rule.retries === count ? "selected" : ""}>${count} 次</option>`
+  ).join("");
+  const applyVisible = usernameApplyVisible(scope);
+  return `
+    <details class="box fold4" id="${scope}-rule-fold" ${open ? "open" : ""}>
+      <summary>自动设置用户名<span class="muted right" id="${scope}-rule-state">${rule.enabled ? "已开启" : "已关闭"}</span>${icon("right", "fold")}</summary>
+      <div class="body">
+        <label class="optrow"><input id="${scope}-auto-name" type="checkbox" data-change="${scope}-username-enabled" ${rule.enabled ? "checked" : ""}${disabledAttr}>绑定新频道或自动恢复换绑时设置</label>
+        <div id="${scope}-rule-fields"${rule.enabled ? "" : " hidden"}>
+          <label class="field">用户名模板<input id="${scope}-pattern" maxlength="${MAX_USERNAME_PATTERN_LENGTH}" autocomplete="off" spellcheck="false" data-input="${scope}-username-pattern" value="${esc(rule.pattern)}"${disabledAttr} /></label>
+          <div class="chips4">${tokens}<button type="button" class="link" data-action="username-rule-example" data-scope="${scope}"${disabledAttr}>示例</button></div>
+          <small>数字和字母随机生成，冒号后是位数，省略时取 1 位。时间戳以秒为单位。</small>
+          <div class="out4">
+            <small>生成预览</small>
+            <strong id="${scope}-candidate"></strong>
+            <button type="button" class="icon" data-action="username-rule-reroll" data-scope="${scope}" aria-label="换一个候选名"${disabledAttr}>${icon("refresh")}</button>
+          </div>
+          <label class="optrow"><span class="grow">被占用后最多重试</span><select id="${scope}-retries" data-change="${scope}-username-retries"${disabledAttr}>${retriesOptions}</select></label>
+          <small>仅重名时换一个候选名。权限不足、公开频道达到上限或遇到限流时停止。</small>
+          <label class="optrow apply4" id="${scope}-apply-row"${applyVisible ? "" : " hidden"}><input id="${scope}-apply-current" type="checkbox" data-change="${scope}-username-apply" ${ruleState.ruleApply ? "checked" : ""}${disabledAttr}>同时修改当前频道用户名</label>
+          <small id="${scope}-apply-text">${esc(usernameApplyHint(scope))}</small>
+        </div>
+      </div>
+    </details>
+  `;
+}
+
+function insertUsernameToken(scope, token) {
+  const ruleState = usernameRuleScopeState(scope);
+  if (!ruleState) {
+    return;
+  }
+  const field = document.getElementById(`${scope}-pattern`);
+  let value = String(ruleState.rulePattern ?? "");
+  let start = value.length;
+  let end = value.length;
+  if (field && typeof field.selectionStart === "number") {
+    start = field.selectionStart;
+    end = typeof field.selectionEnd === "number" ? field.selectionEnd : start;
+  }
+  const inserted = `{${token}}`;
+  ruleState.rulePattern = `${value.slice(0, start)}${inserted}${value.slice(end)}`;
+  ruleState.previewNonce = 0;
+  if (field) {
+    field.value = ruleState.rulePattern;
+    field.focus();
+    const cursor = start + inserted.length;
+    if (typeof field.setSelectionRange === "function") {
+      field.setSelectionRange(cursor, cursor);
+    }
+  }
+  updateUsernameRuleUi(scope);
+}
+
+function setUsernamePatternExample(scope) {
+  const ruleState = usernameRuleScopeState(scope);
+  if (!ruleState) {
+    return;
+  }
+  ruleState.rulePattern = DEFAULT_USERNAME_PATTERN;
+  ruleState.previewNonce = 0;
+  const field = document.getElementById(`${scope}-pattern`);
+  if (field) {
+    field.value = DEFAULT_USERNAME_PATTERN;
+  }
+  updateUsernameRuleUi(scope);
+}
+
 function renderTopicModal() {
   const tm = state.topicModal;
   if (!tm) {
@@ -1662,30 +2983,47 @@ function renderTopicModal() {
     closeModal();
     return;
   }
+  ensureUsernameRuleState(tm);
   const binding = getBinding(tm.groupId, tm.topicId);
   const hasBinding = !!binding;
   const topicTitle = String(topic.title || `话题 ${topic.topic_id}`);
   const saving = !!tm.saving;
   const disabled = saving ? " disabled" : "";
-  const avatarConfigured = !!(topic.avatar_path && String(topic.avatar_path).trim());
-  const avatarVersion = encodeURIComponent(topic.avatar_updated_at || topic.updated_at || "");
-  const avatarUrl = avatarConfigured
-    ? `/api/topics/${encodeURIComponent(tm.groupId)}/${encodeURIComponent(tm.topicId)}/avatar?v=${avatarVersion}`
+  const avatarConfigured = topicAvatarConfigured(topic);
+  const avatarThumb = topicAvatarPicture(topic, "topic-avatar-preview");
+  const targetCard = binding
+    ? `<div class="target4">
+        <div class="dest4">
+          <button type="button" class="picbtn4" data-action="topic-focus-avatar" aria-label="查看话题头像 · ${esc(topicTitle)}">${topicAvatarPicture(topic)}</button>
+          <div>
+            <strong class="chan4">${esc(bindingLabel(binding))}</strong>
+            ${channelLinkHtml(bindingChannelUrl(binding))}
+            ${avatarConfigured ? "" : `<small class="nop4">未配置头像</small>`}
+          </div>
+        </div>
+        ${renderLifecycleTiming(binding)}
+      </div>`
     : "";
   const avatarBox = `
-    <details class="box">
-      <summary>话题头像${icon("right", "fold")}</summary>
+    <details class="box fold4" id="topic-avatar-fold" ${tm.openSection === "avatar" ? "open" : ""}>
+      <summary>话题头像<span class="muted right">${avatarConfigured ? "已配置" : "未配置"}</span>${icon("right", "fold")}</summary>
       <div class="body">
-        ${avatarConfigured ? `<img class="topic-avatar-preview" src="${esc(avatarUrl)}" alt="话题头像预览" />` : ""}
-        <label class="field">选择本地图片<input id="topic-photo" type="file" accept="image/*"${disabled} /></label>
-        <small>${avatarConfigured ? "已配置头像，绑定或恢复频道时会同步。" : "支持 JPG/PNG/WebP，最大 15MB。"}</small>
+        <div class="flex avatar-pick">
+          <span id="topicPhotoPreview" class="topic-photo-preview">${avatarThumb}</span>
+          <label class="outline sm pick4">选择图片<input id="topic-photo" type="file" accept="image/jpeg,image/png,image/webp"${disabled} /></label>
+          ${avatarConfigured ? `<button type="button" class="red sm" data-action="topic-clear-avatar"${disabled}>清除头像</button>` : ""}
+        </div>
+        <small>JPG、PNG 或 WebP，最大 15 MB。${avatarConfigured ? "已配置头像，绑定或恢复频道时会同步。" : "当前话题未配置头像。"}</small>
         <div class="line" style="margin-top:12px">
           <button type="button" class="outline sm" data-action="topic-upload-avatar"${disabled}>${avatarConfigured ? "更新头像" : "上传头像"}</button>
-          ${avatarConfigured ? `<button type="button" class="red sm" data-action="topic-clear-avatar"${disabled}>清除头像</button>` : ""}
         </div>
       </div>
     </details>
   `;
+  const usernameBox = renderUsernameRuleSection("topic", tm, {
+    disabled: saving,
+    open: tm.openSection === "name",
+  });
   const ops = hasBinding
     ? `
       <button type="button" class="option" data-action="topic-backfill"${disabled}>${icon("timer")}回补历史消息${icon("right", "fold")}</button>
@@ -1694,27 +3032,40 @@ function renderTopicModal() {
     : "";
   const body = `
     <p class="muted">${esc(group.title || "未命名任务组")}　/　# ${esc(topicTitle)}</p>
+    ${targetCard}
     <label class="field">目标频道<input data-input="topic-channel" value="${esc(tm.channelValue)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
     <div class="note">绑定后会将频道标题同步为「${esc(topicTitle)}」。配置了话题头像时也会同步头像。</div>
     ${avatarBox}
+    ${usernameBox}
     ${ops}
   `;
   const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save"${disabled}>${saving ? "保存中..." : hasBinding ? "保存设置" : "绑定并启用"}</button>`;
   setModal({ title: hasBinding ? "管理话题" : "绑定频道", body, footer });
+  document.getElementById("modal")?.classList?.add("channel4");
+  updateUsernameRuleUi("topic");
   tm.modalToken = modalRenderSeq;
 }
 
-function openTopicModal(groupId, topicId) {
+function openTopicModal(groupId, topicId, openSection = "") {
   const group = findGroup(groupId);
   const topic = findTopic(groupId, topicId);
   if (!group || !topic) {
     return;
   }
   const binding = getBinding(groupId, topicId);
+  const rule = usernameRuleFromTopic(topic);
   state.topicModal = {
     groupId: Number(groupId),
     topicId: Number(topicId),
+    bindingRevision: findBinding(groupId, topicId)?.binding_revision || "",
     channelValue: binding ? String(binding.channel_chat_id) : "",
+    ruleEnabled: rule.enabled,
+    rulePattern: rule.pattern,
+    ruleRetries: rule.retries,
+    ruleApply: false,
+    previewNonce: 0,
+    lastRulePreview: "",
+    openSection: openSection || "",
   };
   renderTopicModal();
 }
@@ -1732,8 +3083,45 @@ function openWizard() {
     selectedTopicId: null,
     selectedTopicTitle: "",
     channelRef: "",
+    ruleEnabled: false,
+    rulePattern: DEFAULT_USERNAME_PATTERN,
+    ruleRetries: DEFAULT_AUTO_USERNAME_RETRIES,
+    ruleApply: false,
+    ruleOpen: false,
+    ruleTopicKey: null,
+    previewNonce: 0,
+    lastRulePreview: "",
   };
   renderWizardDialog();
+}
+
+function syncWizardRuleFromTopic(force = false) {
+  const wizard = state.wizard;
+  if (!wizard) {
+    return;
+  }
+  const groupId = wizard.groupId ?? wizard.existingGroupId;
+  const key = `${groupId ?? ""}:${wizard.selectedTopicId ?? ""}`;
+  if (!force && wizard.ruleTopicKey === key) {
+    return;
+  }
+  wizard.ruleTopicKey = key;
+  wizard.bindingRevision = findBinding(groupId, wizard.selectedTopicId)?.binding_revision || "";
+  const topic =
+    groupId !== null &&
+    groupId !== undefined &&
+    groupId !== "" &&
+    wizard.selectedTopicId
+      ? findTopic(groupId, wizard.selectedTopicId)
+      : null;
+  const rule = usernameRuleFromTopic(topic);
+  wizard.ruleEnabled = rule.enabled;
+  wizard.rulePattern = rule.pattern;
+  wizard.ruleRetries = rule.retries;
+  wizard.ruleApply = false;
+  wizard.previewNonce = 0;
+  wizard.lastRulePreview = "";
+  wizard.ruleOpen = false;
 }
 
 function renderWizardDialog() {
@@ -1741,6 +3129,7 @@ function renderWizardDialog() {
   if (!wizard) {
     return;
   }
+  ensureUsernameRuleState(wizard);
   const saving = !!wizard.saving;
   const disabled = saving ? " disabled" : "";
   const stepLabels = ["选择来源", "选择话题", "绑定频道"];
@@ -1766,10 +3155,15 @@ function renderWizardDialog() {
       : `<div class="empty">该任务组暂无话题，请确认来源群已开启论坛话题且用户账号可访问。</div>`;
     content = `<p class="muted">${esc(wizard.sourceTitle)} · 先选择一个话题，其他话题可稍后绑定。</p>${topicsHtml}`;
   } else {
+    const usernameBox = renderUsernameRuleSection("wizard", wizard, {
+      disabled: saving,
+      open: !!wizard.ruleOpen,
+    });
     content = `
       <p class="muted">${esc(wizard.sourceTitle)}　/　# ${esc(wizard.selectedTopicTitle)}</p>
       <label class="field">目标频道<input data-input="wizard-channel" value="${esc(wizard.channelRef)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
       <p class="note">确认后开始备份新消息。频道标题将同步为「${esc(wizard.selectedTopicTitle)}」，历史消息可在话题详情中回补。</p>
+      ${usernameBox}
     `;
   }
   const nextLabel = saving
@@ -1786,6 +3180,9 @@ function renderWizardDialog() {
     <button type="button" class="primary" data-action="wizard-next" ${nextDisabled ? "disabled" : ""}>${esc(nextLabel)}</button>
   `;
   setModal({ title: "新建任务组", body: steps + content, footer });
+  if (wizard.step === 2) {
+    updateUsernameRuleUi("wizard");
+  }
   wizard.modalToken = modalRenderSeq;
 }
 
@@ -1971,8 +3368,9 @@ async function navTo(page, section = -1) {
 }
 
 async function toggleGroup(groupId) {
-  if (state.query.trim()) {
+  if (state.query.trim() || state.avatarFilter !== "all") {
     state.query = "";
+    state.avatarFilter = "all";
     state.openedGroupId = Number(groupId);
     render();
     return;
@@ -2126,6 +3524,7 @@ async function saveTopic(button) {
   if (tm.saving) {
     return;
   }
+  ensureUsernameRuleState(tm);
   const channelRef = String(tm.channelValue || "").trim();
   if (!channelRef) {
     setModalError("请填写目标频道");
@@ -2135,6 +3534,32 @@ async function saveTopic(button) {
     }
     return;
   }
+  const rule = currentUsernameRule("topic");
+  if (rule.enabled) {
+    try {
+      validateUsernameRule(rule, Math.floor(Date.now() / 1000));
+    } catch (error) {
+      tm.openSection = "name";
+      const fold = document.getElementById("topic-rule-fold");
+      if (fold) {
+        fold.open = true;
+      }
+      setModalError(errorMessage(error));
+      const patternInput = document.getElementById("topic-pattern");
+      if (patternInput) {
+        patternInput.focus();
+      }
+      return;
+    }
+  }
+  const topic = findTopic(tm.groupId, tm.topicId);
+  const storedRule = usernameRuleFromTopic(topic);
+  const ruleChanged = !usernameRulesEqual(rule, storedRule);
+  const applyCurrent = !!(
+    rule.enabled &&
+    tm.ruleApply &&
+    channelInputMatchesBinding(getBinding(tm.groupId, tm.topicId), channelRef)
+  );
   tm.saving = true;
   setModalError("");
   renderTopicModal();
@@ -2146,6 +3571,7 @@ async function saveTopic(button) {
         source_group_id: tm.groupId,
         topic_id: tm.topicId,
         channel_ref: channelRef,
+        expected_binding_revision: tm.bindingRevision,
       }),
     });
   } catch (error) {
@@ -2171,14 +3597,18 @@ async function saveTopic(button) {
     state.topicModal = null;
     return;
   }
-  if (preview.same_target && preview.binding_active) {
+  if (
+    preview.same_target &&
+    preview.binding_active &&
+    !ruleChanged &&
+    !applyCurrent
+  ) {
     tm.saving = false;
     state.topicModal = null;
     closeModal();
     toast("话题设置未变更", "info");
     return;
   }
-  const topic = findTopic(tm.groupId, tm.topicId);
   const topicTitle = String((topic && topic.title) || `话题 ${tm.topicId}`);
   const confirmed = await confirmBindingPreview(preview, { topicTitle, channelRef });
   if (!confirmed) {
@@ -2205,6 +3635,12 @@ async function saveTopic(button) {
         source_group_id: tm.groupId,
         topic_id: tm.topicId,
         channel_ref: channelRef,
+        auto_username_enabled: rule.enabled,
+        auto_username_pattern: rule.pattern,
+        auto_username_retries: rule.retries,
+        apply_username_to_current: applyCurrent,
+        expected_binding_revision: tm.bindingRevision,
+        expected_channel_chat_id: preview.channel_chat_id ?? null,
       }),
     });
     if (!topicModalActive(tm)) {
@@ -2228,6 +3664,7 @@ async function saveTopic(button) {
       closeModal();
     }
     await reloadAndRender();
+    patchBindingUsernameDisplay(result);
     const cleanup = (result && result.cleanup) || {};
     const extras = [];
     if (Number(cleanup.banned_deleted || 0) > 0) {
@@ -2239,9 +3676,16 @@ async function saveTopic(button) {
     if (Number(cleanup.running_marked_stopping || 0) > 0) {
       extras.push(`标记停止运行中任务 ${cleanup.running_marked_stopping} 个`);
     }
+    const baseMessage = `${reactivated ? "已重新绑定并启用" : preview.binding_active ? "已保存话题绑定" : "已绑定并启用"}${extras.length ? `（${extras.join("，")}）` : ""}`;
+    const usernameResult = result && result.username_result;
+    const suffix = usernameResultSuffix(usernameResult);
     toast(
-      `${reactivated ? "已重新绑定并启用" : preview.binding_active ? "已保存话题绑定" : "已绑定并启用"}${extras.length ? `（${extras.join("，")}）` : ""}`,
-      "success"
+      `${baseMessage}${suffix}`,
+      usernameResult &&
+        usernameResult.attempted &&
+        (!usernameResult.ok || usernameResult.local_saved === false)
+        ? "warning"
+        : "success"
     );
   } catch (error) {
     tm.saving = false;
@@ -2581,6 +4025,7 @@ async function wizardAdvance(button) {
       wizard.topics = Array.isArray(preview.topics) ? preview.topics : [];
       wizard.selectedTopicId = null;
       wizard.selectedTopicTitle = "";
+      wizard.ruleTopicKey = null;
       wizard.step = 1;
       renderWizardDialog();
     } catch (error) {
@@ -2602,6 +4047,7 @@ async function wizardAdvance(button) {
       setModalError("请先选择一个话题");
       return;
     }
+    syncWizardRuleFromTopic();
     wizard.step = 2;
     renderWizardDialog();
     return;
@@ -2609,7 +4055,22 @@ async function wizardAdvance(button) {
   if (wizard.saving) {
     return;
   }
-  wizard.saving = true;
+  ensureUsernameRuleState(wizard);
+  const rule = currentUsernameRule("wizard");
+  if (rule.enabled) {
+    try {
+      validateUsernameRule(rule, Math.floor(Date.now() / 1000));
+    } catch (error) {
+      wizard.ruleOpen = true;
+      renderWizardDialog();
+      setModalError(errorMessage(error));
+      const patternInput = document.getElementById("wizard-pattern");
+      if (patternInput) {
+        patternInput.focus();
+      }
+      return;
+    }
+  }
   const submission = {
     sourceRef: String(wizard.sourceRef || "").trim(),
     existingGroupId: wizard.existingGroupId ?? null,
@@ -2619,12 +4080,22 @@ async function wizardAdvance(button) {
   };
   const channelRef = submission.channelRef;
   if (!channelRef) {
-    wizard.saving = false;
     setModalError("请填写目标频道");
     return;
   }
+  const applyCurrent = !!(
+    rule.enabled &&
+    wizard.ruleApply &&
+    channelInputMatchesBinding(
+      bindingForUsernameScope("wizard"),
+      submission.channelRef
+    )
+  );
+  wizard.saving = true;
   setModalError("");
   renderWizardDialog();
+  const expectedBindingRevision = wizard.bindingRevision || "";
+  let expectedChannelChatId = null;
   try {
     if (submission.existingGroupId) {
       const preview = await api("/api/bindings/preview", {
@@ -2633,8 +4104,13 @@ async function wizardAdvance(button) {
           source_group_id: submission.existingGroupId,
           topic_id: submission.selectedTopicId,
           channel_ref: submission.channelRef,
+          expected_binding_revision: expectedBindingRevision,
         }),
       });
+      expectedChannelChatId =
+        preview && preview.channel_chat_id !== undefined
+          ? preview.channel_chat_id
+          : null;
       if (!wizardSubmissionActive(wizard)) {
         wizard.saving = false;
         return;
@@ -2679,12 +4155,18 @@ async function wizardAdvance(button) {
       wizard.saving = false;
       return;
     }
-    await api("/api/bindings", {
+    const bindResult = await api("/api/bindings", {
       method: "POST",
       body: JSON.stringify({
         source_group_id: wizard.groupId,
         topic_id: submission.selectedTopicId,
         channel_ref: submission.channelRef,
+        auto_username_enabled: rule.enabled,
+        auto_username_pattern: rule.pattern,
+        auto_username_retries: rule.retries,
+        apply_username_to_current: applyCurrent,
+        expected_binding_revision: expectedBindingRevision,
+        expected_channel_chat_id: expectedChannelChatId,
       }),
     });
     if (!wizardSubmissionActive(wizard)) {
@@ -2710,8 +4192,17 @@ async function wizardAdvance(button) {
     state.filter = 0;
     state.query = "";
     state.openedGroupId = Number(groupId);
+    const usernameResult = bindResult && bindResult.username_result;
     await reloadAndRender();
-    toast(`已启用「${topicTitle}」备份`, "success");
+    patchBindingUsernameDisplay(bindResult);
+    toast(
+      `已启用「${topicTitle}」备份${usernameResultSuffix(usernameResult)}`,
+      usernameResult &&
+        usernameResult.attempted &&
+        (!usernameResult.ok || usernameResult.local_saved === false)
+        ? "warning"
+        : "success"
+    );
   } catch (error) {
     wizard.saving = false;
     if (!wizardSubmissionActive(wizard)) {
@@ -3113,228 +4604,172 @@ async function clearBanned() {
   }
 }
 
+async function loginRequest(login, path, payload, timeoutMs = 25000) {
+  const controller = new AbortController();
+  login.request = controller;
+  const timer = setTimeout(() => controller.abort(), timeoutMs);
+  try {
+    const options = { signal: controller.signal };
+    if (payload !== undefined) {
+      options.method = "POST";
+      options.body = JSON.stringify(payload);
+    }
+    const result = await api(`/api/auth/${path}`, options);
+    if (result.flow_id) {
+      if (state.login === login) login.flowId = result.flow_id;
+      else cancelLoginFlow(result.flow_id);
+    }
+    return result;
+  } catch (error) {
+    if (controller.signal.aborted) {
+      throw new Error("连接 Telegram 超时，请稍后重试");
+    }
+    throw error;
+  } finally {
+    clearTimeout(timer);
+    login.request = null;
+  }
+}
+
 async function sendLoginCode(button) {
   const login = state.login;
-  if (!login) {
+  const input = document.getElementById("tgNumber");
+  const phone = input.readOnly ? "" : input.value.replace(/[\s()-]/g, "");
+  if (!/^\+?[1-9]\d{5,14}$/.test(phone)) {
+    setModalError("请输入含国家区号的手机号，例如 +8613800000000");
+    input.focus();
     return;
   }
-  const phone = String(login.phone || "").trim();
-  const input = document.getElementById("loginPhone");
-  if (!phone) {
-    toast("请输入手机号，例如 +8613800000000", "warning");
-    if (input) {
-      input.focus();
-    }
-    return;
-  }
-  if (phone.replace(/\D/g, "").length < 6) {
-    toast("手机号格式不正确，请输入包含国家区号的完整号码", "warning");
-    if (input) {
-      input.focus();
-    }
-    return;
-  }
+  setBusy(button, true, "发送中…");
+  input.disabled = true;
+  setModalError("");
   try {
-    setBusy(button, true, "发送中...");
-    setModalError("");
-    await api("/api/auth/phone/send", {
-      method: "POST",
-      body: JSON.stringify({ phone }),
-    });
-    toast("验证码已发送，请查看 Telegram 消息", "success");
-    setBusy(button, false);
+    await loginRequest(login, "phone/send", { phone });
+    if (state.login !== login) return;
+    login.phone = phone;
+    login.step = "code";
+    renderLoginDialog();
   } catch (error) {
-    showError(error, "发送验证码失败");
-    setModalError(errorMessage(error));
+    if (state.login !== login) return;
+    input.disabled = false;
     setBusy(button, false);
+    setModalError(errorMessage(error));
   }
 }
 
-async function submitPhoneLogin(button) {
-  const login = state.login;
-  if (!login) {
-    return;
+async function finishLogin() {
+  if (state.login) {
+    state.login.completed = true;
   }
-  const phone = String(login.phone || "").trim();
-  const code = String(login.code || "").trim();
-  const password = String(login.password || "").trim();
-  if (!phone) {
-    toast("请输入手机号", "warning");
-    document.getElementById("loginPhone")?.focus();
-    return;
-  }
-  if (!code) {
-    toast("请输入验证码", "warning");
-    document.getElementById("loginCode")?.focus();
-    return;
-  }
+  closeModal();
+  toast("Telegram 登录成功", "success");
   try {
-    setBusy(button, true, "登录中...");
-    setModalError("");
-    const result = await api("/api/auth/phone/login", {
-      method: "POST",
-      body: JSON.stringify({ phone, code, password: password || null }),
-    });
+    state.authStatus = await api("/api/auth/status");
+    render();
+  } catch (error) {
+    showError(error, "已登录，刷新账号状态失败");
+  }
+}
+
+async function submitLogin(button) {
+  const login = state.login;
+  const twoFactor = login.step === "two-factor";
+  const input = document.getElementById(twoFactor ? "tgSecondFactor" : "tgCode");
+  const value = twoFactor ? input.value : input.value.replace(/\s/g, "");
+  if (twoFactor && (input.readOnly || input.matches(":is(:autofill, :-webkit-autofill)"))) {
+    input.value = "";
+    setModalError("请手动输入 Telegram 二步验证密码");
+    input.focus();
+    return;
+  }
+  if (!value || (!twoFactor && !/^\d+$/.test(value))) {
+    setModalError(twoFactor ? "请输入二步验证密码" : "请输入数字验证码");
+    input.focus();
+    return;
+  }
+  const payload = login.qrSessionId ? { session_id: login.qrSessionId } : { phone: login.phone };
+  payload.flow_id = login.flowId;
+  if (twoFactor) {
+    payload.password = value;
+  } else {
+    payload.code = value;
+  }
+  input.value = "";
+  input.disabled = true;
+  setModalError("");
+  setBusy(button, true, "验证中…");
+  try {
+    const path = login.qrSessionId ? "password/login" : "phone/login";
+    const result = await loginRequest(login, path, payload);
+    if (state.login !== login) return;
     if (result.ok) {
-      login.password = "";
-      state.login = null;
-      closeModal();
-      try {
-        state.authStatus = await api("/api/auth/status");
-      } catch (error) {
-        // 忽略状态刷新失败
-      }
-      render();
-      toast("手机号登录成功", "success");
+      login.completed = true;
+      await finishLogin();
       return;
     }
-    const message = result.error || "登录未完成，请检查验证码或账号状态";
-    if (result.need_password) {
-      toast(message, "warning");
-      setModalError(message);
-      document.getElementById("loginPassword")?.focus();
-    } else {
-      toast(message, "error");
-      setModalError(message);
+    if (result.need_password && !twoFactor) {
+      login.step = "two-factor";
+      renderLoginDialog();
+      return;
     }
-    try {
-      state.authStatus = await api("/api/auth/status");
-      render();
-    } catch (error) {
-      // 忽略状态刷新失败
+    if (result.relogin_required || (twoFactor && !result.need_password)) {
+      openLoginDialog();
     }
-    setBusy(button, false);
+    setModalError(result.error || "登录失败，请重新登录");
   } catch (error) {
-    showError(error, "手机号登录失败");
-    setModalError(errorMessage(error));
+    if (state.login === login) setModalError(errorMessage(error));
+  } finally {
+    input.disabled = false;
     setBusy(button, false);
   }
 }
 
-async function createQrLogin(button) {
-  const login = state.login;
-  if (!login) {
-    return;
-  }
+async function createQrLogin() {
+  clearLogin();
+  const login = { step: "qr", generating: true, qrStatus: "正在连接 Telegram，生成二维码最多需要 20 秒。" };
+  state.login = login;
+  renderLoginDialog();
   try {
-    setBusy(button, true, "生成中...");
-    setModalError("");
-    login.qrStatus = "正在生成登录二维码...";
-    const statusEl = document.getElementById("loginQrStatus");
-    if (statusEl) {
-      statusEl.textContent = login.qrStatus;
-    }
-    const result = await api("/api/auth/qr/create", { method: "POST" });
+    const result = await loginRequest(login, "qr/create", {});
+    if (state.login !== login) return;
     login.qrSessionId = result.session_id;
     login.qrImage = `data:image/png;base64,${result.qr_image_base64}`;
-    login.qrStatus =
-      "二维码已生成，请使用 Telegram 扫码；扫码后可直接提交二级密码，系统会自动等待最多 20 秒确认。";
-    renderLoginDialog();
+    login.pollTimer = setTimeout(() => pollQrLogin(login), 1000);
   } catch (error) {
-    login.qrStatus = "生成二维码失败，请重试。";
-    renderLoginDialog();
-    setModalError(errorMessage(error));
-    showError(error, "生成二维码失败");
+    if (state.login !== login) return;
+    login.qrStatus = errorMessage(error);
   }
+  login.generating = false;
+  renderLoginDialog();
 }
 
-async function pollQrLogin(button) {
-  const login = state.login;
-  if (!login || !login.qrSessionId) {
-    toast("请先生成登录二维码", "warning");
-    return;
-  }
+async function pollQrLogin(login) {
+  if (state.login !== login || login.request) return;
+  clearTimeout(login.pollTimer);
   try {
-    setBusy(button, true, "检查中...");
-    const result = await api(
-      `/api/auth/qr/poll/${encodeURIComponent(login.qrSessionId)}`
-    );
-    const statusMap = {
-      pending: "等待扫码确认",
-      authorized: "已扫码并确认登录",
-      need_password: "已扫码，需要输入二步验证密码",
-      expired: "二维码已过期，请重新生成",
-      failed: "扫码登录失败，请重新生成二维码",
-    };
-    const statusLabel = statusMap[result.status] || result.status || "未知状态";
-    login.qrStatus = `扫码状态：${statusLabel}`;
+    const result = await loginRequest(login, `qr/poll/${encodeURIComponent(login.qrSessionId)}`, undefined, 8000);
+    if (state.login !== login) return;
+    if (result.status === "pending") {
+      login.pollTimer = setTimeout(() => pollQrLogin(login), 1000);
+      return;
+    }
     if (result.status === "authorized") {
-      state.login = null;
-      closeModal();
-      try {
-        state.authStatus = await api("/api/auth/status");
-      } catch (error) {
-        // 忽略状态刷新失败
-      }
-      render();
-      toast("扫码登录成功", "success");
+      login.completed = true;
+      await finishLogin();
       return;
     }
-    renderLoginDialog();
-    if (result.error && result.status !== "pending") {
-      toast(
-        result.error,
-        result.status === "failed" || result.status === "expired" ? "error" : "warning"
-      );
-      setModalError(result.error);
-    }
-  } catch (error) {
-    showError(error, "检查扫码状态失败");
-    setBusy(button, false);
-  }
-}
-
-async function submitQrPassword(button) {
-  const login = state.login;
-  if (!login || !login.qrSessionId) {
-    toast("请先生成二维码并完成扫码", "warning");
-    return;
-  }
-  const password = String(login.qrPassword || "").trim();
-  if (!password) {
-    toast("请输入二步验证密码", "warning");
-    document.getElementById("loginQrPassword")?.focus();
-    return;
-  }
-  try {
-    setBusy(button, true, "处理中...");
-    login.qrStatus = "正在处理：自动等待扫码确认（最多 20 秒）...";
-    const statusEl = document.getElementById("loginQrStatus");
-    if (statusEl) {
-      statusEl.textContent = login.qrStatus;
-    }
-    const result = await api("/api/auth/password/login", {
-      method: "POST",
-      body: JSON.stringify({
-        password: password,
-        session_id: login.qrSessionId,
-      }),
-    });
-    if (result.ok) {
-      state.login = null;
-      closeModal();
-      try {
-        state.authStatus = await api("/api/auth/status");
-      } catch (error) {
-        // 忽略状态刷新失败
-      }
-      render();
-      toast("扫码登录成功", "success");
-      return;
-    }
-    login.qrStatus = `扫码状态：${result.error || "二步验证密码登录失败"}`;
-    renderLoginDialog();
-    toast(result.error || "二步验证密码登录失败", "error");
-    setModalError(result.error || "二步验证密码登录失败");
-  } catch (error) {
-    showError(error, "二步验证密码登录失败");
-    if (state.login) {
-      renderLoginDialog();
-      setModalError(errorMessage(error));
+    if (result.status === "need_password") {
+      login.step = "two-factor";
     } else {
-      setBusy(button, false);
+      login.qrSessionId = null;
+      login.qrStatus = result.error || "二维码已失效，请重新生成";
     }
+  } catch (error) {
+    if (state.login !== login) return;
+    login.qrStatus = errorMessage(error);
   }
+  login.qrImage = "";
+  renderLoginDialog();
 }
 
 async function addBotAdmin(button) {
@@ -3743,10 +5178,10 @@ async function handleAction(action, el) {
       await navTo(Number(el.dataset.page || 0));
       return;
     case "footer-telegram":
-      await navTo(3, 0);
+      await navTo(3, 1);
       return;
     case "footer-version":
-      await navTo(3, 3);
+      await navTo(3, 4);
       return;
     case "open-profile":
       openProfileDialog();
@@ -3780,7 +5215,28 @@ async function handleAction(action, el) {
       await toggleTopic(Number(el.dataset.groupId), Number(el.dataset.topicId), el);
       return;
     case "topic-open":
-      openTopicModal(Number(el.dataset.groupId), Number(el.dataset.topicId));
+      openTopicModal(
+        Number(el.dataset.groupId),
+        Number(el.dataset.topicId),
+        String(el.dataset.section || "")
+      );
+      return;
+    case "topic-focus-avatar": {
+      const fold = document.getElementById("topic-avatar-fold");
+      if (fold) {
+        fold.open = true;
+        fold.scrollIntoView?.({ block: "start" });
+      }
+      return;
+    }
+    case "username-rule-insert":
+      insertUsernameToken(String(el.dataset.scope || "topic"), String(el.dataset.token || ""));
+      return;
+    case "username-rule-example":
+      setUsernamePatternExample(String(el.dataset.scope || "topic"));
+      return;
+    case "username-rule-reroll":
+      updateUsernameRuleUi(String(el.dataset.scope || "topic"), { reroll: true });
       return;
     case "topic-save":
       await saveTopic(el);
@@ -3886,40 +5342,24 @@ async function handleAction(action, el) {
       await clearBanned();
       return;
     case "open-login":
-      openLoginDialog("choose");
+    case "login-back":
+      openLoginDialog();
       return;
     case "login-phone":
-      if (state.login) {
-        state.login.step = "phone";
-        renderLoginDialog();
-      }
+      openLoginDialog("phone");
       return;
     case "login-qr":
-      if (state.login) {
-        state.login.step = "qr";
-        renderLoginDialog();
-      }
+    case "login-qr-create":
+      await createQrLogin();
       return;
-    case "login-back":
-      if (state.login) {
-        state.login.step = "choose";
-        renderLoginDialog();
-      }
+    case "login-qr-poll":
+      await pollQrLogin(state.login);
       return;
     case "login-send-code":
       await sendLoginCode(el);
       return;
-    case "login-phone-submit":
-      await submitPhoneLogin(el);
-      return;
-    case "login-qr-create":
-      await createQrLogin(el);
-      return;
-    case "login-qr-poll":
-      await pollQrLogin(el);
-      return;
-    case "login-qr-submit":
-      await submitQrPassword(el);
+    case "login-submit":
+      await submitLogin(el);
       return;
     case "admin-add":
       await addBotAdmin(el);
@@ -3939,6 +5379,25 @@ async function handleAction(action, el) {
     case "perf-save":
       await savePerfSettings(el);
       return;
+    case "notify-reload":
+      await reloadAndRender();
+      return;
+    case "notify-topic-toggle":
+      toggleNotifyTopic();
+      return;
+    case "notify-simulate":
+      simulateNotifySend();
+      return;
+    case "notify-save":
+      await saveNotifySettings();
+      return;
+    case "notify-example-link": {
+      const label = String(el.dataset.label || "");
+      const url = String(el.dataset.url || "");
+      state.notify.feedback = `${label} 示例链接（仅预览，不会打开） · ${url}`;
+      updateNotifyView();
+      return;
+    }
     case "update-check":
       await checkUpdate(el);
       return;
@@ -3974,9 +5433,28 @@ function handleInputEvent(event) {
     }
     return;
   }
+  if (type === "notify-chat") {
+    if (state.notify.draft) {
+      state.notify.draft.chatId = el.value;
+      state.notify.feedback = "";
+      state.notify.error = "";
+      updateNotifyView();
+    }
+    return;
+  }
+  if (type === "notify-thread") {
+    if (state.notify.draft) {
+      state.notify.draft.threadId = el.value;
+      state.notify.feedback = "";
+      state.notify.error = "";
+      updateNotifyView();
+    }
+    return;
+  }
   if (type === "topic-channel") {
     if (state.topicModal) {
       state.topicModal.channelValue = el.value;
+      updateUsernameRuleUi("topic");
     }
     return;
   }
@@ -3989,6 +5467,23 @@ function handleInputEvent(event) {
   if (type === "wizard-channel") {
     if (state.wizard) {
       state.wizard.channelRef = el.value;
+      updateUsernameRuleUi("wizard");
+    }
+    return;
+  }
+  if (type === "topic-username-pattern") {
+    if (state.topicModal) {
+      state.topicModal.rulePattern = el.value;
+      state.topicModal.previewNonce = 0;
+      updateUsernameRuleUi("topic");
+    }
+    return;
+  }
+  if (type === "wizard-username-pattern") {
+    if (state.wizard) {
+      state.wizard.rulePattern = el.value;
+      state.wizard.previewNonce = 0;
+      updateUsernameRuleUi("wizard");
     }
     return;
   }
@@ -4005,30 +5500,6 @@ function handleInputEvent(event) {
       state.range.end = el.value;
       state.range.validated = null;
       setModalError("");
-    }
-    return;
-  }
-  if (type === "login-phone") {
-    if (state.login) {
-      state.login.phone = el.value;
-    }
-    return;
-  }
-  if (type === "login-code") {
-    if (state.login) {
-      state.login.code = el.value;
-    }
-    return;
-  }
-  if (type === "login-password") {
-    if (state.login) {
-      state.login.password = el.value;
-    }
-    return;
-  }
-  if (type === "login-qr-password") {
-    if (state.login) {
-      state.login.qrPassword = el.value;
     }
     return;
   }
@@ -4055,6 +5526,84 @@ async function handleChangeEvent(event) {
     return;
   }
   const type = el.dataset.change;
+  if (type === "topic-avatar-filter") {
+    state.avatarFilter = TOPIC_AVATAR_FILTERS.includes(el.value)
+      ? el.value
+      : "all";
+    const container = document.getElementById("groups");
+    if (container) {
+      container.innerHTML = renderGroupCards();
+    }
+    return;
+  }
+  if (type === "topic-username-enabled") {
+    const ruleState = usernameRuleScopeState("topic");
+    if (ruleState) {
+      ruleState.ruleEnabled = !!el.checked;
+      if (!ruleState.ruleEnabled) {
+        ruleState.previewNonce = 0;
+        ruleState.lastRulePreview = "";
+      }
+      updateUsernameRuleUi("topic");
+    }
+    return;
+  }
+  if (type === "topic-username-retries") {
+    const ruleState = usernameRuleScopeState("topic");
+    const retries = Number(el.value);
+    if (
+      ruleState &&
+      Number.isInteger(retries) &&
+      retries >= 0 &&
+      retries <= MAX_AUTO_USERNAME_RETRIES
+    ) {
+      ruleState.ruleRetries = retries;
+      updateUsernameRuleUi("topic");
+    }
+    return;
+  }
+  if (type === "topic-username-apply") {
+    const ruleState = usernameRuleScopeState("topic");
+    if (ruleState) {
+      ruleState.ruleApply = !!el.checked;
+      updateUsernameRuleUi("topic", { skipPreview: true });
+    }
+    return;
+  }
+  if (type === "wizard-username-enabled") {
+    const ruleState = usernameRuleScopeState("wizard");
+    if (ruleState) {
+      ruleState.ruleEnabled = !!el.checked;
+      if (!ruleState.ruleEnabled) {
+        ruleState.previewNonce = 0;
+        ruleState.lastRulePreview = "";
+      }
+      updateUsernameRuleUi("wizard");
+    }
+    return;
+  }
+  if (type === "wizard-username-retries") {
+    const ruleState = usernameRuleScopeState("wizard");
+    const retries = Number(el.value);
+    if (
+      ruleState &&
+      Number.isInteger(retries) &&
+      retries >= 0 &&
+      retries <= MAX_AUTO_USERNAME_RETRIES
+    ) {
+      ruleState.ruleRetries = retries;
+      updateUsernameRuleUi("wizard");
+    }
+    return;
+  }
+  if (type === "wizard-username-apply") {
+    const ruleState = usernameRuleScopeState("wizard");
+    if (ruleState) {
+      ruleState.ruleApply = !!el.checked;
+      updateUsernameRuleUi("wizard", { skipPreview: true });
+    }
+    return;
+  }
   if (type === "group-md5") {
     await handleGroupMd5Change(el);
     return;
@@ -4077,6 +5626,8 @@ async function handleChangeEvent(event) {
       state.wizard.selectedTopicTitle = String(
         (topic && topic.title) || `话题 ${el.value}`
       );
+      state.wizard.ruleTopicKey = null;
+      syncWizardRuleFromTopic();
       const nextBtn = document.querySelector('#modal [data-action="wizard-next"]');
       if (nextBtn) {
         nextBtn.disabled = !state.wizard.selectedTopicId;
@@ -4096,6 +5647,15 @@ async function handleChangeEvent(event) {
       state.perf.draft.md5 = !!el.checked;
       updatePerformanceView();
     }
+    return;
+  }
+  if (type === "notify-example") {
+    const index = Number(el.value);
+    if (Number.isInteger(index) && index >= 0 && index < NOTIFY_EXAMPLES.length) {
+      state.notify.exampleIndex = index;
+      state.notify.feedback = "";
+      updateNotifyStory();
+    }
   }
 }
 
@@ -4104,6 +5664,15 @@ function initModal() {
   if (!modal) {
     return;
   }
+  function enableManualInput(event) {
+    const field = event.target;
+    if (field.matches("input[data-tg-manual][readonly]")) {
+      field.value = "";
+      field.readOnly = false;
+    }
+  }
+  modal.addEventListener("pointerdown", enableManualInput);
+  modal.addEventListener("focusin", enableManualInput);
   modal.addEventListener("click", (event) => {
     if (event.target !== modal) {
       return;

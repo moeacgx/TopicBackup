@@ -1,10 +1,12 @@
 import asyncio
+import json
 import logging
 from dataclasses import dataclass
 
 from app.config import Settings
 from app.db import Database
 from app.services.channel_service import ChannelService
+from app.services.channel_usernames import topic_lock_guard, topic_username_rule
 from app.services.clone_service import CloneService
 from app.services.notification_messages import (
     recovery_completed_notice,
@@ -64,6 +66,35 @@ class RecoveryWorker:
         except Exception:
             return str(channel_chat_id), username
 
+    @staticmethod
+    def _parse_username_result(value: object) -> dict | None:
+        if isinstance(value, dict):
+            return value
+        if not isinstance(value, str) or not value.strip():
+            return None
+        try:
+            parsed = json.loads(value)
+        except Exception:
+            return None
+        return parsed if isinstance(parsed, dict) else None
+
+    async def _apply_auto_username_safely(
+        self, topic: dict, channel_chat_id: int, should_stop
+    ) -> dict:
+        try:
+            return await self.channel_service.apply_auto_username(
+                topic, channel_chat_id, should_stop=should_stop
+            )
+        except Exception as exc:
+            logger.exception("自动恢复换绑设置频道用户名异常: channel=%s", channel_chat_id)
+            return {
+                "attempted": True,
+                "ok": False,
+                "changed": False,
+                "reason_code": "other",
+                "message": f"修改频道用户名失败：{exc}",
+            }
+
     async def run_once(self, queue_id: int | None = None) -> bool:
         result = await self.run_once_detailed(queue_id)
         return result.processed
@@ -85,6 +116,10 @@ class RecoveryWorker:
             range_text = recovery_range_text(job)
             source_group: dict | None = None
             topic: dict | None = None
+            username_result: dict | None = self._parse_username_result(
+                job.get("username_result")
+            )
+            username_required = bool(int(job.get("username_required") or 0))
             try:
                 source_group_id = int(job["source_group_id"])
                 topic_id = int(job["topic_id"])
@@ -98,49 +133,144 @@ class RecoveryWorker:
                     raise RuntimeError("任务组不存在")
                 source_title = str(source_group.get("title") or source_group_id)
 
-                topic = await self.db.get_topic(source_group_id, topic_id)
-                if not topic:
-                    raise RuntimeError("话题不存在")
-                topic_title = str(topic.get("title") or topic_id)
+                async def recovery_stop_requested() -> bool:
+                    return await self.db.is_recovery_stop_requested(queue_id)
 
-                assigned_channel = job.get("new_channel_chat_id")
-                if assigned_channel:
-                    new_channel_id = int(assigned_channel)
-                else:
-                    standby_channel = await self.db.get_next_available_standby_channel()
-                    if not standby_channel:
-                        raise RuntimeError("没有可用备用频道")
+                async with topic_lock_guard(self.db, source_group_id, topic_id):
+                    if await recovery_stop_requested():
+                        raise RuntimeError("任务已手动停止")
+                    # 话题资料、头像和用户名规则必须在话题锁内读取，避免沿用用户在等待锁期间已关闭的旧规则。
+                    topic = await self.db.get_topic(source_group_id, topic_id)
+                    if not topic:
+                        raise RuntimeError("话题不存在")
+                    topic_title = str(topic.get("title") or topic_id)
 
-                    new_channel_id = int(standby_channel["chat_id"])
+                    assigned_channel = job.get("new_channel_chat_id")
+                    expected_channel_id = int(assigned_channel or old_channel_id)
+                    current_binding = await self.db.get_binding(source_group_id, topic_id)
+                    if (
+                        not current_binding
+                        or not current_binding["active"]
+                        or int(current_binding["channel_chat_id"]) != expected_channel_id
+                    ):
+                        reason = "话题绑定已变更，已停止过期恢复任务"
+                        await self.db.mark_recovery_stopped(queue_id, summary=reason)
+                        return RecoveryRunResult(True, "stopped", queue_id, reason)
 
-                    await self.db.consume_standby_channel(new_channel_id)
-                    await self.db.detach_channel_bindings(old_channel_id)
-                    await self.db.upsert_binding(
-                        source_group_id=source_group_id,
-                        topic_id=topic_id,
-                        channel_chat_id=new_channel_id,
-                    )
-                    await self.db.mark_recovery_assigned_channel(queue_id, new_channel_id)
+                    new_channel_id = expected_channel_id
+                    if not assigned_channel:
+                        standby_channel = await self.db.get_next_available_standby_channel()
+                        if not standby_channel:
+                            raise RuntimeError("没有可用备用频道")
 
-                if new_channel_id != old_channel_id:
-                    await self.channel_service.apply_topic_profile(
-                        channel_chat_id=new_channel_id,
-                        topic_title=str(topic.get("title") or topic_id),
-                        topic_avatar_path=str(topic.get("avatar_path") or ""),
-                    )
-                else:
-                    logger.info(
-                        "恢复任务命中同频道(old==new)，跳过频道资料同步: queue_id=%s topic_id=%s channel=%s",
-                        queue_id,
-                        topic_id,
-                        new_channel_id,
-                    )
+                        new_channel_id = int(standby_channel["chat_id"])
+                        await self.db.consume_standby_channel(new_channel_id)
+                        # 只替换当前话题的绑定，其他共用旧频道的话题仍须各自恢复。
+                        await self.db.upsert_binding(
+                            source_group_id=source_group_id,
+                            topic_id=topic_id,
+                            channel_chat_id=new_channel_id,
+                            start_kind="restore",
+                        )
+                        username_required = (
+                            new_channel_id != old_channel_id and topic_username_rule(topic)["enabled"]
+                        )
+                        await self.db.mark_recovery_assigned_channel(
+                            queue_id, new_channel_id, username_required=username_required
+                        )
 
-                old_channel_title, old_channel_username = await self._get_channel_identity(old_channel_id)
-                new_channel_title, new_channel_username = await self._get_channel_identity(new_channel_id)
+                    if new_channel_id != old_channel_id:
+                        await self.channel_service.apply_topic_profile(
+                            channel_chat_id=new_channel_id,
+                            topic_title=str(topic.get("title") or topic_id),
+                            topic_avatar_path=str(topic.get("avatar_path") or ""),
+                        )
+                    else:
+                        logger.info(
+                            "恢复任务命中同频道(old==new)，跳过频道资料同步: queue_id=%s topic_id=%s channel=%s",
+                            queue_id,
+                            topic_id,
+                            new_channel_id,
+                        )
+
+                    if await recovery_stop_requested():
+                        raise RuntimeError("任务已手动停止")
+
+                    # 资料同步成功后才处理用户名；结果持久化到任务，重试只复用或补写本地记录。
+                    if username_result is None and username_required:
+                        username_result = await self._apply_auto_username_safely(
+                            topic,
+                            new_channel_id,
+                            should_stop=recovery_stop_requested,
+                        )
+                        if (
+                            isinstance(username_result, dict)
+                            and username_result.get("stopped")
+                        ):
+                            raise RuntimeError("任务已手动停止")
+                        save_result = getattr(
+                            self.db,
+                            "mark_recovery_username_result",
+                            None,
+                        )
+                        if callable(save_result):
+                            await save_result(queue_id, username_result)
+                    elif (
+                        isinstance(username_result, dict)
+                        and username_result.get("ok")
+                        and username_result.get("username")
+                        and username_result.get("local_saved") is False
+                    ):
+                        syncer = getattr(
+                            self.channel_service,
+                            "sync_confirmed_channel_username",
+                            None,
+                        )
+                        if callable(syncer):
+                            sync_result = await syncer(
+                                new_channel_id,
+                                str(username_result["username"]),
+                            )
+                            if sync_result.get("ok"):
+                                username_result = {
+                                    **username_result,
+                                    "local_saved": True,
+                                    "storage_error": "",
+                                    "reason_code": "",
+                                    "message": "本地频道链接已补写同步",
+                                }
+                            else:
+                                username_result = {
+                                    **username_result,
+                                    "local_saved": False,
+                                    "storage_error": str(
+                                        sync_result.get("storage_error")
+                                        or username_result.get("storage_error")
+                                        or ""
+                                    ),
+                                }
+                            save_result = getattr(
+                                self.db,
+                                "mark_recovery_username_result",
+                                None,
+                            )
+                            if callable(save_result):
+                                await save_result(queue_id, username_result)
+
+                    old_channel_title, old_channel_username = await self._get_channel_identity(old_channel_id)
+                    new_channel_title, new_channel_username = await self._get_channel_identity(new_channel_id)
+                    if (
+                        isinstance(username_result, dict)
+                        and username_result.get("ok")
+                        and username_result.get("username")
+                    ):
+                        new_channel_username = str(username_result["username"])
+
+                if await recovery_stop_requested():
+                    raise RuntimeError("任务已手动停止")
 
                 async def check_should_stop() -> bool:
-                    return await self.db.is_recovery_stop_requested(queue_id)
+                    return await recovery_stop_requested()
 
                 async def save_checkpoint(last_message_id: int) -> None:
                     await self.db.update_recovery_progress(queue_id, last_message_id)
@@ -156,6 +286,8 @@ class RecoveryWorker:
                     source_group_id=source_group_id,
                     checkpoint_every_unit=checkpoint_every_unit,
                 )
+                if await recovery_stop_requested():
+                    raise RuntimeError("任务已手动停止")
                 resumed_from = int(clone_stats.get("started_min_id") or start_message_id)
 
                 progress_summary = (
@@ -194,6 +326,7 @@ class RecoveryWorker:
                         last_message_id=last_cloned_message_id,
                         range_text=range_text,
                         checkpoint_continued=had_checkpoint,
+                        username_result=username_result,
                     )
                 )
 
@@ -219,6 +352,12 @@ class RecoveryWorker:
                     new_channel_id = (row or {}).get("new_channel_chat_id")
                     new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
                     new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
+                    if (
+                        isinstance(username_result, dict)
+                        and username_result.get("ok")
+                        and username_result.get("username")
+                    ):
+                        new_channel_username = str(username_result["username"])
                     await self.db.mark_recovery_stopped(
                         queue_id=queue_id,
                         summary=error_text or "任务已手动停止",
@@ -242,6 +381,7 @@ class RecoveryWorker:
                             new_channel_id=new_channel_id,
                             new_channel_username=new_channel_username,
                             range_text=range_text,
+                            username_result=username_result,
                         )
                     )
                     return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
@@ -292,6 +432,12 @@ class RecoveryWorker:
                     new_channel_id = (row or {}).get("new_channel_chat_id")
                     new_channel_title = (row or {}).get("new_channel_title") if new_channel_id else None
                     new_channel_username = (row or {}).get("new_channel_username") if new_channel_id else None
+                    if (
+                        isinstance(username_result, dict)
+                        and username_result.get("ok")
+                        and username_result.get("username")
+                    ):
+                        new_channel_username = str(username_result["username"])
                     await self.telegram.send_notification(
                         recovery_failed_notice(
                             queue_id=queue_id,
@@ -304,6 +450,7 @@ class RecoveryWorker:
                             error_text=error_text,
                             retry_count=attempt,
                             max_retry=max_retry,
+                            last_message_id=(row or job).get("last_cloned_message_id"),
                             old_channel_title=old_channel_title,
                             old_channel_id=old_channel_id,
                             old_channel_username=old_channel_username,
@@ -311,6 +458,7 @@ class RecoveryWorker:
                             new_channel_id=new_channel_id,
                             new_channel_username=new_channel_username,
                             range_text=range_text,
+                            username_result=username_result,
                         )
                     )
                 outcome = "failed_final" if is_final_failure else "failed_retry"

@@ -1,4 +1,6 @@
 import asyncio
+import json
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -14,6 +16,16 @@ class Database:
     def __init__(self, db_path: str):
         self.db_path = Path(db_path)
         self._write_lock = asyncio.Lock()
+        self._topic_locks: dict[tuple[int, int], asyncio.Lock] = {}
+
+    def topic_lock(self, source_group_id: int, topic_id: int) -> asyncio.Lock:
+        """按话题复用异步锁，串行化同一话题的绑定、解除与恢复换绑。"""
+        key = (int(source_group_id), int(topic_id))
+        lock = self._topic_locks.get(key)
+        if lock is None:
+            lock = asyncio.Lock()
+            self._topic_locks[key] = lock
+        return lock
 
     async def init(self) -> None:
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
@@ -46,6 +58,9 @@ class Database:
                     title TEXT NOT NULL,
                     avatar_path TEXT,
                     avatar_updated_at TEXT,
+                    auto_username_enabled INTEGER NOT NULL DEFAULT 0,
+                    auto_username_pattern TEXT NOT NULL DEFAULT 'habit{字母:3}{数字:4}{时间戳}',
+                    auto_username_retries INTEGER NOT NULL DEFAULT 3,
                     enabled INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
@@ -73,6 +88,14 @@ class Database:
                     topic_id INTEGER NOT NULL,
                     channel_chat_id INTEGER NOT NULL,
                     active INTEGER NOT NULL DEFAULT 1,
+                    binding_revision TEXT,
+                    bound_at TEXT,
+                    restored_at TEXT,
+                    failed_at TEXT,
+                    previous_channel_chat_id INTEGER,
+                    previous_bound_at TEXT,
+                    previous_restored_at TEXT,
+                    previous_failed_at TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL,
                     UNIQUE(source_group_id, topic_id),
@@ -101,6 +124,8 @@ class Database:
                     range_mode TEXT NOT NULL DEFAULT 'auto',
                     range_start INTEGER NOT NULL DEFAULT 0,
                     range_end INTEGER,
+                    username_required INTEGER NOT NULL DEFAULT 0,
+                    username_result TEXT,
                     last_error TEXT,
                     created_at TEXT NOT NULL,
                     updated_at TEXT NOT NULL
@@ -112,6 +137,38 @@ class Database:
             await self._ensure_column(conn, "source_groups", "username", "TEXT")
             await self._ensure_column(conn, "topics", "avatar_path", "TEXT")
             await self._ensure_column(conn, "topics", "avatar_updated_at", "TEXT")
+            await self._ensure_column(
+                conn,
+                "topics",
+                "auto_username_enabled",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(
+                conn,
+                "topics",
+                "auto_username_pattern",
+                "TEXT NOT NULL DEFAULT 'habit{字母:3}{数字:4}{时间戳}'",
+            )
+            await self._ensure_column(
+                conn,
+                "topics",
+                "auto_username_retries",
+                "INTEGER NOT NULL DEFAULT 3",
+            )
+            await self._ensure_column(conn, "topic_bindings", "bound_at", "TEXT")
+            await self._ensure_column(conn, "topic_bindings", "binding_revision", "TEXT")
+            await self._ensure_column(conn, "topic_bindings", "restored_at", "TEXT")
+            await self._ensure_column(conn, "topic_bindings", "failed_at", "TEXT")
+            await self._ensure_column(
+                conn, "topic_bindings", "previous_channel_chat_id", "INTEGER"
+            )
+            await self._ensure_column(conn, "topic_bindings", "previous_bound_at", "TEXT")
+            await self._ensure_column(
+                conn, "topic_bindings", "previous_restored_at", "TEXT"
+            )
+            await self._ensure_column(
+                conn, "topic_bindings", "previous_failed_at", "TEXT"
+            )
             await self._ensure_column(conn, "source_groups", "md5_mutation_override", "INTEGER")
             await self._ensure_column(
                 conn,
@@ -136,6 +193,20 @@ class Database:
                 "recovery_queue",
                 "range_end",
                 "INTEGER",
+            )
+            await self._ensure_column(
+                conn,
+                "recovery_queue",
+                "username_required",
+                "INTEGER NOT NULL DEFAULT 0",
+            )
+            await self._ensure_column(conn, "recovery_queue", "username_result", "TEXT")
+            await conn.execute(
+                """
+                UPDATE topic_bindings
+                SET binding_revision=lower(hex(randomblob(16)))
+                WHERE binding_revision IS NULL OR binding_revision=''
+                """
             )
             # 清理历史重复活跃任务，避免后续唯一索引创建失败。
             await conn.execute(
@@ -495,33 +566,191 @@ class Database:
             (avatar_path, now, now, source_group_id, topic_id),
         )
 
+    async def set_topic_username_rule(
+        self,
+        source_group_id: int,
+        topic_id: int,
+        *,
+        enabled: bool,
+        pattern: str,
+        retries: int,
+    ) -> dict[str, Any] | None:
+        now = self._now()
+        await self._execute(
+            """
+            UPDATE topics
+            SET auto_username_enabled=?,
+                auto_username_pattern=?,
+                auto_username_retries=?,
+                updated_at=?
+            WHERE source_group_id=? AND topic_id=?
+            """,
+            (
+                1 if enabled else 0,
+                str(pattern),
+                int(retries),
+                now,
+                source_group_id,
+                topic_id,
+            ),
+        )
+        return await self.get_topic(source_group_id, topic_id)
+
     async def list_enabled_topics(self, source_group_id: int) -> list[dict[str, Any]]:
         return await self._fetch_all(
             "SELECT * FROM topics WHERE source_group_id=? AND enabled=1 ORDER BY topic_id ASC",
             (source_group_id,),
         )
 
-    async def upsert_binding(self, source_group_id: int, topic_id: int, channel_chat_id: int) -> dict[str, Any]:
+    async def upsert_binding(
+        self,
+        source_group_id: int,
+        topic_id: int,
+        channel_chat_id: int,
+        *,
+        start_kind: str = "bind",
+        started_at: str | None = None,
+    ) -> dict[str, Any]:
         now = self._now()
+        revision = uuid.uuid4().hex
+        kind = "restore" if str(start_kind or "").strip().lower() == "restore" else "bind"
+        start_time = str(started_at or now)
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    cur = await conn.execute(
+                        """
+                        SELECT * FROM topic_bindings
+                        WHERE source_group_id=? AND topic_id=?
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    existing_row = await cur.fetchone()
+                    await cur.close()
+                    existing = dict(existing_row) if existing_row else None
+
+                    if existing and int(existing["channel_chat_id"]) == int(channel_chat_id):
+                        # 同频道重绑/保存设置/暂停后恢复：只恢复 active，不改写生命周期时间。
+                        await conn.execute(
+                            """
+                            UPDATE topic_bindings
+                            SET active=1,
+                                binding_revision=?,
+                                updated_at=?
+                            WHERE id=?
+                            """,
+                            (revision, now, int(existing["id"])),
+                        )
+                    elif existing:
+                        if kind == "restore":
+                            new_bound_at = existing.get("bound_at")
+                            new_restored_at = start_time
+                        else:
+                            new_bound_at = start_time
+                            new_restored_at = None
+                        await conn.execute(
+                            """
+                            UPDATE topic_bindings
+                            SET channel_chat_id=?,
+                                active=1,
+                                binding_revision=?,
+                                bound_at=?,
+                                restored_at=?,
+                                failed_at=NULL,
+                                previous_channel_chat_id=?,
+                                previous_bound_at=?,
+                                previous_restored_at=?,
+                                previous_failed_at=?,
+                                updated_at=?
+                            WHERE id=?
+                            """,
+                            (
+                                channel_chat_id,
+                                revision,
+                                new_bound_at,
+                                new_restored_at,
+                                existing.get("channel_chat_id"),
+                                existing.get("bound_at"),
+                                existing.get("restored_at"),
+                                existing.get("failed_at"),
+                                now,
+                                int(existing["id"]),
+                            ),
+                        )
+                    else:
+                        new_bound_at = start_time if kind == "bind" else None
+                        new_restored_at = start_time if kind == "restore" else None
+                        await conn.execute(
+                            """
+                            INSERT INTO topic_bindings(
+                                source_group_id, topic_id, channel_chat_id, active,
+                                binding_revision, bound_at, restored_at, failed_at,
+                                previous_channel_chat_id, previous_bound_at,
+                                previous_restored_at, previous_failed_at,
+                                created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, 1, ?, ?, ?, NULL, NULL, NULL, NULL, NULL, ?, ?)
+                            """,
+                            (
+                                source_group_id,
+                                topic_id,
+                                channel_chat_id,
+                                revision,
+                                new_bound_at,
+                                new_restored_at,
+                                now,
+                                now,
+                            ),
+                        )
+
+                    await conn.execute(
+                        """
+                        UPDATE channels
+                        SET in_use=1, is_standby=0, updated_at=?
+                        WHERE chat_id=?
+                        """,
+                        (now, channel_chat_id),
+                    )
+                    out_cur = await conn.execute(
+                        "SELECT * FROM topic_bindings WHERE source_group_id=? AND topic_id=?",
+                        (source_group_id, topic_id),
+                    )
+                    out_row = await out_cur.fetchone()
+                    await out_cur.close()
+                    await conn.commit()
+                except Exception:
+                    await conn.rollback()
+                    raise
+        if not out_row:
+            raise RuntimeError("绑定保存失败")
+        return dict(out_row)
+
+    async def mark_binding_failed(
+        self,
+        source_group_id: int,
+        topic_id: int,
+        channel_chat_id: int,
+        failed_at: str | None = None,
+    ) -> None:
+        """只写首次检测到的失效时间；重复巡检不会覆盖已有值。"""
+        now = failed_at or self._now()
+        revision = uuid.uuid4().hex
         await self._execute(
             """
-            INSERT INTO topic_bindings(source_group_id, topic_id, channel_chat_id, active, created_at, updated_at)
-            VALUES (?, ?, ?, 1, ?, ?)
-            ON CONFLICT(source_group_id, topic_id) DO UPDATE SET
-                channel_chat_id=excluded.channel_chat_id,
-                active=1,
-                updated_at=excluded.updated_at
+            UPDATE topic_bindings
+            SET failed_at=?,
+                binding_revision=?
+            WHERE source_group_id=?
+              AND topic_id=?
+              AND channel_chat_id=?
+              AND active=1
+              AND failed_at IS NULL
             """,
-            (source_group_id, topic_id, channel_chat_id, now, now),
+            (now, revision, source_group_id, topic_id, channel_chat_id),
         )
-        await self._execute(
-            "UPDATE channels SET in_use=1, is_standby=0, updated_at=? WHERE chat_id=?",
-            (now, channel_chat_id),
-        )
-        row = await self.get_binding(source_group_id, topic_id)
-        if row is None:
-            raise RuntimeError("绑定保存失败")
-        return row
 
     async def get_binding(self, source_group_id: int, topic_id: int) -> dict[str, Any] | None:
         return await self._fetch_one(
@@ -535,11 +764,15 @@ class Database:
             b.*,
             t.title AS topic_title,
             s.title AS source_title,
-            c.title AS channel_title
+            c.title AS channel_title,
+            c.username AS channel_username,
+            pc.title AS previous_channel_title,
+            pc.username AS previous_channel_username
         FROM topic_bindings b
         LEFT JOIN topics t ON t.source_group_id=b.source_group_id AND t.topic_id=b.topic_id
         LEFT JOIN source_groups s ON s.id=b.source_group_id
         LEFT JOIN channels c ON c.chat_id=b.channel_chat_id
+        LEFT JOIN channels pc ON pc.chat_id=b.previous_channel_chat_id
         """
         if source_group_id is None:
             return await self._fetch_all(sql + " ORDER BY b.id DESC")
@@ -568,8 +801,18 @@ class Database:
 
     async def set_binding_active(self, source_group_id: int, topic_id: int, active: bool) -> None:
         await self._execute(
-            "UPDATE topic_bindings SET active=?, updated_at=? WHERE source_group_id=? AND topic_id=?",
-            (1 if active else 0, self._now(), source_group_id, topic_id),
+            """
+            UPDATE topic_bindings
+            SET active=?, binding_revision=?, updated_at=?
+            WHERE source_group_id=? AND topic_id=?
+            """,
+            (
+                1 if active else 0,
+                uuid.uuid4().hex,
+                self._now(),
+                source_group_id,
+                topic_id,
+            ),
         )
 
     async def unbind_topic(self, source_group_id: int, topic_id: int) -> dict[str, Any] | None:
@@ -615,12 +858,6 @@ class Database:
                     "channel_chat_id": channel_chat_id,
                     "released": released,
                 }
-
-    async def detach_channel_bindings(self, channel_chat_id: int) -> None:
-        await self._execute(
-            "UPDATE topic_bindings SET active=0, updated_at=? WHERE channel_chat_id=?",
-            (self._now(), channel_chat_id),
-        )
 
     async def upsert_channel(
         self,
@@ -728,6 +965,13 @@ class Database:
             tuple(params),
         )
 
+    async def set_channel_username(self, chat_id: int, username: str | None) -> None:
+        normalized = (username or "").strip().lstrip("@") or None
+        await self._execute(
+            "UPDATE channels SET username=?, updated_at=? WHERE chat_id=?",
+            (normalized, self._now(), chat_id),
+        )
+
     async def add_banned_channel(
         self,
         source_group_id: int,
@@ -736,6 +980,12 @@ class Database:
         reason: str,
     ) -> None:
         now = self._now()
+        await self.mark_binding_failed(
+            source_group_id=source_group_id,
+            topic_id=topic_id,
+            channel_chat_id=channel_chat_id,
+            failed_at=now,
+        )
         existing = await self._fetch_all(
             """
             SELECT id
@@ -750,10 +1000,10 @@ class Database:
             await self._execute(
                 """
                 UPDATE banned_channels
-                SET reason=?, detected_at=?
+                SET reason=?
                 WHERE id=?
                 """,
-                (reason, now, keep_id),
+                (reason, keep_id),
             )
             for row in existing[1:]:
                 await self._execute(
@@ -893,11 +1143,45 @@ class Database:
         range_mode: str = "auto",
         range_start: int = 0,
         range_end: int | None = None,
-    ) -> tuple[int, bool]:
+        require_active_binding: bool = False,
+        expected_binding_revision: str | None = None,
+    ) -> tuple[int | None, bool]:
         now = self._now()
+        revision = uuid.uuid4().hex
         async with self._write_lock:
             async with aiosqlite.connect(self.db_path) as conn:
                 conn.row_factory = aiosqlite.Row
+                if require_active_binding:
+                    binding_cur = await conn.execute(
+                        """
+                        SELECT channel_chat_id, active, binding_revision
+                        FROM topic_bindings
+                        WHERE source_group_id=? AND topic_id=?
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    binding_row = await binding_cur.fetchone()
+                    await binding_cur.close()
+                    revision_matches = (
+                        expected_binding_revision is None
+                        or str(
+                            (dict(binding_row) if binding_row else {}).get(
+                                "binding_revision"
+                            )
+                            or ""
+                        )
+                        == str(expected_binding_revision)
+                    )
+                    if (
+                        not binding_row
+                        or int(binding_row["active"] or 0) != 1
+                        or int(binding_row["channel_chat_id"] or 0)
+                        != int(old_channel_chat_id)
+                        or not revision_matches
+                    ):
+                        await conn.commit()
+                        return None, False
                 existing_cur = await conn.execute(
                     """
                     SELECT id FROM recovery_queue
@@ -911,6 +1195,25 @@ class Database:
                 existing = await existing_cur.fetchone()
                 await existing_cur.close()
                 if existing:
+                    await conn.execute(
+                        """
+                        UPDATE topic_bindings
+                        SET failed_at=?, binding_revision=?
+                        WHERE source_group_id=?
+                          AND topic_id=?
+                          AND channel_chat_id=?
+                          AND active=1
+                          AND failed_at IS NULL
+                        """,
+                        (
+                            now,
+                            revision,
+                            source_group_id,
+                            topic_id,
+                            old_channel_chat_id,
+                        ),
+                    )
+                    await conn.commit()
                     return int(existing["id"]), False
 
                 try:
@@ -937,6 +1240,24 @@ class Database:
                     )
                     queue_id = int(cur.lastrowid)
                     await cur.close()
+                    await conn.execute(
+                        """
+                        UPDATE topic_bindings
+                        SET failed_at=?, binding_revision=?
+                        WHERE source_group_id=?
+                          AND topic_id=?
+                          AND channel_chat_id=?
+                          AND active=1
+                          AND failed_at IS NULL
+                        """,
+                        (
+                            now,
+                            revision,
+                            source_group_id,
+                            topic_id,
+                            old_channel_chat_id,
+                        ),
+                    )
                     await conn.commit()
                     return queue_id, True
                 except aiosqlite.IntegrityError:
@@ -954,8 +1275,51 @@ class Database:
                     existing = await existing_cur.fetchone()
                     await existing_cur.close()
                     if existing:
+                        await conn.execute(
+                            """
+                            UPDATE topic_bindings
+                            SET failed_at=?, binding_revision=?
+                            WHERE source_group_id=?
+                              AND topic_id=?
+                              AND channel_chat_id=?
+                              AND active=1
+                              AND failed_at IS NULL
+                            """,
+                            (
+                                now,
+                                revision,
+                                source_group_id,
+                                topic_id,
+                                old_channel_chat_id,
+                            ),
+                        )
+                        await conn.commit()
                         return int(existing["id"]), False
                     raise
+
+    async def enqueue_recovery_if_binding_active(
+        self,
+        source_group_id: int,
+        topic_id: int,
+        old_channel_chat_id: int,
+        reason: str,
+        *,
+        expected_binding_revision: str | None = None,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
+    ) -> tuple[int | None, bool]:
+        return await self.enqueue_recovery_with_status(
+            source_group_id=source_group_id,
+            topic_id=topic_id,
+            old_channel_chat_id=old_channel_chat_id,
+            reason=reason,
+            range_mode=range_mode,
+            range_start=range_start,
+            range_end=range_end,
+            require_active_binding=True,
+            expected_binding_revision=expected_binding_revision,
+        )
 
     async def enqueue_recovery(
         self,
@@ -1044,6 +1408,130 @@ class Database:
                     await existing_cur.close()
                     if existing:
                         return int(existing["id"])
+                    raise
+
+    async def enqueue_manual_recovery_checked(
+        self,
+        source_group_id: int,
+        topic_id: int,
+        channel_chat_id: int,
+        reason: str = "手动触发恢复任务",
+        *,
+        expected_binding_revision: str | None = None,
+        range_mode: str = "auto",
+        range_start: int = 0,
+        range_end: int | None = None,
+    ) -> dict[str, Any]:
+        """手动恢复入队：核对当前绑定与活跃任务，冲突时不复用旧任务。"""
+        now = self._now()
+        async with self._write_lock:
+            async with aiosqlite.connect(self.db_path) as conn:
+                conn.row_factory = aiosqlite.Row
+                await conn.execute("BEGIN IMMEDIATE")
+                try:
+                    binding_cur = await conn.execute(
+                        """
+                        SELECT channel_chat_id, active, binding_revision
+                        FROM topic_bindings
+                        WHERE source_group_id=? AND topic_id=?
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    binding_row = await binding_cur.fetchone()
+                    await binding_cur.close()
+                    if (
+                        not binding_row
+                        or int(binding_row["active"] or 0) != 1
+                        or int(binding_row["channel_chat_id"] or 0)
+                        != int(channel_chat_id)
+                        or (
+                            expected_binding_revision is not None
+                            and str(binding_row["binding_revision"] or "")
+                            != str(expected_binding_revision)
+                        )
+                    ):
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "binding_changed",
+                            "queue_id": None,
+                        }
+
+                    existing_cur = await conn.execute(
+                        """
+                        SELECT id FROM recovery_queue
+                        WHERE source_group_id=? AND topic_id=?
+                          AND status IN ('pending','running','stopping','waiting_standby')
+                        ORDER BY id DESC
+                        LIMIT 1
+                        """,
+                        (source_group_id, topic_id),
+                    )
+                    existing = await existing_cur.fetchone()
+                    await existing_cur.close()
+                    if existing:
+                        await conn.rollback()
+                        return {
+                            "created": False,
+                            "conflict": "active_task",
+                            "queue_id": int(existing["id"]),
+                        }
+
+                    try:
+                        insert_cur = await conn.execute(
+                            """
+                            INSERT INTO recovery_queue(
+                                source_group_id, topic_id, old_channel_chat_id, new_channel_chat_id, reason,
+                                status, retry_count, last_cloned_message_id,
+                                range_mode, range_start, range_end, created_at, updated_at
+                            )
+                            VALUES (?, ?, ?, ?, ?, 'pending', 0, 0, ?, ?, ?, ?, ?)
+                            """,
+                            (
+                                source_group_id,
+                                topic_id,
+                                channel_chat_id,
+                                channel_chat_id,
+                                reason,
+                                range_mode,
+                                range_start,
+                                range_end,
+                                now,
+                                now,
+                            ),
+                        )
+                        queue_id = int(insert_cur.lastrowid)
+                        await insert_cur.close()
+                        await conn.commit()
+                        return {
+                            "created": True,
+                            "conflict": "",
+                            "queue_id": queue_id,
+                        }
+                    except aiosqlite.IntegrityError:
+                        existing_cur = await conn.execute(
+                            """
+                            SELECT id FROM recovery_queue
+                            WHERE source_group_id=? AND topic_id=?
+                              AND status IN ('pending','running','stopping','waiting_standby')
+                            ORDER BY id DESC
+                            LIMIT 1
+                            """,
+                            (source_group_id, topic_id),
+                        )
+                        existing = await existing_cur.fetchone()
+                        await existing_cur.close()
+                        await conn.rollback()
+                        if existing:
+                            return {
+                                "created": False,
+                                "conflict": "active_task",
+                                "queue_id": int(existing["id"]),
+                            }
+                        raise
+                except Exception:
+                    await conn.rollback()
                     raise
 
     async def enqueue_backfill_recovery(
@@ -1264,6 +1752,16 @@ class Database:
         )
 
     async def requeue_recovery_task(self, queue_id: int, restart: bool = False) -> dict[str, Any] | None:
+        # 面板和 Bot 共用该入口。先取话题锁，再和手动换绑按相同顺序取写锁。
+        owner = await self._fetch_one(
+            "SELECT source_group_id, topic_id FROM recovery_queue WHERE id=?", (queue_id,)
+        )
+        if not owner:
+            return None
+        async with self.topic_lock(owner["source_group_id"], owner["topic_id"]):
+            return await self._requeue_locked(queue_id, restart)
+
+    async def _requeue_locked(self, queue_id: int, restart: bool) -> dict[str, Any] | None:
         async with self._write_lock:
             async with aiosqlite.connect(self.db_path) as conn:
                 conn.row_factory = aiosqlite.Row
@@ -1574,14 +2072,41 @@ class Database:
                 await conn.commit()
                 return dict(data_row) if data_row else None
 
-    async def mark_recovery_assigned_channel(self, queue_id: int, new_channel_chat_id: int) -> None:
+    async def mark_recovery_assigned_channel(
+        self,
+        queue_id: int,
+        new_channel_chat_id: int,
+        *,
+        username_required: bool = False,
+    ) -> None:
         await self._execute(
             """
             UPDATE recovery_queue
-            SET new_channel_chat_id=?, updated_at=?
+            SET new_channel_chat_id=?,
+                username_required=CASE WHEN ? THEN 1 ELSE username_required END,
+                updated_at=?
             WHERE id=?
             """,
-            (new_channel_chat_id, self._now(), queue_id),
+            (new_channel_chat_id, 1 if username_required else 0, self._now(), queue_id),
+        )
+
+    async def mark_recovery_username_result(
+        self,
+        queue_id: int,
+        username_result: dict[str, Any] | None,
+    ) -> None:
+        payload = (
+            json.dumps(username_result, ensure_ascii=False, default=str)
+            if username_result is not None
+            else None
+        )
+        await self._execute(
+            """
+            UPDATE recovery_queue
+            SET username_result=?, updated_at=?
+            WHERE id=?
+            """,
+            (payload, self._now(), queue_id),
         )
 
     async def update_recovery_progress(self, queue_id: int, last_cloned_message_id: int) -> None:

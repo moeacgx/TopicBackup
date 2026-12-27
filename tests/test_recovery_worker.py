@@ -36,6 +36,9 @@ class DummyDB:
     async def get_channel(self, channel_chat_id: int):
         return {"title": f"频道{channel_chat_id}"}
 
+    async def get_binding(self, source_group_id: int, topic_id: int):
+        return {"channel_chat_id": -100400, "active": 1}
+
     async def is_recovery_stop_requested(self, _queue_id: int):
         return False
 

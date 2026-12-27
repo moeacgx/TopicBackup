@@ -14,11 +14,17 @@ class PhoneLoginRequest(BaseModel):
     phone: str
     code: str = ""
     password: str | None = None
+    flow_id: str | None = None
 
 
 class PasswordOnlyLoginRequest(BaseModel):
     password: str
     session_id: str | None = None
+    flow_id: str | None = None
+
+
+class LoginCancelRequest(BaseModel):
+    flow_id: str | None = None
 
 
 @router.get("/status")
@@ -27,11 +33,22 @@ async def auth_status(request: Request):
     return await state.telegram.get_auth_status()
 
 
+@router.post("/login/cancel")
+async def cancel_login(payload: LoginCancelRequest, request: Request):
+    state = get_state(request)
+    if not payload.flow_id:
+        return {"ok": True, "cancelled": False}
+    cancelled = await state.telegram.cancel_login_flow("panel", payload.flow_id)
+    return {"ok": True, "cancelled": bool(cancelled)}
+
+
 @router.post("/phone/send")
 async def send_phone_code(payload: PhoneCodeRequest, request: Request):
     state = get_state(request)
     try:
         return await state.telegram.send_phone_code(payload.phone)
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="连接 Telegram 超时，请先检查是否收到验证码，再重试") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -40,7 +57,9 @@ async def send_phone_code(payload: PhoneCodeRequest, request: Request):
 async def phone_login(payload: PhoneLoginRequest, request: Request):
     state = get_state(request)
     try:
-        return await state.telegram.sign_in_with_code(payload.phone, payload.code, payload.password)
+        return await state.telegram.sign_in_with_code(
+            payload.phone, payload.code, payload.password, flow_id=payload.flow_id
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -49,7 +68,9 @@ async def phone_login(payload: PhoneLoginRequest, request: Request):
 async def password_login(payload: PasswordOnlyLoginRequest, request: Request):
     state = get_state(request)
     try:
-        return await state.telegram.sign_in_with_password_only(payload.password, payload.session_id)
+        return await state.telegram.sign_in_with_password_only(
+            payload.password, payload.session_id, flow_id=payload.flow_id
+        )
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -59,6 +80,8 @@ async def create_qr(request: Request):
     state = get_state(request)
     try:
         return await state.telegram.create_qr_login()
+    except TimeoutError as exc:
+        raise HTTPException(status_code=504, detail="连接 Telegram 超时，请重新生成二维码") from exc
     except Exception as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 

@@ -56,6 +56,7 @@ class LoginFlowState:
     qr_task: asyncio.Task | None = None
     timeout_task: asyncio.Task | None = None
     login_owner: str = ""
+    login_flow_id: str = ""
 
 
 class BotAdminService:
@@ -250,6 +251,7 @@ class BotAdminService:
 
     async def _reset_login_state(self, user_id: int) -> None:
         state = self._states.pop(user_id, None)
+        login_flow_id = state.login_flow_id if state is not None else ""
         current = asyncio.current_task()
         if state is not None:
             for task in (state.qr_task, state.timeout_task):
@@ -261,7 +263,13 @@ class BotAdminService:
                 except Exception as exc:
                     logger.warning("取消二维码登录会话失败(session=%s): %s", state.qr_session_id, exc)
         try:
-            await self.telegram.release_login_flow(self._login_owner(user_id))
+            if login_flow_id:
+                await self.telegram.release_login_flow(
+                    self._login_owner(user_id),
+                    login_flow_id,
+                )
+            else:
+                await self.telegram.release_login_flow(self._login_owner(user_id))
         except Exception as exc:
             logger.warning("释放登录流程所有权失败(user_id=%s): %s", user_id, exc)
 
@@ -626,12 +634,16 @@ class BotAdminService:
             self._expired_sensitive_inputs.pop(user_id, None)
             await self._reset_login_state(user_id)
             owner = self._login_owner(user_id)
+            login_flow_id = ""
             try:
-                await self.telegram.claim_login_flow(owner)
-                if await self.telegram.is_user_authorized():
-                    raise RuntimeError("当前已登录 Telegram 用户账号，请先退出登录后再切换账号")
+                login_flow_id = await self.telegram.claim_login_flow(
+                    owner,
+                    new_flow=True,
+                )
+                await self.telegram.ensure_not_authorized_for_login()
             except Exception as exc:
-                await self.telegram.release_login_flow(owner)
+                if login_flow_id:
+                    await self.telegram.release_login_flow(owner, login_flow_id)
                 await self._edit_or_send(
                     chat_id,
                     message_id,
@@ -644,6 +656,7 @@ class BotAdminService:
                 chat_id=chat_id,
                 expires_at=time.monotonic() + self._login_timeout_seconds,
                 login_owner=owner,
+                login_flow_id=login_flow_id,
             )
             self._states[user_id] = state
             self._schedule_login_timeout(user_id, state)
@@ -813,9 +826,20 @@ class BotAdminService:
             )
             return
         try:
-            await self.telegram.send_phone_code(phone, login_owner=self._login_owner(user_id))
+            result = await self.telegram.send_phone_code(
+                phone,
+                login_owner=self._login_owner(user_id),
+                flow_id=state.login_flow_id or None,
+            )
+            if isinstance(result, dict) and result.get("flow_id"):
+                state.login_flow_id = str(result["flow_id"])
         except Exception as exc:
-            if "已有其他登录流程" in str(exc) or "当前已登录" in str(exc):
+            if (
+                "已有其他登录流程" in str(exc)
+                or "当前已登录" in str(exc)
+                or "登录流程已失效" in str(exc)
+                or "登录流程已更换" in str(exc)
+            ):
                 await self._reset_login_state(user_id)
                 await self._send_text(
                     chat_id,
@@ -823,9 +847,12 @@ class BotAdminService:
                     messages.login_menu_keyboard(),
                 )
                 return
+            # 发送失败已释放流程，下次输入号码时重新申请。
+            state.login_flow_id = ""
+            reason = str(exc) or "连接 Telegram 超时"
             await self._send_text(
                 chat_id,
-                messages.login_failed_text(f"发送验证码失败：{exc}"),
+                messages.login_failed_text(f"发送验证码失败：{reason}，请重新输入手机号"),
                 messages.login_cancel_keyboard(),
             )
             return
@@ -858,6 +885,7 @@ class BotAdminService:
                 state.phone,
                 code,
                 login_owner=self._login_owner(user_id),
+                flow_id=state.login_flow_id or None,
             )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
@@ -920,6 +948,7 @@ class BotAdminService:
                 state.code,
                 password,
                 login_owner=self._login_owner(user_id),
+                flow_id=state.login_flow_id or None,
             )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}
@@ -1040,6 +1069,8 @@ class BotAdminService:
         refreshed: bool,
     ) -> None:
         result = await self.telegram.create_qr_login(login_owner=state.login_owner)
+        if isinstance(result, dict) and result.get("flow_id"):
+            state.login_flow_id = str(result["flow_id"])
         session_id = str(result.get("session_id") or "").strip()
         qr_base64 = str(result.get("qr_image_base64") or "").strip()
         if not session_id or not qr_base64:
@@ -1219,6 +1250,7 @@ class BotAdminService:
                 password,
                 state.qr_session_id,
                 login_owner=self._login_owner(user_id),
+                flow_id=state.login_flow_id or None,
             )
         except Exception as exc:
             result = {"ok": False, "error": str(exc)}

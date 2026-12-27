@@ -1,6 +1,7 @@
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
+from urllib.parse import quote
 
 from app.deps import get_state, require_panel_auth
 
@@ -60,10 +61,11 @@ async def upload_topic_avatar(
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
 
+    avatar_version = quote(str(updated_topic.get("avatar_updated_at") or ""), safe="")
     return {
         "ok": True,
         "topic": updated_topic,
-        "avatar_url": f"/api/topics/{source_group_id}/{topic_id}/avatar",
+        "avatar_url": f"/api/topics/{source_group_id}/{topic_id}/avatar?v={avatar_version}",
         "applied_now": False,
     }
 

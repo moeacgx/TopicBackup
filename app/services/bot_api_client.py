@@ -128,6 +128,7 @@ class BotApiClient:
         *,
         reply_markup: dict[str, Any] | None = None,
         parse_mode: str = "HTML",
+        message_thread_id: int | None = None,
     ) -> Any:
         payload: dict[str, Any] = {
             "chat_id": int(chat_id),
@@ -135,18 +136,46 @@ class BotApiClient:
             "parse_mode": parse_mode,
             "disable_web_page_preview": True,
         }
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
         if reply_markup:
             payload["reply_markup"] = reply_markup
         return await self.call("sendMessage", payload)
 
     @staticmethod
     def _should_fallback_from_rich_message(exc: Exception) -> bool:
+        text = str(exc).lower()
+        # 目标会话、话题或权限错误属于业务失败，绝不能再降级重发到默认会话。
+        no_fallback_markers = (
+            "chat not found",
+            "message thread",
+            "message_thread",
+            "thread not found",
+            "thread id",
+            "thread_invalid",
+            "topic not found",
+            "topic invalid",
+            "topic deleted",
+            "topic closed",
+            "topic_closed",
+            "topic_deleted",
+            "topic_id_invalid",
+            "message_thread_id_invalid",
+            "chat_write_forbidden",
+            "chat write forbidden",
+            "chat_admin_required",
+            "not enough rights",
+            "have no rights",
+            "forbidden",
+            "bot was blocked",
+            "bot was kicked",
+            "user is deactivated",
+        )
+        if any(marker in text for marker in no_fallback_markers):
+            return False
         if isinstance(exc, BotApiError):
             if exc.http_status == 404 or exc.telegram_error_code == 404:
                 return True
-        text = str(exc).lower()
-        if "chat not found" in text:
-            return False
         if text.strip() == "not found":
             return True
         markers = (
@@ -168,12 +197,15 @@ class BotApiClient:
         *,
         fallback_html: str | None = None,
         reply_markup: dict[str, Any] | None = None,
+        message_thread_id: int | None = None,
     ) -> Any:
         """发送富文本消息；接口不可用时降级为 sendMessage(parse_mode=HTML)。"""
         payload: dict[str, Any] = {
             "chat_id": int(chat_id),
             "rich_message": {"html": str(rich_html)},
         }
+        if message_thread_id is not None:
+            payload["message_thread_id"] = int(message_thread_id)
         if reply_markup:
             payload["reply_markup"] = reply_markup
         try:
@@ -187,6 +219,7 @@ class BotApiClient:
                 fallback_html if fallback_html is not None else rich_html,
                 reply_markup=reply_markup,
                 parse_mode="HTML",
+                message_thread_id=message_thread_id,
             )
 
     async def edit_message_text(

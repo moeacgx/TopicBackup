@@ -1,25 +1,34 @@
 """Bot 通知与频道探测文案统一管理。
 
 通知类消息统一构造为 BotNotification：
-- rich_html 用于 Telegram Bot API 的 sendRichMessage（富文本消息）；
-- fallback_html 用于接口不支持 sendRichMessage 时降级 sendMessage(parse_mode=HTML)。
+- rich_html 用于 Telegram Bot API 的 sendRichMessage（Telegram 原生富文本文章），
+  直接展示标题、短摘要与频道/话题链接，详细信息放在默认折叠的 <details><summary> 中；
+- fallback_html 用于接口不支持 sendRichMessage 时降级 sendMessage(parse_mode=HTML)，
+  详细信息使用 <blockquote expandable> 可展开引用。
 
-主要信息直接显示，ID、克隆统计、错误详情等次要信息放入可折叠引用块。
-所有动态字段统一转义，所有频道/话题链接由 telegram_links 公共工具生成。
+所有动态字段统一转义，频道、话题与版本链接统一生成并校验，缺失时退回纯文本。
 """
 
+import re
 from dataclasses import dataclass
 from html import escape
 
 from app.services.telegram_links import (
-    build_channel_link,
+    build_channel_url,
     build_link_html,
-    build_topic_link,
+    build_topic_url,
+    normalize_username,
 )
 
 
 APP_NAME = "TopicBackup"
 MAX_ERROR_LENGTH = 500
+MAX_TITLE_LENGTH = 120
+MAX_SUMMARY_LENGTH = 240
+MAX_LINK_LABEL_LENGTH = 80
+MAX_MESSAGE_HTML_LENGTH = 4096
+_USERNAME_RE = re.compile(r"^[A-Za-z0-9_]{3,32}$")
+_REPOSITORY_RE = re.compile(r"^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$")
 
 
 @dataclass(frozen=True)
@@ -79,41 +88,46 @@ def format_message(title: str, fields: list[tuple[str, str]], footer: str = "") 
     return _message_block(title, fields, footer)
 
 
-def render_notification(
-    title: str,
-    main_fields: list[tuple[str, str]],
-    detail_fields: list[tuple[str, str]] | None = None,
-    footer: str = "",
-) -> BotNotification:
-    """生成富文本通知及 sendMessage HTML 降级内容。"""
-    details = detail_fields or []
+def _valid_channel_id(value: object) -> int | None:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number != 0 else None
 
-    rich_parts = [f"<h3>{_text(title)}</h3>"]
-    for label, value in main_fields:
-        rich_parts.append(f"<p><b>{_text(label)}：</b>{value}</p>")
-    if details:
-        detail_lines = ["<b>详细信息</b>"]
-        for label, value in details:
-            detail_lines.append(f"<br><b>{_text(label)}：</b>{value}")
-        rich_parts.append(f"<blockquote expandable>{''.join(detail_lines)}</blockquote>")
-    if footer:
-        rich_parts.append(f"<p>{_text(footer)}</p>")
-    rich_html = "\n".join(rich_parts)
 
-    fallback_lines = [f"<b>{_text(title)}</b>", ""]
-    for label, value in main_fields:
-        fallback_lines.append(f"<b>{_text(label)}：</b>{value}")
-    if details:
-        fallback_lines.extend(["", "<blockquote expandable>"])
-        fallback_lines.append("<b>详细信息</b>")
-        for label, value in details:
-            fallback_lines.append(f"<b>{_text(label)}：</b>{value}")
-        fallback_lines.append("</blockquote>")
-    if footer:
-        fallback_lines.extend(["", _text(footer)])
-    fallback_html = "\n".join(fallback_lines)
+def _valid_topic_id(value: object) -> int | None:
+    if value in (None, "") or isinstance(value, bool):
+        return None
+    try:
+        number = int(value)
+    except (TypeError, ValueError):
+        return None
+    return number if number > 0 else None
 
-    return BotNotification(rich_html=rich_html, fallback_html=fallback_html)
+
+def _valid_username(value: object) -> str:
+    username = normalize_username(value)
+    return username if _USERNAME_RE.fullmatch(username) else ""
+
+
+def _has_channel_id(value: object) -> bool:
+    return _valid_channel_id(value) is not None
+
+
+def _channel_link(
+    label: str,
+    chat_id: object,
+    title: object,
+    username: object = None,
+) -> str:
+    channel_id = _valid_channel_id(chat_id)
+    public_username = _valid_username(username)
+    if public_username or channel_id is not None:
+        return build_link_html(build_channel_url(channel_id, public_username), label)
+    return _text(f"{label}：{_truncate(title, MAX_LINK_LABEL_LENGTH)}") if title else ""
 
 
 def _topic_link(
@@ -123,18 +137,238 @@ def _topic_link(
     topic_id: object,
     topic_title: object,
 ) -> str:
-    if source_chat_id in (None, "") and not str(source_username or "").strip():
-        return _text(topic_title)
-    return build_topic_link(source_chat_id, topic_id, topic_title, source_username)
+    chat_id = _valid_channel_id(source_chat_id)
+    public_username = _valid_username(source_username)
+    topic = _valid_topic_id(topic_id)
+    if topic is not None and (public_username or chat_id is not None):
+        url = build_topic_url(chat_id, topic, public_username or None)
+        return build_link_html(url, "源话题")
+    if topic_title:
+        return _text(f"源话题：{_truncate(topic_title, MAX_LINK_LABEL_LENGTH)}")
+    return f"源话题 #{topic}" if topic else ""
 
 
-def _has_channel_id(value: object) -> bool:
-    if value in (None, ""):
-        return False
+def _safe_http_url(value: object) -> str:
+    url = str(value or "").strip()
+    if not url or any(ch.isspace() for ch in url):
+        return ""
+    low = url.lower()
+    if not (low.startswith("https://") or low.startswith("http://")):
+        return ""
+    return url
+
+
+def _version_link(release_url: object, repository: object) -> str:
+    url = _safe_http_url(release_url)
+    if not url:
+        repo = str(repository or "").strip()
+        if _REPOSITORY_RE.fullmatch(repo):
+            url = f"https://github.com/{repo}/releases"
+    if url:
+        return build_link_html(url, "版本说明")
+    return _text("版本说明")
+
+
+def _with_subject(base: str, subject: object) -> str:
+    text = _normalize(subject, "").strip()
+    if not text:
+        return base
+    return f"{base} · {text}"
+
+
+def _render_details_rich(details: list[tuple[str, str]]) -> str:
+    lines = [
+        f"<p><b>{_text(label)}：</b>{value}</p>" for label, value in details
+    ]
+    return (
+        "<details>\n"
+        "<summary><b>展开详情</b></summary>\n"
+        + "\n".join(lines)
+        + "\n</details>"
+    )
+
+
+def _render_details_fallback(details: list[tuple[str, str]]) -> str:
+    lines = ["<blockquote expandable>", "<b>详细信息</b>"]
+    for label, value in details:
+        lines.append(f"<b>{_text(label)}：</b>{value}")
+    lines.append("</blockquote>")
+    return "\n".join(lines)
+
+
+def render_notification(
+    title: str,
+    *,
+    summary: str,
+    links: list[str],
+    details: list[tuple[str, str]] | None = None,
+) -> BotNotification:
+    """生成富文本通知文章及 sendMessage HTML 降级内容。"""
+    title_html = _text(_truncate(title, MAX_TITLE_LENGTH))
+    summary_text = str(summary or "").strip()
+    summary_html = (
+        _text(_truncate(summary, MAX_SUMMARY_LENGTH)) if summary_text else ""
+    )
+    link_html = " · ".join(part for part in links if part)
+    detail_rows = list(details or [])
+
+    def build(rows: list[tuple[str, str]]) -> tuple[str, str]:
+        rich_parts = [f"<h3>{title_html}</h3>"]
+        if summary_html:
+            rich_parts.append(f"<p>{summary_html}</p>")
+        if link_html:
+            rich_parts.append(f"<p>{link_html}</p>")
+        if rows:
+            rich_parts.append(_render_details_rich(rows))
+
+        fallback_lines = [f"<b>{title_html}</b>"]
+        if summary_html:
+            fallback_lines.extend(["", summary_html])
+        if link_html:
+            fallback_lines.extend(["", link_html])
+        if rows:
+            fallback_lines.extend(["", _render_details_fallback(rows)])
+        return "\n".join(rich_parts), "\n".join(fallback_lines)
+
+    rich_html, fallback_html = build(detail_rows)
+    while detail_rows and max(len(rich_html), len(fallback_html)) > MAX_MESSAGE_HTML_LENGTH:
+        detail_rows.pop()
+        rich_html, fallback_html = build(detail_rows)
+    if max(len(rich_html), len(fallback_html)) > MAX_MESSAGE_HTML_LENGTH:
+        detail_rows = []
+        link_html = ""
+        summary_html = _text(_truncate(summary, 120)) if summary_text else ""
+        rich_html, fallback_html = build(detail_rows)
+
+    return BotNotification(rich_html=rich_html, fallback_html=fallback_html)
+
+
+def _username_result_fields(username_result: dict | None) -> list[tuple[str, str]]:
+    result = username_result if isinstance(username_result, dict) else {}
+    if not result.get("attempted"):
+        return []
+    if result.get("ok"):
+        username = str(result.get("username") or "").strip().lstrip("@")
+        if not username:
+            return []
+        local_failed = result.get("local_saved") is False
+        if result.get("changed"):
+            fields = [
+                (
+                    "频道用户名",
+                    f"已更新为 {_code('@' + username)}（共尝试 {_code(result.get('attempts') or 1)} 次）",
+                )
+            ]
+        else:
+            fields = [("频道用户名", f"保持 {_code('@' + username)}（无需修改）")]
+        if local_failed:
+            storage_error = _truncate(
+                result.get("storage_error") or result.get("message") or "未知错误"
+            )
+            fields.append(
+                (
+                    "本地记录",
+                    f"同步失败：{_text(storage_error)}（Telegram 已确认，后续只需补写数据库，不会再次请求改名）",
+                )
+            )
+        return fields
+    reason = _truncate(result.get("message") or "未知原因")
+    return [
+        (
+            "频道用户名",
+            f"未修改：{_text(reason)}（已保留原链接，备份与恢复不受影响）",
+        )
+    ]
+
+
+def channel_username_notice(
+    *,
+    source_title: object,
+    source_group_id: object,
+    source_chat_id: object = None,
+    source_username: object = None,
+    topic_title: object,
+    topic_id: object,
+    channel_title: object,
+    channel_chat_id: object,
+    channel_username: object = None,
+    username_result: dict | None = None,
+) -> BotNotification:
+    result = username_result if isinstance(username_result, dict) else {}
+    ok = bool(result.get("ok"))
+    changed = bool(result.get("changed"))
+    local_failed = ok and result.get("local_saved") is False
+    raw_attempts = result.get("attempts")
     try:
-        return int(value) != 0
+        attempts = int(raw_attempts or 0)
     except (TypeError, ValueError):
-        return bool(str(value).strip())
+        attempts = 0
+    new_username = str(result.get("username") or channel_username or "").strip().lstrip("@")
+    previous_username = str(result.get("previous_username") or "").strip().lstrip("@")
+    candidate = str(result.get("candidate") or "").strip().lstrip("@")
+
+    base_title = "频道用户名已更新" if ok and changed else "频道用户名未变更"
+    if ok and changed and new_username:
+        summary = (
+            f"Telegram 已确认新地址 @{new_username}，本地频道记录同步失败。"
+            if local_failed
+            else f"新地址已启用：@{new_username}。"
+        )
+    elif local_failed:
+        summary = "频道用户名已确认，本地记录同步失败。"
+    elif ok:
+        summary = "当前频道用户名无需修改。"
+    else:
+        summary = "自动设置用户名未成功，已保留原频道链接。"
+
+    links = [
+        _channel_link(
+            "当前频道",
+            channel_chat_id,
+            channel_title,
+            new_username or channel_username,
+        ),
+        _topic_link(
+            source_chat_id=source_chat_id,
+            source_username=source_username,
+            topic_id=topic_id,
+            topic_title=topic_title,
+        ),
+    ]
+    details: list[tuple[str, str]] = [("任务组", _text(source_title))]
+    if previous_username:
+        details.append(("原用户名", _code("@" + previous_username)))
+    if ok and new_username:
+        details.append(("新用户名", _code("@" + new_username)))
+    elif not ok and candidate:
+        details.append(("候选用户名", _code("@" + candidate)))
+    if not ok and result.get("message"):
+        details.append(("失败原因", _text(_truncate(result.get("message")))))
+    if local_failed:
+        storage_error = _truncate(
+            result.get("storage_error") or result.get("message") or "未知错误"
+        )
+        details.append(("本地保存", f"失败：{_text(storage_error)}"))
+        details.append(
+            (
+                "后续处理",
+                "后续只补写本地数据库，无需再次改名。",
+            )
+        )
+    details.extend(
+        [
+            ("尝试次数", _code(attempts)),
+            ("任务组编号", _code(source_group_id)),
+            ("话题编号", _code(topic_id)),
+            ("频道编号", _code(channel_chat_id)),
+        ]
+    )
+    return render_notification(
+        _with_subject(base_title, topic_title),
+        summary=summary,
+        links=links,
+        details=details,
+    )
 
 
 def channel_invalid_notice(
@@ -150,34 +384,34 @@ def channel_invalid_notice(
     channel_chat_id: object,
     channel_username: object = None,
     queue_id: object,
+    reason: object = "",
 ) -> BotNotification:
-    return render_notification(
-        "⚠️ 频道失效，已加入恢复队列",
-        [
-            ("任务组", _text(source_title)),
-            (
-                "话题",
-                _topic_link(
-                    source_chat_id=source_chat_id,
-                    source_username=source_username,
-                    topic_id=topic_id,
-                    topic_title=topic_title,
-                ),
-            ),
-            (
-                "旧频道",
-                build_channel_link(channel_chat_id, channel_title, channel_username),
-            ),
-            ("状态", f"已加入恢复队列 #{_code(queue_id)}"),
-        ],
+    links = [
+        _channel_link("旧频道", channel_chat_id, channel_title, channel_username),
+        _topic_link(
+            source_chat_id=source_chat_id,
+            source_username=source_username,
+            topic_id=topic_id,
+            topic_title=topic_title,
+        ),
+    ]
+    details: list[tuple[str, str]] = [("任务组", _text(source_title))]
+    if str(reason or "").strip():
+        details.append(("失效原因", _text(_truncate(reason))))
+    details.extend(
         [
             ("发现方式", _text(trigger)),
+            ("任务编号", f"#{_code(queue_id)}"),
             ("任务组编号", _code(source_group_id)),
             ("话题编号", _code(topic_id)),
             ("旧频道编号", _code(channel_chat_id)),
-            ("恢复任务编号", f"#{_code(queue_id)}"),
-        ],
-        "系统会自动分配备用频道并恢复历史消息，可在管理台查看进度。",
+        ]
+    )
+    return render_notification(
+        _with_subject("⚠️ 频道失效，已加入恢复队列", topic_title),
+        summary="等待分配备用频道。",
+        links=links,
+        details=details,
     )
 
 
@@ -201,6 +435,7 @@ def recovery_completed_notice(
     last_message_id: object,
     range_text: object = "",
     checkpoint_continued: bool = True,
+    username_result: dict | None = None,
 ) -> BotNotification:
     total = int(clone_stats.get("total") or 0)
     cloned = int(clone_stats.get("cloned") or 0)
@@ -209,15 +444,14 @@ def recovery_completed_notice(
     if checkpoint_continued:
         clone_summary += f" / 断点续传自 #{resumed_from}"
     details: list[tuple[str, str]] = [
+        ("任务组", _text(source_title)),
         ("任务编号", f"#{_code(queue_id)}"),
-        (
-            "克隆统计",
-            _text(clone_summary),
-        ),
+        ("克隆统计", _text(clone_summary)),
         ("最新断点", f"消息 #{_code(last_message_id)}"),
     ]
     if str(range_text or "").strip():
         details.append(("消息范围", _text(range_text)))
+    details.extend(_username_result_fields(username_result))
     details.extend(
         [
             ("任务组编号", _code(source_group_id)),
@@ -226,31 +460,21 @@ def recovery_completed_notice(
             ("新频道编号", _code(new_channel_id)),
         ]
     )
+    links = [
+        _channel_link("新频道", new_channel_id, new_channel_title, new_channel_username),
+        _channel_link("旧频道", old_channel_id, old_channel_title, old_channel_username),
+        _topic_link(
+            source_chat_id=source_chat_id,
+            source_username=source_username,
+            topic_id=topic_id,
+            topic_title=topic_title,
+        ),
+    ]
     return render_notification(
-        "✅ 频道恢复完成",
-        [
-            ("任务组", _text(source_title)),
-            (
-                "话题",
-                _topic_link(
-                    source_chat_id=source_chat_id,
-                    source_username=source_username,
-                    topic_id=topic_id,
-                    topic_title=topic_title,
-                ),
-            ),
-            (
-                "旧频道",
-                build_channel_link(old_channel_id, old_channel_title, old_channel_username),
-            ),
-            (
-                "新频道",
-                build_channel_link(new_channel_id, new_channel_title, new_channel_username),
-            ),
-            ("状态", "恢复完成"),
-        ],
-        details,
-        "旧频道封禁记录与已完成的恢复任务已自动清理。",
+        _with_subject("✅ 频道恢复完成", topic_title),
+        summary=f"已恢复 {cloned} 条，跳过 {skipped} 条。",
+        links=links,
+        details=details,
     )
 
 
@@ -272,15 +496,18 @@ def recovery_stopped_notice(
     new_channel_id: object = None,
     new_channel_username: object = None,
     range_text: object = "",
+    username_result: dict | None = None,
 ) -> BotNotification:
-    details = [
+    details: list[tuple[str, str]] = [
+        ("任务组", _text(source_title)),
         ("任务编号", f"#{_code(queue_id)}"),
-        ("断点位置", f"消息 #{_code(checkpoint)}"),
     ]
-    if str(range_text or "").strip():
-        details.append(("消息范围", _text(range_text)))
     if reason:
         details.append(("停止原因", _text(_truncate(reason))))
+    details.append(("最近断点", f"消息 #{_code(checkpoint)}"))
+    if str(range_text or "").strip():
+        details.append(("消息范围", _text(range_text)))
+    details.extend(_username_result_fields(username_result))
     details.extend(
         [
             ("任务组编号", _code(source_group_id)),
@@ -291,38 +518,22 @@ def recovery_stopped_notice(
         details.append(("旧频道编号", _code(old_channel_id)))
     if _has_channel_id(new_channel_id):
         details.append(("新频道编号", _code(new_channel_id)))
-    main_fields: list[tuple[str, str]] = [
-        ("任务组", _text(source_title)),
-        (
-            "话题",
-            _topic_link(
-                source_chat_id=source_chat_id,
-                source_username=source_username,
-                topic_id=topic_id,
-                topic_title=topic_title,
-            ),
+
+    links = [
+        _channel_link("新频道", new_channel_id, new_channel_title, new_channel_username),
+        _channel_link("旧频道", old_channel_id, old_channel_title, old_channel_username),
+        _topic_link(
+            source_chat_id=source_chat_id,
+            source_username=source_username,
+            topic_id=topic_id,
+            topic_title=topic_title,
         ),
     ]
-    if _has_channel_id(old_channel_id):
-        main_fields.append(
-            (
-                "旧频道",
-                build_channel_link(old_channel_id, old_channel_title, old_channel_username),
-            )
-        )
-    if _has_channel_id(new_channel_id):
-        main_fields.append(
-            (
-                "新频道",
-                build_channel_link(new_channel_id, new_channel_title, new_channel_username),
-            )
-        )
-    main_fields.append(("状态", "已停止"))
     return render_notification(
-        "⏹️ 恢复任务已停止",
-        main_fields,
-        details,
-        "已保留断点，可在管理台继续执行或从头重跑。",
+        _with_subject("⏹️ 恢复任务已停止", topic_title),
+        summary="任务已停止，可从断点继续。",
+        links=links,
+        details=details,
     )
 
 
@@ -345,15 +556,23 @@ def recovery_failed_notice(
     new_channel_id: object = None,
     new_channel_username: object = None,
     range_text: object = "",
+    username_result: dict | None = None,
+    last_message_id: object = None,
 ) -> BotNotification:
-    details = [("任务编号", f"#{_code(queue_id)}")]
+    details: list[tuple[str, str]] = [
+        ("任务组", _text(source_title)),
+        ("任务编号", f"#{_code(queue_id)}"),
+        ("失败原因", _text(_truncate(error_text))),
+    ]
+    if retry_count is not None and max_retry is not None:
+        details.append(("重试次数", _text(f"已尝试 {retry_count} / {max_retry} 次")))
+    if last_message_id not in (None, ""):
+        details.append(("最近断点", f"消息 #{_code(last_message_id)}"))
     if str(range_text or "").strip():
         details.append(("消息范围", _text(range_text)))
-    if retry_count is not None and max_retry is not None:
-        details.append(("重试情况", _text(f"已尝试 {retry_count} / {max_retry} 次")))
+    details.extend(_username_result_fields(username_result))
     details.extend(
         [
-            ("失败原因", _text(_truncate(error_text))),
             ("任务组编号", _code(source_group_id)),
             ("话题编号", _code(topic_id)),
         ]
@@ -362,38 +581,22 @@ def recovery_failed_notice(
         details.append(("旧频道编号", _code(old_channel_id)))
     if _has_channel_id(new_channel_id):
         details.append(("新频道编号", _code(new_channel_id)))
-    main_fields: list[tuple[str, str]] = [
-        ("任务组", _text(source_title)),
-        (
-            "话题",
-            _topic_link(
-                source_chat_id=source_chat_id,
-                source_username=source_username,
-                topic_id=topic_id,
-                topic_title=topic_title,
-            ),
+
+    links = [
+        _channel_link("新频道", new_channel_id, new_channel_title, new_channel_username),
+        _channel_link("旧频道", old_channel_id, old_channel_title, old_channel_username),
+        _topic_link(
+            source_chat_id=source_chat_id,
+            source_username=source_username,
+            topic_id=topic_id,
+            topic_title=topic_title,
         ),
     ]
-    if _has_channel_id(old_channel_id):
-        main_fields.append(
-            (
-                "旧频道",
-                build_channel_link(old_channel_id, old_channel_title, old_channel_username),
-            )
-        )
-    if _has_channel_id(new_channel_id):
-        main_fields.append(
-            (
-                "新频道",
-                build_channel_link(new_channel_id, new_channel_title, new_channel_username),
-            )
-        )
-    main_fields.append(("状态", "恢复失败"))
     return render_notification(
-        "❌ 恢复任务失败",
-        main_fields,
-        details,
-        "可在管理台查看失败原因，修正后继续执行或从头重跑。",
+        _with_subject("❌ 恢复任务失败", topic_title),
+        summary="已停止自动重试，可在管理台继续执行或从头重跑。",
+        links=links,
+        details=details,
     )
 
 
@@ -405,22 +608,18 @@ def update_available_notice(
     release_url: object = None,
     notes: object = "",
 ) -> BotNotification:
-    details = [("更新仓库", _text(repository))]
-    if release_url:
-        details.append(
-            ("发布页面", build_link_html(str(release_url), "查看发布页面"))
-        )
+    details: list[tuple[str, str]] = [
+        ("当前版本", _code(current_version)),
+        ("可用版本", _code(latest_tag)),
+        ("更新源", _text(repository)),
+    ]
     if notes:
         details.append(("更新日志", _text(_truncate(notes, 500))))
     return render_notification(
-        "🆕 发现新版本",
-        [
-            ("当前版本", _code(current_version)),
-            ("最新版本", _code(latest_tag)),
-            ("状态", "发现新版本，请前往更新中心升级"),
-        ],
-        details,
-        "请前往管理台「更新中心」下载并重启升级。",
+        _with_subject("🆕 发现新版本", APP_NAME),
+        summary=f"{current_version} → {latest_tag}，可在系统设置中更新。",
+        links=[_version_link(release_url, repository)],
+        details=details,
     )
 
 

@@ -20,6 +20,12 @@ class AddBotAdminPayload(BaseModel):
     user_id: StrictStr
 
 
+class TelegramNotifySettingsPayload(BaseModel):
+    chat_id: StrictStr
+    topic_enabled: bool = False
+    message_thread_id: StrictStr = ""
+
+
 class PerformanceValuesPayload(BaseModel):
     history_download: Any
     realtime_retransfer: Any
@@ -95,6 +101,34 @@ async def update_performance_settings(payload: PerformanceSettingsPayload, reque
 async def get_bot_admins(request: Request):
     state = get_state(request)
     return state.bot_admin_registry.list_admins()
+
+
+@router.get("/telegram-notify")
+async def get_telegram_notify_settings(request: Request):
+    return get_state(request).notification_settings.to_dict()
+
+
+@router.put("/telegram-notify")
+async def update_telegram_notify_settings(
+    payload: TelegramNotifySettingsPayload,
+    request: Request,
+):
+    state = get_state(request)
+    try:
+        result = await state.notification_settings.update(
+            chat_id=payload.chat_id,
+            topic_enabled=payload.topic_enabled,
+            message_thread_id=payload.message_thread_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    except Exception as exc:
+        logger.exception("保存 Telegram 通知设置失败")
+        raise HTTPException(
+            status_code=500,
+            detail="保存 Telegram 通知设置失败，请查看服务日志",
+        ) from exc
+    return {"ok": True, **result}
 
 
 @router.post("/bot-admins")
