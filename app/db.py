@@ -59,7 +59,7 @@ class Database:
                     avatar_path TEXT,
                     avatar_updated_at TEXT,
                     auto_username_enabled INTEGER NOT NULL DEFAULT 0,
-                    auto_username_pattern TEXT NOT NULL DEFAULT 'habit{字母:3}{数字:4}{时间戳}',
+                    auto_username_pattern TEXT NOT NULL DEFAULT '{字母}{数字}',
                     auto_username_retries INTEGER NOT NULL DEFAULT 3,
                     enabled INTEGER NOT NULL DEFAULT 0,
                     created_at TEXT NOT NULL,
@@ -147,7 +147,7 @@ class Database:
                 conn,
                 "topics",
                 "auto_username_pattern",
-                "TEXT NOT NULL DEFAULT 'habit{字母:3}{数字:4}{时间戳}'",
+                "TEXT NOT NULL DEFAULT '{字母}{数字}'",
             )
             await self._ensure_column(
                 conn,
@@ -519,8 +519,8 @@ class Database:
         ]
         await self._executemany(
             """
-            INSERT INTO topics(source_group_id, topic_id, title, enabled, created_at, updated_at)
-            VALUES (?, ?, ?, 0, ?, ?)
+            INSERT INTO topics(source_group_id, topic_id, title, auto_username_pattern, enabled, created_at, updated_at)
+            VALUES (?, ?, ?, '{字母}{数字}', 0, ?, ?)
             ON CONFLICT(source_group_id, topic_id) DO UPDATE SET
                 title=excluded.title,
                 updated_at=excluded.updated_at
