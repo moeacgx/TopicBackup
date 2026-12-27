@@ -56,99 +56,6 @@ const PERF_LIMITS = [
 const PERF_CLEANUP_OPTIONS = [1, 6, 12, 24, 48, 72];
 const NOTIFY_MAX_CHAT_ABS = 4503599627370495;
 const NOTIFY_MAX_THREAD_ID = 2147483647;
-const NOTIFY_EXAMPLES = [
-  {
-    event: "恢复完成",
-    topic: "设计灵感日刊",
-    summary: "已恢复 502 条，跳过 1 条。",
-    links: [
-      { label: "新频道", url: "https://t.me/demo_studio_new" },
-      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
-      { label: "源话题", url: "https://t.me/c/1234567892/42" },
-    ],
-    rows: [
-      ["任务组", "设计资料库"],
-      ["任务编号", "#824"],
-      ["消息范围", "#14499 至 #15001"],
-      ["续传断点", "#14498"],
-      ["新用户名", "@demo_studio_new"],
-    ],
-  },
-  {
-    event: "频道失效",
-    topic: "设计灵感日刊",
-    summary: "无法发帖，已加入恢复队列。",
-    links: [
-      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
-      { label: "源话题", url: "https://t.me/c/1234567892/42" },
-    ],
-    rows: [
-      ["任务组", "设计资料库"],
-      ["检测时间", "今天 14:26"],
-      ["失效原因", "机器人已失去发帖权限"],
-      ["任务编号", "#824"],
-    ],
-  },
-  {
-    event: "恢复停止",
-    topic: "设计灵感日刊",
-    summary: "已恢复 218 条，可从断点继续。",
-    links: [
-      { label: "新频道", url: "https://t.me/demo_studio_new" },
-      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
-      { label: "源话题", url: "https://t.me/c/1234567892/42" },
-    ],
-    rows: [
-      ["任务编号", "#824"],
-      ["停止原因", "管理员手动停止"],
-      ["最近断点", "#14716"],
-      ["剩余消息", "285 条"],
-    ],
-  },
-  {
-    event: "恢复失败",
-    topic: "设计灵感日刊",
-    summary: "新频道无法发帖，请检查权限。",
-    links: [
-      { label: "新频道", url: "https://t.me/demo_studio_new" },
-      { label: "旧频道", url: "https://t.me/c/1234567891/1" },
-      { label: "源话题", url: "https://t.me/c/1234567892/42" },
-    ],
-    rows: [
-      ["任务编号", "#824"],
-      ["失败原因", "当前账号缺少在目标频道发布消息的权限。"],
-      ["重试次数", "3 次"],
-      ["最近断点", "#14716"],
-    ],
-  },
-  {
-    event: "用户名已更新",
-    topic: "设计灵感日刊",
-    summary: "新地址已启用。",
-    links: [
-      { label: "当前频道", url: "https://t.me/demo_studio" },
-      { label: "源话题", url: "https://t.me/c/1234567892/42" },
-    ],
-    rows: [
-      ["原用户名", "@demo_daily"],
-      ["新用户名", "@demo_studio"],
-      ["重试记录", "候选名被占用，第 2 次设置成功。"],
-    ],
-  },
-  {
-    event: "发现新版本",
-    topic: "TopicBackup",
-    summary: "可在系统设置中查看更新。",
-    links: [
-      { label: "版本说明", url: "https://github.com/moeacgx/TopicBackup/releases" },
-    ],
-    rows: [
-      ["当前版本", "v1.1.7"],
-      ["可用版本", "v1.1.8（示例）"],
-      ["更新源", "moeacgx/TopicBackup"],
-    ],
-  },
-];
 const QUEUE_STATUS_META = {
   pending: { label: "待执行", tone: "info" },
   running: { label: "执行中", tone: "warning" },
@@ -184,7 +91,9 @@ const state = {
     saved: null,
     draft: null,
     saving: false,
-    exampleIndex: 0,
+    sending: false,
+    examples: {},
+    template: "",
     feedback: "",
     error: "",
   },
@@ -564,7 +473,7 @@ async function loadAll() {
     const key = specs[index][0];
     if (key === "notify") {
       // 保存开始前发出的查询可能更晚返回，避免把旧目标写回界面。
-      if (state.notify.saving || state.notify.saved !== savedNotify) return;
+      if (state.notify.saving || state.notify.sending || state.notify.saved !== savedNotify) return;
       if (result.status === "fulfilled") {
         if (!savedNotify) state.notify.error = "";
         applyNotifyFromApi(result.value);
@@ -1411,6 +1320,10 @@ function renderGroupCards() {
 
 function renderMappingRow(group, topic) {
   const binding = getBinding(group.id, topic.topic_id);
+  const groupUrl = channelUrlFor(group.chat_id, group.username);
+  const sourceLink = groupUrl && Number(topic.topic_id) > 0
+    ? channelLinkHtml(`${groupUrl}/${topic.topic_id}`)
+    : "";
   const enabled = Number(topic.enabled) === 1;
   const title = String(topic.title || `话题 ${topic.topic_id}`);
   const avatarConfigured = topicAvatarConfigured(topic);
@@ -1425,9 +1338,12 @@ function renderMappingRow(group, topic) {
   `;
   return `
     <div class="mapping entry4">
-      <button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">
-        <b class="hash">#</b><span>${esc(title)}</span>
-      </button>
+      <div class="source-topic">
+        <button type="button" class="name" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}">
+          <b class="hash">#</b><span>${esc(title)}</span>
+        </button>
+        ${sourceLink}
+      </div>
       <span class="arrow">${icon("arrow")}</span>
       ${dest}
       <button type="button" class="life4" data-action="topic-open" data-group-id="${esc(group.id)}" data-topic-id="${esc(topic.topic_id)}" title="查看频道时间 · ${esc(title)}">${renderLifeOverview(binding)}</button>
@@ -1969,6 +1885,13 @@ function notifyDirty() {
 }
 
 function applyNotifyFromApi(data, force = false) {
+  const notify = state.notify;
+  if (data.examples) {
+    notify.examples = data.examples;
+    if (!notify.examples[notify.template]) {
+      notify.template = Object.keys(notify.examples)[0];
+    }
+  }
   const incoming = notifyFromApi(data);
   const previousSaved = state.notify.saved;
   const previousDraft = state.notify.draft;
@@ -1978,6 +1901,10 @@ function applyNotifyFromApi(data, force = false) {
     return;
   }
   if (!notifyDraftDirty(previousDraft, previousSaved)) {
+    if (notifyDraftDirty(previousDraft, incoming)) {
+      notify.feedback = "";
+      notify.error = "";
+    }
     state.notify.draft = cloneNotifyDraft(incoming);
   }
 }
@@ -2080,17 +2007,18 @@ function notifyStateText() {
 }
 
 function renderNotifyPreviewHtml() {
-  const example = NOTIFY_EXAMPLES[state.notify.exampleIndex] || NOTIFY_EXAMPLES[0];
+  const example = state.notify.examples[state.notify.template];
+  if (!example) return "通知模板加载失败，请刷新页面。";
   const links = example.links
     .map(
-      (link) =>
-        `<button type="button" data-action="notify-example-link" data-label="${esc(link.label)}" data-url="${esc(link.url)}" title="${esc(link.url)}">${esc(link.label)}${icon("out")}</button>`
+      ([label, url]) =>
+        `<button type="button" data-action="notify-example-link" data-label="${esc(label)}" data-url="${esc(url)}" title="${esc(url)}">${esc(label)}${icon("out")}</button>`
     )
     .join("");
   const rows = example.rows
     .map(([key, value]) => `<dt>${esc(key)}</dt><dd>${esc(value)}</dd>`)
     .join("");
-  return `<h3>${esc(example.event)} · ${esc(example.topic)}</h3><p>${esc(example.summary)}</p><div class="notify-links">${links}</div><details><summary>${icon("book")}<span class="when-shut">展开详情</span><span class="when-open">收起详情</span>${icon("right", "fold")}</summary><dl>${rows}</dl></details>`;
+  return `<h3>【测试通知】${esc(example.event)} · ${esc(example.topic)}</h3><p>${esc(example.summary)}</p><div class="notify-links">${links}</div><details><summary>${icon("book")}<span class="when-shut">展开详情</span><span class="when-open">收起详情</span>${icon("right", "fold")}</summary><dl>${rows}</dl></details>`;
 }
 
 function renderNotifyPanelBody() {
@@ -2099,7 +2027,7 @@ function renderNotifyPanelBody() {
     if (notify.error) {
       return `<p class="error" role="alert">读取通知设置失败，${esc(notify.error)}</p><button type="button" class="outline sm" data-action="notify-reload">重新读取</button>`;
     }
-    return `<section class="notify-grid" id="notifyPanel"><div class="notify-form"><p class="empty">正在读取通知设置...</p></div></section>`;
+    return `<section class="notify-grid"><div class="notify-form"><p class="empty">正在读取通知设置...</p></div></section>`;
   }
   const draft = notify.draft;
   const validation = notifyValidation(draft);
@@ -2107,9 +2035,9 @@ function renderNotifyPanelBody() {
     validation.topicEnabled && !validation.disabled && !validation.thread.ok
       ? validation.thread.message
       : "";
-  const options = NOTIFY_EXAMPLES.map(
-    (item, index) =>
-      `<option value="${index}" ${index === notify.exampleIndex ? "selected" : ""}>${esc(item.event)}</option>`
+  const options = Object.entries(notify.examples).map(
+    ([key, item]) =>
+      `<option value="${esc(key)}" ${key === notify.template ? "selected" : ""}>${esc(item.event)}</option>`
   ).join("");
   return `
     <section class="notify-grid" id="notifyPanel">
@@ -2126,12 +2054,12 @@ function renderNotifyPanelBody() {
           <small id="threadHint">填写通知群里的话题 ID。话题不可用时，发送失败原因会记入日志。</small>
         </div>
         <div class="notify-actions">
-          <button type="button" class="outline sm" data-action="notify-simulate">${icon("plane")}模拟发送</button>
+          <button type="button" id="noticeTest" class="outline sm" data-action="notify-test">${icon("plane")}<span>发送测试消息</span></button>
           <button type="button" id="noticeSave" class="primary sm" data-action="notify-save" ${notify.saving || !notifyDirty() ? "disabled" : ""}>${notify.saving ? "保存中..." : "保存设置"}</button>
         </div>
         <p class="error${notify.error ? "" : " is-hidden"}" id="noticeSaveError" role="alert">${esc(notify.error)}</p>
         <small id="noticeState" role="status">${esc(notifyStateText())}</small>
-        <small class="notify-demo-note">模拟发送仅预览接收位置和样式。</small>
+        <small class="notify-demo-note">测试消息会发送到当前填写的 Telegram 会话，正式通知目标以保存的设置为准。</small>
       </div>
       <div class="notify-sample">
         <div class="between"><strong>文章预览</strong><select id="noticeKind" data-change="notify-example" aria-label="通知示例">${options}</select></div>
@@ -2149,6 +2077,7 @@ function updateNotifyView() {
   if (!root || !notify.saved || !notify.draft) {
     return;
   }
+  const busy = notify.saving || notify.sending;
   const draft = notify.draft;
   const validation = notifyValidation(draft);
   const threadErrorText =
@@ -2161,12 +2090,12 @@ function updateNotifyView() {
   }
   const chatInput = root.querySelector("#noticeChat");
   if (chatInput) {
-    chatInput.disabled = notify.saving;
+    chatInput.disabled = busy;
     chatInput.setAttribute("aria-invalid", validation.chat.ok ? "false" : "true");
   }
   const threadInput = root.querySelector("#noticeThread");
   if (threadInput) {
-    threadInput.disabled = notify.saving;
+    threadInput.disabled = busy;
     threadInput.setAttribute("aria-invalid", threadErrorText ? "true" : "false");
   }
   const chatError = root.querySelector("#noticeChatError");
@@ -2183,7 +2112,7 @@ function updateNotifyView() {
   }
   const topicMode = root.querySelector("#topicMode");
   if (topicMode) {
-    topicMode.disabled = notify.saving;
+    topicMode.disabled = busy;
     topicMode.setAttribute("aria-checked", draft.topicEnabled ? "true" : "false");
     const sw = topicMode.querySelector(".switch");
     if (sw) {
@@ -2199,9 +2128,13 @@ function updateNotifyView() {
     saveError.textContent = notify.error || "";
     saveError.classList.toggle("is-hidden", !notify.error);
   }
+  const testBtn = root.querySelector("#noticeTest");
+  testBtn.disabled = busy || !notify.template || !validation.ok || validation.disabled;
+  testBtn.querySelector("span").textContent = notify.sending ? "发送中..." : "发送测试消息";
+  root.querySelector("#noticeKind").disabled = busy;
   const saveBtn = root.querySelector("#noticeSave");
   if (saveBtn) {
-    saveBtn.disabled = notify.saving || !notifyDirty();
+    saveBtn.disabled = busy || !notifyDirty();
     saveBtn.textContent = notify.saving ? "保存中..." : "保存设置";
   }
   const target = root.querySelector("#noticeTarget");
@@ -2223,16 +2156,12 @@ function updateNotifyStory() {
   if (story) {
     story.innerHTML = renderNotifyPreviewHtml();
   }
-  const select = root.querySelector("#noticeKind");
-  if (select) {
-    select.value = String(state.notify.exampleIndex);
-  }
   updateNotifyView();
 }
 
 function toggleNotifyTopic() {
   const notify = state.notify;
-  if (!notify.draft || notify.saving) {
+  if (!notify.draft || notify.saving || notify.sending) {
     return;
   }
   notify.draft.topicEnabled = !notify.draft.topicEnabled;
@@ -2247,44 +2176,45 @@ function toggleNotifyTopic() {
   }
 }
 
-function simulateNotifySend() {
+function notifyTargetPayload(validation) {
+  const topicEnabled = !validation.disabled && validation.topicEnabled;
+  return {
+    chat_id: validation.chat.value,
+    topic_enabled: topicEnabled,
+    message_thread_id: topicEnabled ? validation.thread.value : "",
+  };
+}
+
+async function sendNotifyTest() {
   const notify = state.notify;
-  if (!notify.draft || !notify.saved) {
-    return;
-  }
+  if (!notify.draft || notify.saving || notify.sending) return;
   const validation = notifyValidation(notify.draft);
-  if (!validation.ok) {
-    notify.error = "";
-    updateNotifyView();
-    const root = document.getElementById("notifyPanel");
-    const invalid = root && root.querySelector('.notify-form [aria-invalid="true"]');
-    if (invalid) {
-      invalid.focus();
-    }
-    return;
-  }
-  if (validation.disabled) {
-    notify.feedback = "当前通知已关闭，请先填写接收通知的群或频道 ID 再模拟发送。";
-    notify.error = "";
-    updateNotifyView();
-    const chatInput = document.getElementById("noticeChat");
-    if (chatInput) {
-      chatInput.focus();
-    }
-    return;
-  }
-  notify.feedback = `模拟发送成功 · ${notifyTargetText(validation)} · 仅本地模拟，未向 Telegram 发送消息`;
+  const example = notify.examples[notify.template];
+  if (!example || !validation.ok || validation.disabled) return;
+
+  notify.sending = true;
   notify.error = "";
-  updateNotifyStory();
-  const story = document.getElementById("noticeStory");
-  if (story && story.scrollIntoView) {
-    story.scrollIntoView({ block: "nearest" });
+  notify.feedback = "";
+  updateNotifyView();
+  try {
+    const result = await api("/api/settings/telegram-notify/test", {
+      method: "POST",
+      body: JSON.stringify({ ...notifyTargetPayload(validation), template: notify.template }),
+    });
+    if (!result.ok) throw new Error("未收到发送确认，请检查目标会话。");
+    notify.feedback = `「${example.event}」测试消息已发送至 ${notifyTargetText(validation)}`;
+    toast(notify.feedback, "success");
+  } catch (error) {
+    notify.error = errorMessage(error);
+  } finally {
+    notify.sending = false;
+    updateNotifyView();
   }
 }
 
 async function saveNotifySettings() {
   const notify = state.notify;
-  if (!notify.draft || !notify.saved || notify.saving) {
+  if (!notify.draft || !notify.saved || notify.saving || notify.sending) {
     return;
   }
   const validation = notifyValidation(notify.draft);
@@ -2300,12 +2230,7 @@ async function saveNotifySettings() {
     toast("当前设置已保存", "info");
     return;
   }
-  const topicEnabled = !validation.disabled && !!validation.topicEnabled;
-  const payload = {
-    chat_id: validation.disabled ? "" : validation.chat.value,
-    topic_enabled: topicEnabled,
-    message_thread_id: topicEnabled ? validation.thread.value : "",
-  };
+  const payload = notifyTargetPayload(validation);
   notify.saving = true;
   notify.error = "";
   notify.feedback = "";
@@ -5385,8 +5310,8 @@ async function handleAction(action, el) {
     case "notify-topic-toggle":
       toggleNotifyTopic();
       return;
-    case "notify-simulate":
-      simulateNotifySend();
+    case "notify-test":
+      await sendNotifyTest();
       return;
     case "notify-save":
       await saveNotifySettings();
@@ -5650,10 +5575,10 @@ async function handleChangeEvent(event) {
     return;
   }
   if (type === "notify-example") {
-    const index = Number(el.value);
-    if (Number.isInteger(index) && index >= 0 && index < NOTIFY_EXAMPLES.length) {
-      state.notify.exampleIndex = index;
+    if (state.notify.examples[el.value]) {
+      state.notify.template = el.value;
       state.notify.feedback = "";
+      state.notify.error = "";
       updateNotifyStory();
     }
   }

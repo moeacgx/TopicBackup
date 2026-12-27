@@ -5,6 +5,8 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field, StrictStr
 
 from app.deps import get_state, require_panel_auth
+from app.services.notification_examples import NOTIFICATION_EXAMPLES
+from app.services.notification_settings_service import NotificationTarget
 
 logger = logging.getLogger(__name__)
 
@@ -24,6 +26,10 @@ class TelegramNotifySettingsPayload(BaseModel):
     chat_id: StrictStr
     topic_enabled: bool = False
     message_thread_id: StrictStr = ""
+
+
+class TelegramNotifyTestPayload(TelegramNotifySettingsPayload):
+    template: StrictStr
 
 
 class PerformanceValuesPayload(BaseModel):
@@ -105,7 +111,34 @@ async def get_bot_admins(request: Request):
 
 @router.get("/telegram-notify")
 async def get_telegram_notify_settings(request: Request):
-    return get_state(request).notification_settings.to_dict()
+    settings = get_state(request).notification_settings.to_dict()
+    return {**settings, "examples": NOTIFICATION_EXAMPLES}
+
+
+@router.post("/telegram-notify/test")
+async def send_telegram_notify_test(payload: TelegramNotifyTestPayload, request: Request):
+    example = NOTIFICATION_EXAMPLES.get(payload.template)
+    if example is None:
+        raise HTTPException(status_code=400, detail="请选择有效的通知模板")
+    try:
+        target = NotificationTarget.from_panel(
+            chat_id=payload.chat_id,
+            topic_enabled=payload.topic_enabled,
+            message_thread_id=payload.message_thread_id,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if not target.enabled:
+        raise HTTPException(status_code=400, detail="请填写接收通知的群或频道 ID")
+
+    telegram = get_state(request).telegram
+    try:
+        await telegram.send_rich_notification(target, example.render())
+    except Exception as exc:
+        logger.error("发送 Telegram 测试通知失败，模板 %s，错误 %s", payload.template, exc)
+        detail = telegram.describe_notification_error(exc, target.message_thread_id)
+        raise HTTPException(status_code=502, detail=detail) from exc
+    return {"ok": True}
 
 
 @router.put("/telegram-notify")

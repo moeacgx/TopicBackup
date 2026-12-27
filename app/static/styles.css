@@ -1929,6 +1929,19 @@ dialog .body {
   justify-self: end;
 }
 
+.source-topic {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: start;
+  gap: 2px;
+  min-width: 0;
+  max-width: 100%;
+}
+
+.source-topic .url4 {
+  padding-inline-start: 34px;
+}
+
 .dest4 {
   display: flex;
   align-items: center;
@@ -2265,11 +2278,15 @@ dialog.channel4 .history4 {
     padding: 14px 16px;
   }
 
-  .mapping.entry4 > .name {
+  .mapping.entry4 > .source-topic {
     grid-column: 1;
     grid-row: 1;
     font-size: 13px;
     color: var(--muted);
+  }
+
+  .source-topic .url4 {
+    padding-inline-start: 28px;
   }
 
   .mapping.entry4 > .arrow {
