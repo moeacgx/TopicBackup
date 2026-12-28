@@ -7,6 +7,8 @@ from typing import Any
 
 import aiosqlite
 
+from app import folder_sync_store
+
 
 class RecoveryConflictError(RuntimeError):
     """恢复任务状态冲突（可用于路由返回 409）。"""
@@ -132,6 +134,9 @@ class Database:
                 );
                 """
             )
+            await self._ensure_column(conn, "recovery_queue", "folder_revision", "TEXT")
+            await conn.executescript(folder_sync_store.SCHEMA)
+            migrate_bindings = await self._ensure_column(conn, "topic_bindings", "folder_pending_old_id", "INTEGER")
             await self._ensure_column(conn, "channels", "admin_check_at", "TEXT")
             await self._ensure_column(conn, "channels", "username", "TEXT")
             await self._ensure_column(conn, "source_groups", "username", "TEXT")
@@ -201,6 +206,19 @@ class Database:
                 "INTEGER NOT NULL DEFAULT 0",
             )
             await self._ensure_column(conn, "recovery_queue", "username_result", "TEXT")
+            # 升级前已换绑但尚未克隆完成的频道也要排除在初始化之外。
+            if migrate_bindings:
+                await conn.execute(
+                    """
+                    UPDATE topic_bindings AS b SET folder_pending_old_id=(
+                        SELECT old_channel_chat_id FROM recovery_queue q
+                        WHERE q.source_group_id=b.source_group_id AND q.topic_id=b.topic_id
+                          AND q.new_channel_chat_id=b.channel_chat_id
+                          AND q.old_channel_chat_id<>q.new_channel_chat_id AND q.status<>'done'
+                        ORDER BY q.id DESC LIMIT 1
+                    ) WHERE restored_at IS NOT NULL
+                    """
+                )
             await conn.execute(
                 """
                 UPDATE topic_bindings
@@ -248,13 +266,15 @@ class Database:
         table: str,
         column: str,
         definition: str,
-    ) -> None:
+    ) -> bool:
         cur = await conn.execute(f"PRAGMA table_info({table})")
         rows = await cur.fetchall()
         await cur.close()
         existing_columns = {row[1] for row in rows}
         if column not in existing_columns:
             await conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
+            return True
+        return False
 
     async def _fetch_all(self, sql: str, params: tuple[Any, ...] = ()) -> list[dict[str, Any]]:
         async with aiosqlite.connect(self.db_path) as conn:
@@ -714,6 +734,19 @@ class Database:
                         """,
                         (now, channel_chat_id),
                     )
+                    if not existing or int(existing["channel_chat_id"]) != int(channel_chat_id):
+                        # 手动恢复也会先换绑。0 表示首次绑定，完成后无需移除旧频道。
+                        pending_old = None
+                        if start_kind in ("restore", "manual"):
+                            pending_old = existing["channel_chat_id"] if existing else 0
+                        await conn.execute(
+                            "UPDATE topic_bindings SET folder_pending_old_id=? WHERE source_group_id=? AND topic_id=?",
+                            (pending_old, source_group_id, topic_id),
+                        )
+                        if pending_old is None:
+                            await folder_sync_store.enqueue_change(
+                                conn, source_group_id, "bind", new_id=channel_chat_id,
+                            )
                     out_cur = await conn.execute(
                         "SELECT * FROM topic_bindings WHERE source_group_id=? AND topic_id=?",
                         (source_group_id, topic_id),
@@ -1148,6 +1181,15 @@ class Database:
     ) -> tuple[int | None, bool]:
         now = self._now()
         revision = uuid.uuid4().hex
+
+        async def record_failure(queue_id, expected_revision=None):
+            if require_active_binding:
+                await folder_sync_store.enqueue_change(
+                    conn, source_group_id, "invalid", old_id=old_channel_chat_id,
+                    expected_revision=expected_revision,
+                    event_key=f"invalid:{queue_id}:{old_channel_chat_id}",
+                )
+
         async with self._write_lock:
             async with aiosqlite.connect(self.db_path) as conn:
                 conn.row_factory = aiosqlite.Row
@@ -1184,7 +1226,7 @@ class Database:
                         return None, False
                 existing_cur = await conn.execute(
                     """
-                    SELECT id FROM recovery_queue
+                    SELECT id, folder_revision FROM recovery_queue
                     WHERE source_group_id=? AND topic_id=?
                       AND status IN ('pending','running','stopping','waiting_standby')
                     ORDER BY id DESC
@@ -1213,6 +1255,7 @@ class Database:
                             old_channel_chat_id,
                         ),
                     )
+                    await record_failure(existing["id"], existing["folder_revision"] or "")
                     await conn.commit()
                     return int(existing["id"]), False
 
@@ -1258,13 +1301,14 @@ class Database:
                             old_channel_chat_id,
                         ),
                     )
+                    await record_failure(queue_id)
                     await conn.commit()
                     return queue_id, True
                 except aiosqlite.IntegrityError:
                     # 并发场景下唯一索引兜底，返回已存在任务。
                     existing_cur = await conn.execute(
                         """
-                        SELECT id FROM recovery_queue
+                        SELECT id, folder_revision FROM recovery_queue
                         WHERE source_group_id=? AND topic_id=?
                           AND status IN ('pending','running','stopping','waiting_standby')
                         ORDER BY id DESC
@@ -1293,6 +1337,7 @@ class Database:
                                 old_channel_chat_id,
                             ),
                         )
+                        await record_failure(existing["id"], existing["folder_revision"] or "")
                         await conn.commit()
                         return int(existing["id"]), False
                     raise
@@ -2126,24 +2171,36 @@ class Database:
         summary: str = "",
         last_cloned_message_id: int | None = None,
     ) -> None:
-        await self._execute(
-            """
-            UPDATE recovery_queue
-            SET status='done',
-                new_channel_chat_id=?,
-                last_error=?,
-                last_cloned_message_id=COALESCE(?, last_cloned_message_id),
-                updated_at=?
-            WHERE id=?
-            """,
-            (
-                new_channel_chat_id,
-                summary,
-                last_cloned_message_id,
-                self._now(),
-                queue_id,
-            ),
-        )
+        async with self._write_lock, aiosqlite.connect(self.db_path) as conn:
+            conn.row_factory = aiosqlite.Row
+            await conn.execute(
+                """UPDATE recovery_queue SET status='done', new_channel_chat_id=?, last_error=?,
+                   last_cloned_message_id=COALESCE(?, last_cloned_message_id), updated_at=?
+                   WHERE id=?""",
+                (new_channel_chat_id, summary, last_cloned_message_id, self._now(), queue_id),
+            )
+            # 完成记录会被立即清理，必须在提交时留下独立任务。新绑定或再次失效优先。
+            async with conn.execute(
+                """SELECT b.id, b.source_group_id, b.active, b.folder_pending_old_id,
+                          q.old_channel_chat_id, q.folder_revision
+                   FROM recovery_queue q JOIN topic_bindings b USING(source_group_id, topic_id)
+                   WHERE q.id=? AND b.channel_chat_id=q.new_channel_chat_id AND b.failed_at IS NULL""",
+                (queue_id,),
+            ) as cursor:
+                binding = await cursor.fetchone()
+            if binding:
+                await conn.execute(
+                    "UPDATE topic_bindings SET folder_pending_old_id=NULL WHERE id=?", (binding["id"],),
+                )
+                # 升级前入队或入队时未启用同步的任务没有经过确认的目标。
+                if binding["active"] and binding["folder_revision"]:
+                    await folder_sync_store.enqueue_change(
+                        conn, binding["source_group_id"], "completed",
+                        old_id=binding["folder_pending_old_id"] or binding["old_channel_chat_id"],
+                        expected_revision=binding["folder_revision"],
+                        new_id=new_channel_chat_id, event_key=f"completed:{queue_id}",
+                    )
+            await conn.commit()
 
     async def mark_recovery_stopped(
         self,

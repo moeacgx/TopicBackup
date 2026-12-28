@@ -262,7 +262,7 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
             source_group_id=payload.source_group_id,
             topic_id=payload.topic_id,
             channel_chat_id=channel_chat_id,
-            start_kind="restore" if existing_binding and binding_changed else "bind",
+            start_kind="restore" if existing_binding and binding_changed else "manual",
         )
         enqueue_checked = getattr(state.db, "enqueue_manual_recovery_checked", None)
         if callable(enqueue_checked):

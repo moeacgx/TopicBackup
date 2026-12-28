@@ -1009,6 +1009,20 @@ dialog .body {
   width: auto;
 }
 
+.folder-panel {
+  overflow-wrap: anywhere;
+}
+
+.folder-panel .grow {
+  flex: 1;
+}
+
+dialog:has(.folder-panel) .bottom {
+  position: sticky;
+  bottom: 0;
+  background: white;
+}
+
 .detailtitle {
   font-size: 13px;
   font-weight: 550;
