@@ -694,6 +694,7 @@ class Database:
                         )
                         if assignment.rowcount != 1:
                             raise RecoveryConflictError("恢复任务已变更")
+                    if standby_queue_id is not None or start_kind == "standby":
                         claimed = await conn.execute(
                             """
                             UPDATE channels SET consumed_at=?
@@ -2248,12 +2249,15 @@ class Database:
     ) -> None:
         async with self._write_lock, aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
-            await conn.execute(
-                """UPDATE recovery_queue SET status='done', new_channel_chat_id=?, last_error=?,
+            # 最后一次停止检查和提交之间仍可能收到停止请求，只有当前运行目标能发布完成事件。
+            changed = await conn.execute(
+                """UPDATE recovery_queue SET status='done', last_error=?,
                    last_cloned_message_id=COALESCE(?, last_cloned_message_id), updated_at=?
-                   WHERE id=?""",
-                (new_channel_chat_id, summary, last_cloned_message_id, self._now(), queue_id),
+                   WHERE id=? AND status='running' AND new_channel_chat_id=?""",
+                (summary, last_cloned_message_id, self._now(), queue_id, new_channel_chat_id),
             )
+            if changed.rowcount != 1:
+                raise RuntimeError("任务已手动停止或恢复目标已变更")
             # 完成记录会被立即清理，必须在提交时留下独立任务。新绑定或再次失效优先。
             async with conn.execute(
                 """SELECT b.id, b.source_group_id, b.active, b.folder_pending_old_id,

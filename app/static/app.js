@@ -2897,6 +2897,75 @@ function setUsernamePatternExample(scope) {
   updateUsernameRuleUi(scope);
 }
 
+function renderChannelTarget(scope, value, form) {
+  const disabled = form.saving ? " disabled" : "";
+  return `
+    <div class="field">
+      <div class="between">
+        <label for="${scope}-channel">目标频道</label>
+        <button type="button" class="link" data-action="pick-standby" aria-expanded="false" aria-controls="${scope}-standby"${disabled}>从备用频道中选择</button>
+      </div>
+      <select id="${scope}-standby" data-change="standby-target" aria-label="可用备用频道" hidden></select>
+      <input id="${scope}-channel" data-input="${scope}-channel" value="${esc(value)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} />
+      <small class="standby-hint">${esc(form.standbyLabel || "")}</small>
+      <small class="standby-hint" role="status"></small>
+    </div>`;
+}
+
+async function toggleStandbyPicker(button) {
+  const field = button.closest(".field");
+  const select = field.querySelector("select");
+  const hint = field.querySelector('[role="status"]');
+  if (!select.hidden) {
+    select.hidden = true;
+    button.setAttribute("aria-expanded", "false");
+    button.textContent = "从备用频道中选择";
+    return;
+  }
+  setBusy(button, true, "读取中…");
+  try {
+    const channels = await api("/api/channels/standby");
+    if (!button.closest("dialog[open]")) return;
+    if (!channels.length) {
+      hint.textContent = "暂无可用备用频道，请到备用频道池添加频道或检查权限。";
+      return;
+    }
+    hint.textContent = "";
+    const placeholder = new Option("请选择备用频道", "");
+    placeholder.disabled = true;
+    placeholder.selected = true;
+    select.replaceChildren(placeholder);
+    for (const item of channels) {
+      const username = item.username ? ` · @${item.username}` : "";
+      const title = `${item.title || "未命名频道"}${username}`;
+      const option = new Option(`${title} · ${item.chat_id}`, item.chat_id);
+      option.dataset.title = title;
+      select.add(option);
+    }
+    select.hidden = false;
+    button.setAttribute("aria-expanded", "true");
+    select.focus();
+  } catch (error) {
+    hint.textContent = `读取备用频道失败：${errorMessage(error)}`;
+  } finally {
+    setBusy(button, false);
+    if (!select.hidden) button.textContent = "收起备用频道";
+  }
+}
+
+function updateChannelTarget(input, standbyLabel = "") {
+  const wizard = input.dataset.input === "wizard-channel";
+  const form = wizard ? state.wizard : state.topicModal;
+  if (!form) return;
+  if (wizard) form.channelRef = input.value;
+  else form.channelValue = input.value;
+  form.standbyLabel = standbyLabel;
+  const field = input.closest(".field");
+  field.querySelector("small").textContent = standbyLabel;
+  field.querySelector('[role="status"]').textContent = "";
+  updateUsernameRuleUi(wizard ? "wizard" : "topic");
+}
+
 function renderTopicModal() {
   const tm = state.topicModal;
   if (!tm) {
@@ -2958,7 +3027,7 @@ function renderTopicModal() {
   const body = `
     <p class="muted">${esc(group.title || "未命名任务组")}　/　# ${esc(topicTitle)}</p>
     ${targetCard}
-    <label class="field">目标频道<input data-input="topic-channel" value="${esc(tm.channelValue)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
+    ${renderChannelTarget("topic", tm.channelValue, tm)}
     <div class="note">绑定后会将频道标题同步为「${esc(topicTitle)}」。配置了话题头像时也会同步头像。</div>
     ${avatarBox}
     ${usernameBox}
@@ -3084,7 +3153,7 @@ function renderWizardDialog() {
     });
     content = `
       <p class="muted">${esc(wizard.sourceTitle)}　/　# ${esc(wizard.selectedTopicTitle)}</p>
-      <label class="field">目标频道<input data-input="wizard-channel" value="${esc(wizard.channelRef)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} /></label>
+      ${renderChannelTarget("wizard", wizard.channelRef, wizard)}
       <p class="note">确认后开始备份新消息。频道标题将同步为「${esc(wizard.selectedTopicTitle)}」，历史消息可在话题详情中回补。</p>
       ${usernameBox}
     `;
@@ -3643,6 +3712,7 @@ async function saveTopic(button) {
         source_group_id: tm.groupId,
         topic_id: tm.topicId,
         channel_ref: channelRef,
+        from_standby: !!tm.standbyLabel,
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
@@ -4160,6 +4230,7 @@ async function wizardAdvance(button) {
         source_group_id: wizard.groupId,
         topic_id: submission.selectedTopicId,
         channel_ref: submission.channelRef,
+        from_standby: !!wizard.standbyLabel,
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
@@ -5248,6 +5319,9 @@ async function handleAction(action, el) {
     case "topic-rename-now":
       await renameCurrentChannel();
       return;
+    case "pick-standby":
+      await toggleStandbyPicker(el);
+      return;
     case "topic-save":
       await saveTopic(el);
       return;
@@ -5465,23 +5539,13 @@ function handleInputEvent(event) {
     }
     return;
   }
-  if (type === "topic-channel") {
-    if (state.topicModal) {
-      state.topicModal.channelValue = el.value;
-      updateUsernameRuleUi("topic");
-    }
+  if (type === "topic-channel" || type === "wizard-channel") {
+    updateChannelTarget(el);
     return;
   }
   if (type === "wizard-source") {
     if (state.wizard) {
       state.wizard.sourceRef = el.value;
-    }
-    return;
-  }
-  if (type === "wizard-channel") {
-    if (state.wizard) {
-      state.wizard.channelRef = el.value;
-      updateUsernameRuleUi("wizard");
     }
     return;
   }
@@ -5540,6 +5604,15 @@ async function handleChangeEvent(event) {
     return;
   }
   const type = el.dataset.change;
+  if (type === "standby-target") {
+    const field = el.closest(".field");
+    const input = field.querySelector("input");
+    input.value = el.value;
+    updateChannelTarget(input, el.selectedOptions[0].dataset.title);
+    await toggleStandbyPicker(field.querySelector("button"));
+    input.focus();
+    return;
+  }
   if (type === "topic-avatar-filter") {
     state.avatarFilter = TOPIC_AVATAR_FILTERS.includes(el.value)
       ? el.value
@@ -5617,6 +5690,10 @@ async function handleChangeEvent(event) {
   }
   if (type === "wizard-topic") {
     if (state.wizard && !state.wizard.saving) {
+      if (state.wizard.standbyLabel) {
+        state.wizard.channelRef = "";
+        state.wizard.standbyLabel = "";
+      }
       state.wizard.selectedTopicId = Number(el.value);
       const topic = state.wizard.topics.find(
         (item) => Number(item.topic_id) === Number(el.value)

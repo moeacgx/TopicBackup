@@ -51,7 +51,7 @@ def _can_share(entity):
     return bool(entity.username or any(name.active for name in entity.usernames or []))
 
 
-async def _candidates(client, chat_ids, *, sharing):
+async def _candidates(client, chat_ids, *, sharing, folder_only=None):
     wanted = set(chat_ids)
     peers = {}
     if not wanted:
@@ -62,9 +62,11 @@ async def _candidates(client, chat_ids, *, sharing):
         wanted.remove(dialog.id)
         entity = dialog.entity
         if (isinstance(entity, (types.Channel, types.Chat)) and not entity.left
-                and not getattr(entity, "deactivated", False) and not getattr(entity, "migrated_to", None)
-                and (not sharing or _can_share(entity))):
-            peers[dialog.id] = dialog.input_entity
+                and not getattr(entity, "deactivated", False) and not getattr(entity, "migrated_to", None)):
+            if not sharing or _can_share(entity):
+                peers[dialog.id] = dialog.input_entity
+            elif folder_only is not None:
+                folder_only[dialog.id] = dialog.input_entity
         if not wanted:
             break
     return peers
@@ -117,7 +119,7 @@ async def _save(client, folder):
         raise FolderError("Telegram 尚未确认文件夹更新", True)
 
 
-async def _sync(client, folder_id, payload, *, before_write):
+async def _sync(client, folder_id, payload, *, before_write, automatic_add=False):
     preview = before_write is None
     folder = await _folder(client, folder_id)
     members = await _members(client, folder)
@@ -127,13 +129,19 @@ async def _sync(client, folder_id, payload, *, before_write):
     excluded = {await client.get_peer_id(peer) for peer in getattr(folder, "exclude_peers", [])}
     add = payload["add"]
     needed = [key for key in add if key not in members or (invite and key not in shared)]
-    candidates = await _candidates(client, needed, sharing=bool(invite))
+    # 自动添加时，能发帖的私有频道可能还缺少邀请权限。人工初始化严格沿用预览范围。
+    folder_only = {}
+    candidates = await _candidates(
+        client, needed, sharing=bool(invite), folder_only=folder_only if automatic_add else None,
+    )
+    candidates.update(folder_only)
     skipped = [key for key in needed if key not in candidates or key in excluded]
     if skipped and not preview:
         raise FolderError(f"请核对频道成员状态、排除规则和分享权限：{skipped}")
     added = [key for key in add if key not in members and key not in skipped]
-    link_added = [key for key in add if invite and key not in shared and key not in skipped]
-    dropping = set(payload["remove"])
+    link_added = [key for key in add if invite and key not in shared and key not in skipped and key not in folder_only]
+    # 原链接尚不能接纳替换频道时，保留旧项，补齐权限重试时一起替换。
+    dropping = set() if folder_only else set(payload["remove"])
     deferred = []
     # 固定链接可能仅分享文件夹的一部分，两个范围都要各自保留最后一项。
     if shared and not link_added and dropping.issuperset(shared):
@@ -149,6 +157,7 @@ async def _sync(client, folder_id, payload, *, before_write):
     result = {
         "added": added, "removed": removed, "deferred_ids": deferred, "skipped_ids": skipped,
         "link_added": link_added, "link_removed": link_removed,
+        "link_skipped_ids": list(folder_only),
         "invite_url_unchanged": True if invite else None,
     }
     if preview or not (added or removed or link_added or link_removed):
@@ -288,7 +297,10 @@ class BuiltinFolders:
                     if changes != (payload["add"], payload["remove"]):
                         raise FolderError("频道绑定已变化，将重新计算增量", True)
 
-                return await _sync(client, job["folder_id"], payload, before_write=check_bindings)
+                return await _sync(
+                    client, job["folder_id"], payload, before_write=check_bindings,
+                    automatic_add=job["kind"] in ("bind", "completed"),
+                )
             # Telegram 创建接口没有幂等键。发送前持久化对照信息，超时重启先查结果。
             if job["creation_state"]:
                 return await self._recover_creation(client, job, payload)

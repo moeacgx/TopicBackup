@@ -1,6 +1,7 @@
 import asyncio
 import json
 import logging
+from collections import defaultdict
 from pathlib import Path
 import re
 import time
@@ -62,6 +63,8 @@ class ChannelService:
         self.telegram = telegram
         self._pending_channel_usernames: dict[int, dict[str, Any]] = {}
         self._standby_checks: dict[int, tuple[float, str]] = {}
+        # 不同话题可能同时选中同一备用频道，资料同步和取用需要与自动换绑互斥。
+        self.standby_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
         self._dialogs_checked_at = 0.0
 
     async def user_channel(self, client, chat_id: int) -> Channel:
@@ -135,9 +138,23 @@ class ChannelService:
         await self.db.set_standby_ready(chat_id, ready=not issue)
         self._standby_checks[chat_id] = (time.monotonic(), issue)
 
+    async def check_selected_standby(self, chat_id: int) -> tuple[bool, str | None]:
+        if not any(row["chat_id"] == chat_id for row in await self.list_standby()):
+            return False, "该备用频道已被占用、移除或权限待核对，请重新选择"
+        issue = await self._standby_issue(chat_id)
+        if not issue:
+            ok, error = await self.check_channel_access(chat_id)
+            if ok:
+                return True, None
+            issue = f"发帖探测失败：{error}"
+        await self._record_standby_check(chat_id, issue)
+        return False, issue
+
     async def next_ready_standby(self, should_stop) -> int | None:
         for row in await self.db.list_standby_channels(include_pending=True):
             chat_id = int(row["chat_id"])
+            if self.standby_locks[chat_id].locked():
+                continue
             checked_at, issue = self._standby_checks.get(chat_id, (0, ""))
             # 等待备用频道的任务每两秒都会被领取，避免反复探测同一个受限频道。
             if issue and time.monotonic() - checked_at < 60:
