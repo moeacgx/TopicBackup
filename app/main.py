@@ -107,7 +107,7 @@ async def lifespan(app: FastAPI):
 
     app.state.settings = settings_obj
     app.state.db = db
-    app.state.folder_sync = FolderSyncService(db)
+    app.state.folder_sync = FolderSyncService(db, telegram)
     app.state.folder_worker = FolderSyncWorker(app.state.folder_sync, telegram)
     app.state.telegram = telegram
     app.state.notification_settings = notification_settings_service

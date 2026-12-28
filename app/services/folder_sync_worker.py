@@ -6,6 +6,7 @@ import logging
 import time
 import uuid
 
+from app.folder_sync_store import applicable_changes, valid_ids
 from app.services.folder_api import FolderError
 
 logger = logging.getLogger(__name__)
@@ -69,21 +70,9 @@ class FolderSyncWorker:
             return False
         if job["kind"] == "link":
             return True
-        valid = set(await self.service.valid_ids(group_id))
         if job["kind"] == "folder":
-            return valid.issuperset(payload["chats"])
-        add = [channel for channel in payload["add"] if channel in valid]
-        remove = payload["remove"]
-        if remove:
-            # 同一频道可能被多个话题或同一文件夹的其他任务组共用。
-            bound = await self.db._fetch_one(
-                """SELECT 1 FROM topic_bindings b JOIN folder_config c USING(source_group_id)
-                   WHERE c.service_id=? AND c.user_id=? AND c.folder_id=? AND c.enabled=1
-                     AND b.active=1 AND b.failed_at IS NULL AND b.channel_chat_id=? LIMIT 1""",
-                (job["service_id"], payload["user_id"], job["folder_id"], remove[0]),
-            )
-            if bound:
-                remove = []
+            return set(await valid_ids(self.db, group_id)).issuperset(payload["chats"])
+        add, remove = await applicable_changes(self.db, job, payload)
         if not add and not remove:
             return False
         if add != payload["add"] or remove != payload["remove"]:
@@ -97,11 +86,9 @@ class FolderSyncWorker:
         if not await self.prepare(job, payload):
             await self.finish(job, "obsolete", "配置或频道绑定已变化")
             return
-        folder_path = f"/folders/{job['folder_id']}"
-        path = {"folder": "/folders", "link": folder_path + "/links"}.get(job["kind"], folder_path + "/sync")
         try:
             client = await self.service.client(job["service_id"])
-            result = await client.request(path, payload)
+            result = await client.write(job, payload)
             if job["kind"] == "folder" and (type(result.get("folder_id")) is not int or result["folder_id"] <= 0):
                 raise FolderError("服务未返回文件夹编号", True)
             if job["kind"] == "link" and not result.get("slug"):
@@ -114,7 +101,11 @@ class FolderSyncWorker:
                 raise FolderError("固定链接已变化，请核对原链接")
         except FolderError as exc:
             status = "retry" if exc.retryable and job["attempts"] < 7 else "failed"
-            await self.finish(job, status, str(exc))
+            await self.finish(job, status, str(exc), retry_after=exc.retry_after)
+            return
+        except Exception as exc:
+            # 单个异常请求不能一直占据队首，面板可核对后手动重试。
+            await self.finish(job, "failed", f"同步请求异常（{type(exc).__name__}）")
             return
         summary = {k: result[k] for k in ("folder_id", "slug", "url", "added", "removed", "link_added",
                                            "link_removed", "skipped_ids", "deferred_ids") if k in result}
@@ -144,9 +135,10 @@ class FolderSyncWorker:
                        updated_at=CURRENT_TIMESTAMP WHERE id=?""", (row["id"],),
                 )
 
-    async def finish(self, job, status, detail, result=None):
+    async def finish(self, job, status, detail, result=None, *, retry_after=0):
         now = int(time.time())
-        due = now + min(900, 10 * 2 ** job["attempts"]) if status == "retry" else 0
+        delay = max(retry_after, min(900, 10 * 2 ** job["attempts"]))
+        due = now + delay if status == "retry" else 0
         notice = None
         if status in ("failed", "partial"):
             config = await self.service.config(job["source_group_id"])

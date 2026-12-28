@@ -22,7 +22,8 @@ router = APIRouter(
 
 class Connection(BaseModel):
     service_id: str
-    root: str
+    mode: Literal["builtin", "remote"] = "remote"
+    root: str = ""
     token: SecretStr = SecretStr("")
 
 
@@ -60,12 +61,12 @@ async def read_connection(service: FolderSyncService = Depends(get_service)):
 
 @router.put("/service")
 async def save_connection(payload: Connection, service: FolderSyncService = Depends(get_service)):
-    return await service.configure(payload.root, payload.token.get_secret_value().strip(), payload.service_id)
+    return await service.configure(payload)
 
 
 @router.post("/test")
 async def test_connection(payload: Connection, service: FolderSyncService = Depends(get_service)):
-    return await service.configure(payload.root, payload.token.get_secret_value().strip(), payload.service_id, test=True)
+    return await service.configure(payload, test=True)
 
 
 @router.get("/accounts")

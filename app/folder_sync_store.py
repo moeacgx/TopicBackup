@@ -32,6 +32,17 @@ CREATE TABLE IF NOT EXISTS folder_config (
     notify_failure INTEGER NOT NULL
 );
 
+-- 保留旧版按四列写入的连接表。内置模式下旧版也不能用远程凭据投递内置任务。
+CREATE TABLE IF NOT EXISTS folder_mode (
+    id INTEGER PRIMARY KEY CHECK(id=1),
+    mode TEXT NOT NULL CHECK(mode IN ('builtin', 'remote')),
+    inactive_root TEXT NOT NULL DEFAULT '',
+    inactive_token TEXT NOT NULL DEFAULT ''
+);
+INSERT OR IGNORE INTO folder_mode(id, mode)
+SELECT id, CASE WHEN token<>'' OR EXISTS (SELECT 1 FROM folder_config) THEN 'remote'
+                ELSE 'builtin' END FROM folder_service;
+
 CREATE TABLE IF NOT EXISTS folder_jobs (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
     source_group_id INTEGER NOT NULL REFERENCES source_groups(id) ON DELETE CASCADE,
@@ -68,6 +79,30 @@ SELECT DISTINCT channel_chat_id FROM topic_bindings
 WHERE source_group_id=? AND active=1 AND failed_at IS NULL AND folder_pending_old_id IS NULL
 ORDER BY channel_chat_id
 """
+
+
+async def valid_ids(db, group_id):
+    rows = await db._fetch_all(VALID_CHANNELS, (group_id,))
+    return [row["channel_chat_id"] for row in rows]
+
+
+async def applicable_changes(db, job, payload):
+    """出队和内置写入前按当前绑定核对同一份增量。"""
+    add, remove = payload["add"], payload["remove"]
+    if add:
+        valid = set(await valid_ids(db, job["source_group_id"]))
+        add = [channel for channel in add if channel in valid]
+    if remove:
+        # 同一频道可能被多个话题或同一文件夹的其他任务组共用。
+        bound = await db._fetch_one(
+            """SELECT 1 FROM topic_bindings b JOIN folder_config c USING(source_group_id)
+               WHERE c.service_id=? AND c.user_id=? AND c.folder_id=? AND c.enabled=1
+                 AND b.active=1 AND b.failed_at IS NULL AND b.channel_chat_id=? LIMIT 1""",
+            (job["service_id"], payload["user_id"], job["folder_id"], remove[0]),
+        )
+        if bound:
+            remove = []
+    return add, remove
 
 
 def sync_payload(config, add, remove):

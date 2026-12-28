@@ -136,6 +136,7 @@ class Database:
             )
             await self._ensure_column(conn, "recovery_queue", "folder_revision", "TEXT")
             await conn.executescript(folder_sync_store.SCHEMA)
+            await self._ensure_column(conn, "folder_jobs", "creation_state", "TEXT")
             migrate_bindings = await self._ensure_column(conn, "topic_bindings", "folder_pending_old_id", "INTEGER")
             await self._ensure_column(conn, "channels", "admin_check_at", "TEXT")
             await self._ensure_column(conn, "channels", "username", "TEXT")
@@ -312,6 +313,19 @@ class Database:
     @staticmethod
     def _now() -> str:
         return datetime.now(timezone.utc).isoformat(timespec="seconds")
+
+    async def save_folder_service(self, mode: str, root: str, token: str, service_id: str) -> None:
+        """同时切换任务目标和凭据，远程凭据仅保留一份。"""
+        async with self._write_lock, aiosqlite.connect(self.db_path) as conn:
+            await conn.execute(
+                "UPDATE folder_service SET root=?, token=?, service_id=? WHERE id=1",
+                (root, token if mode == "remote" else "", service_id),
+            )
+            await conn.execute(
+                "UPDATE folder_mode SET mode=?, inactive_root=?, inactive_token=? WHERE id=1",
+                (mode, root if mode == "builtin" else "", token if mode == "builtin" else ""),
+            )
+            await conn.commit()
 
     async def set_setting(self, key: str, value: str) -> None:
         now = self._now()
