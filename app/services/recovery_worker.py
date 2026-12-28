@@ -4,8 +4,8 @@ import logging
 from dataclasses import dataclass
 
 from app.config import Settings
-from app.db import Database
-from app.services.channel_service import ChannelService
+from app.db import Database, RecoveryConflictError
+from app.services.channel_service import ChannelService, is_channel_permission_error
 from app.services.channel_usernames import topic_lock_guard, topic_username_rule
 from app.services.clone_service import CloneService
 from app.services.notification_messages import (
@@ -159,38 +159,36 @@ class RecoveryWorker:
 
                     new_channel_id = expected_channel_id
                     if not assigned_channel:
-                        standby_channel = await self.db.get_next_available_standby_channel()
-                        if not standby_channel:
+                        # 旧版可能已将发帖受限的频道排队，不能据此继续消耗备用频道。
+                        if is_channel_permission_error(job.get("reason")):
+                            reason = "原频道权限待核对，已停止自动换绑，请检查 Bot 和用户账号的发帖权限"
+                            await self.db.mark_recovery_stopped(queue_id, summary=reason)
+                            return RecoveryRunResult(True, "stopped", queue_id, reason)
+                        standby_id = await self.channel_service.next_ready_standby(recovery_stop_requested)
+                        if await recovery_stop_requested():
+                            raise RuntimeError("任务已手动停止")
+                        if standby_id is None:
                             raise RuntimeError("没有可用备用频道")
 
-                        new_channel_id = int(standby_channel["chat_id"])
-                        await self.db.consume_standby_channel(new_channel_id)
+                        new_channel_id = standby_id
+                        username_required = topic_username_rule(topic)["enabled"]
                         # 只替换当前话题的绑定，其他共用旧频道的话题仍须各自恢复。
                         await self.db.upsert_binding(
                             source_group_id=source_group_id,
                             topic_id=topic_id,
                             channel_chat_id=new_channel_id,
                             start_kind="restore",
-                        )
-                        username_required = (
-                            new_channel_id != old_channel_id and topic_username_rule(topic)["enabled"]
-                        )
-                        await self.db.mark_recovery_assigned_channel(
-                            queue_id, new_channel_id, username_required=username_required
+                            standby_queue_id=queue_id,
+                            username_required=username_required,
                         )
 
-                    if new_channel_id != old_channel_id:
+                    # 资料同步与消息断点独立，第一条消息失败后重试也无需重复上传头像。
+                    if new_channel_id != old_channel_id and job.get("profile_channel_id") != new_channel_id:
                         await self.channel_service.apply_topic_profile(
                             channel_chat_id=new_channel_id,
-                            topic_title=str(topic.get("title") or topic_id),
+                            topic_title=topic_title,
                             topic_avatar_path=str(topic.get("avatar_path") or ""),
-                        )
-                    else:
-                        logger.info(
-                            "恢复任务命中同频道(old==new)，跳过频道资料同步: queue_id=%s topic_id=%s channel=%s",
-                            queue_id,
-                            topic_id,
-                            new_channel_id,
+                            recovery_queue_id=queue_id,
                         )
 
                     if await recovery_stop_requested():
@@ -386,10 +384,10 @@ class RecoveryWorker:
                     )
                     return RecoveryRunResult(True, "stopped", queue_id, "恢复任务已停止")
 
-                if "没有可用备用频道" in error_text:
+                if "没有可用备用频道" in error_text or isinstance(exc, RecoveryConflictError):
                     await self.db.mark_recovery_waiting_standby(
                         queue_id=queue_id,
-                        summary="等待备用频道补充后自动继续",
+                        summary="等待补充备用频道或完善 Bot 和用户账号权限后自动继续",
                     )
                     logger.info(
                         "恢复任务等待备用频道(queue_id=%s, source_group_id=%s, topic_id=%s)",

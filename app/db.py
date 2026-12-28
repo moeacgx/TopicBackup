@@ -126,6 +126,7 @@ class Database:
                     range_mode TEXT NOT NULL DEFAULT 'auto',
                     range_start INTEGER NOT NULL DEFAULT 0,
                     range_end INTEGER,
+                    profile_channel_id INTEGER,
                     username_required INTEGER NOT NULL DEFAULT 0,
                     username_result TEXT,
                     last_error TEXT,
@@ -207,6 +208,16 @@ class Database:
                 "INTEGER NOT NULL DEFAULT 0",
             )
             await self._ensure_column(conn, "recovery_queue", "username_result", "TEXT")
+            if await self._ensure_column(conn, "recovery_queue", "profile_channel_id", "INTEGER"):
+                # 旧任务即使在第一条消息失败，也已完成频道资料同步。仅按明确的阶段证据补记。
+                await conn.execute(
+                    """
+                    UPDATE recovery_queue SET profile_channel_id=new_channel_chat_id
+                    WHERE new_channel_chat_id<>old_channel_chat_id
+                      AND (last_cloned_message_id>0 OR username_result IS NOT NULL
+                           OR last_error LIKE '单条克隆失败:%' OR last_error LIKE '相册克隆失败:%')
+                    """
+                )
             # 升级前已换绑但尚未克隆完成的频道也要排除在初始化之外。
             if migrate_bindings:
                 await conn.execute(
@@ -644,6 +655,8 @@ class Database:
         *,
         start_kind: str = "bind",
         started_at: str | None = None,
+        standby_queue_id: int | None = None,
+        username_required: bool = False,
     ) -> dict[str, Any]:
         now = self._now()
         revision = uuid.uuid4().hex
@@ -665,6 +678,32 @@ class Database:
                     existing_row = await cur.fetchone()
                     await cur.close()
                     existing = dict(existing_row) if existing_row else None
+
+                    if standby_queue_id is not None:
+                        # 权限探测期间可能移除备用频道或停止任务，取用、换绑、记录目标必须一起提交。
+                        if not existing or not existing["active"]:
+                            raise RecoveryConflictError("话题绑定已变更")
+                        assignment = await conn.execute(
+                            """
+                            UPDATE recovery_queue SET new_channel_chat_id=?, username_required=?, updated_at=?
+                            WHERE id=? AND status='running' AND new_channel_chat_id IS NULL
+                              AND source_group_id=? AND topic_id=? AND old_channel_chat_id=?
+                            """,
+                            (channel_chat_id, int(username_required), now, standby_queue_id,
+                             source_group_id, topic_id, existing["channel_chat_id"]),
+                        )
+                        if assignment.rowcount != 1:
+                            raise RecoveryConflictError("恢复任务已变更")
+                        claimed = await conn.execute(
+                            """
+                            UPDATE channels SET consumed_at=?
+                            WHERE chat_id=? AND is_standby=1 AND in_use=0
+                              AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=? AND active=1)
+                            """,
+                            (now, channel_chat_id, channel_chat_id),
+                        )
+                        if claimed.rowcount != 1:
+                            raise RecoveryConflictError("备用频道已移除或已被占用")
 
                     if existing and int(existing["channel_chat_id"]) == int(channel_chat_id):
                         # 同频道重绑/保存设置/暂停后恢复：只恢复 active，不改写生命周期时间。
@@ -963,7 +1002,11 @@ class Database:
 
     async def list_standby_channels(self) -> list[dict[str, Any]]:
         return await self._fetch_all(
-            "SELECT * FROM channels WHERE is_standby=1 AND in_use=0 ORDER BY id ASC"
+            """
+            SELECT * FROM channels WHERE is_standby=1 AND in_use=0
+              AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=channels.chat_id AND active=1)
+            ORDER BY id ASC
+            """
         )
 
     async def reset_available_standby_channels(self) -> None:
@@ -973,18 +1016,15 @@ class Database:
         )
 
     async def delete_channel(self, chat_id: int) -> None:
-        await self._execute("DELETE FROM channels WHERE chat_id=?", (chat_id,))
+        await self._execute(
+            """DELETE FROM channels WHERE chat_id=?
+               AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=? AND active=1)""",
+            (chat_id, chat_id),
+        )
 
     async def clear_standby_channels(self) -> None:
         # 清空备用池时同步清理所有未占用频道缓存，避免旧缓存在后续校验中回灌。
         await self._execute("DELETE FROM channels WHERE in_use=0")
-
-    async def consume_standby_channel(self, chat_id: int) -> None:
-        now = self._now()
-        await self._execute(
-            "UPDATE channels SET is_standby=0, in_use=1, consumed_at=?, updated_at=? WHERE chat_id=?",
-            (now, now, chat_id),
-        )
 
     async def mark_channel_last_seen(
         self,
@@ -2048,7 +2088,7 @@ class Database:
                     JOIN source_groups s ON s.id = q.source_group_id
                     WHERE q.status IN ('pending','waiting_standby')
                       AND s.enabled = 1
-                    ORDER BY q.id ASC
+                    ORDER BY (q.new_channel_chat_id IS NULL), q.id ASC
                     LIMIT 1
                     """
                 )
@@ -2147,6 +2187,13 @@ class Database:
             WHERE id=?
             """,
             (new_channel_chat_id, 1 if username_required else 0, self._now(), queue_id),
+        )
+
+    async def mark_recovery_profile_applied(self, queue_id: int, channel_chat_id: int) -> None:
+        await self._execute(
+            """UPDATE recovery_queue SET profile_channel_id=new_channel_chat_id, updated_at=?
+               WHERE id=? AND new_channel_chat_id=?""",
+            (self._now(), queue_id, channel_chat_id),
         )
 
     async def mark_recovery_username_result(
@@ -2277,19 +2324,9 @@ class Database:
             SET status='waiting_standby',
                 last_error=?,
                 updated_at=?
-            WHERE id=?
+            WHERE id=? AND status='running'
             """,
             (summary[:500], self._now(), queue_id),
-        )
-
-    async def get_next_available_standby_channel(self) -> dict[str, Any] | None:
-        return await self._fetch_one(
-            """
-            SELECT * FROM channels
-            WHERE is_standby=1 AND in_use=0
-            ORDER BY id ASC
-            LIMIT 1
-            """
         )
 
     async def get_binding_by_channel(self, channel_chat_id: int) -> list[dict[str, Any]]:

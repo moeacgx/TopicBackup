@@ -11,6 +11,7 @@ from app.services.channel_usernames import (
     UsernameRuleError,
     normalize_username_rule,
     topic_lock_guard,
+    validate_username_preview,
 )
 from app.services.notification_messages import channel_username_notice
 from app.services.telegram_links import build_channel_url, extract_public_username
@@ -27,9 +28,18 @@ class BindRequest(BaseModel):
     auto_username_enabled: bool | None = None
     auto_username_pattern: str | None = None
     auto_username_retries: Any = None
-    apply_username_to_current: bool = False
     expected_binding_revision: str | None = None
     expected_channel_chat_id: int | None = None
+
+
+class RenameChannelRequest(BaseModel):
+    source_group_id: int
+    topic_id: int
+    expected_binding_revision: str
+    expected_channel_chat_id: int
+    pattern: str
+    retries: int
+    candidate: str
 
 
 class BindingActiveRequest(BaseModel):
@@ -57,7 +67,7 @@ async def _resolve_bind_channel(state, channel_ref: str) -> tuple[int, str, str]
     return channel_chat_id, channel_title, channel_username
 
 
-async def _checked_binding(db, payload: BindRequest) -> dict[str, Any] | None:
+async def _checked_binding(db, payload: BindRequest | RenameChannelRequest) -> dict[str, Any] | None:
     binding = await db.get_binding(payload.source_group_id, payload.topic_id)
     revision = (binding or {}).get("binding_revision") or ""
     if payload.expected_binding_revision is not None and revision != payload.expected_binding_revision:
@@ -280,11 +290,7 @@ async def bind_topic(payload: BindRequest, request: Request):
                 topic_id=payload.topic_id,
             )
 
-        should_apply_username = bool(
-            rule["enabled"]
-            and (not same_target or bool(payload.apply_username_to_current))
-        )
-        if not should_apply_username:
+        if same_target or not rule["enabled"]:
             username_result = {
                 "attempted": False,
                 "ok": True,
@@ -366,6 +372,42 @@ async def bind_topic(payload: BindRequest, request: Request):
             "channel_url": build_channel_url(channel_chat_id, final_username),
             "username_result": username_result,
         }
+
+
+@router.post("/username")
+async def rename_bound_channel(payload: RenameChannelRequest, request: Request):
+    state = get_state(request)
+    try:
+        rule = normalize_username_rule(enabled=True, pattern=payload.pattern, retries=payload.retries)
+        validate_username_preview(rule["pattern"], payload.candidate)
+    except UsernameRuleError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+
+    async with topic_lock_guard(state.db, payload.source_group_id, payload.topic_id):
+        binding = await _checked_binding(state.db, payload)
+        channel_id = payload.expected_channel_chat_id
+        if not binding or not binding["active"] or binding["channel_chat_id"] != channel_id:
+            raise HTTPException(status_code=409, detail="当前频道绑定已变化，请刷新后重新确认")
+        topic = await state.db.get_topic(payload.source_group_id, payload.topic_id)
+        if not topic:
+            raise HTTPException(status_code=404, detail="话题不存在")
+        source_group = await state.db.get_source_group_by_id(payload.source_group_id)
+        # 单次改名不经过绑定流程，避免同步标题、头像或保存尚未提交的自动规则。
+        try:
+            async with state.telegram.user_session() as client:
+                channel = await state.channel_service.user_channel(client, channel_id)
+                previous = extract_public_username(channel)
+                result = await state.channel_service.set_channel_username(
+                    channel_id, rule, current_username=previous, channel_entity=channel,
+                    first_candidate=payload.candidate,
+                )
+        except Exception as exc:
+            raise HTTPException(status_code=400, detail="无法修改用户名，请核对用户登录状态及频道权限") from exc
+    await _notify_username_result(
+        state, topic=topic, source_group=source_group, channel_chat_id=channel_id,
+        channel_title=channel.title, channel_username=previous, username_result=result,
+    )
+    return {"ok": result["ok"], "username_result": result}
 
 
 @router.post("/preview")

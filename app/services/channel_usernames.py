@@ -113,6 +113,25 @@ def validate_username_rule(
     _validate_final_username(sample)
 
 
+def validate_username_preview(pattern: str, candidate: str) -> None:
+    """首个候选使用面板确认的预览，按已校验的模板核对变量及固定文本。"""
+    _validate_final_username(candidate)
+    expanded = _expand_username_pattern(pattern)
+    parts = []
+    offset = 0
+    for match in _PLACEHOLDER_RE.finditer(expanded):
+        parts.append(re.escape(expanded[offset:match.start()]))
+        if match.group(0) == "{时间戳}":
+            parts.append("[0-9]{10}")
+        else:
+            alphabet = "[a-z]" if match.group(1) == "字母" else "[0-9]"
+            parts.append(alphabet + "{" + (match.group(2) or "1") + "}")
+        offset = match.end()
+    parts.append(re.escape(expanded[offset:]))
+    if not re.fullmatch("".join(parts), candidate):
+        raise UsernameRuleError("用户名与模板不匹配，请重新生成预览")
+
+
 def normalize_username_rule(
     *,
     enabled: bool | None = None,
@@ -255,6 +274,8 @@ def describe_username_error(exc: BaseException) -> tuple[str, str]:
         return "channel_limit", "账号加入的频道数量已达上限，无法修改频道用户名"
     if (
         "chatadminrequired" in low_name
+        or "chatrestricted" in low_name
+        or "chat_restricted" in low
         or "channelprivate" in low_name
         or "usernotparticipant" in low_name
         or "chatwriteforbidden" in low_name

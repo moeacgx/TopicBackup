@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
 
 from app.deps import get_state, require_panel_auth
+from app.services.channel_service import is_channel_permission_error
 
 router = APIRouter(prefix="/api/channels", tags=["channels"], dependencies=[Depends(require_panel_auth)])
 
@@ -65,7 +66,10 @@ async def refresh_standby(request: Request):
 @router.get("/banned")
 async def list_banned(request: Request):
     state = get_state(request)
-    return await state.db.list_banned_channels()
+    rows = await state.db.list_banned_channels()
+    for row in rows:
+        row["permission_issue"] = is_channel_permission_error(row.get("reason"))
+    return rows
 
 
 @router.post("/banned/clear")
