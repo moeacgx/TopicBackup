@@ -83,6 +83,20 @@ class ChannelService:
             raise ValueError("当前用户无法访问目标频道")
         return channel
 
+    async def user_post_issue(self, chat_id: int) -> str:
+        """主账号能读取公开频道，也可能尚未加入或没有发帖权限。"""
+        try:
+            with fail_on_flood_wait():
+                async with asyncio.timeout(20), self.telegram.user_session() as client:
+                    channel = await self.user_channel(client, chat_id)
+        except (ValueError, tg_errors.UserNotParticipantError, tg_errors.ChannelPrivateError):
+            return "主账号未加入或无法访问该频道，请先加入并授予发布消息权限"
+        if channel.left:
+            return "主账号尚未加入该频道，请先加入并授予发布消息权限"
+        if not channel.creator and not (channel.admin_rights and channel.admin_rights.post_messages):
+            return "主账号已加入，请授予发布消息权限"
+        return ""
+
     async def _standby_issue(self, chat_id: int) -> str:
         """Bot 负责探测及改资料，登录的用户负责历史克隆和实时发帖。"""
         actor = "Bot"
@@ -90,18 +104,18 @@ class ChannelService:
             with fail_on_flood_wait():
                 async with asyncio.timeout(20):
                     bot_channel = await self.telegram.bot_client.get_entity(chat_id)
+                    if getattr(bot_channel, "left", False):
+                        return "请先将 Bot 加入频道并设为管理员"
                     rights = getattr(bot_channel, "admin_rights", None)
                     if not getattr(bot_channel, "creator", False):
                         if not rights or not rights.post_messages:
                             return "请授予 Bot 发布消息权限"
                         if not rights.change_info:
                             return "请授予 Bot 修改频道信息权限"
-                    actor = "用户账号"
-                    async with self.telegram.user_session() as client:
-                        channel = await self.user_channel(client, chat_id)
-                        rights = getattr(channel, "admin_rights", None)
-                        if not getattr(channel, "creator", False) and not (rights and rights.post_messages):
-                            return "请授予当前登录的用户账号发布消息权限"
+            actor = "主账号"
+            issue = await self.user_post_issue(chat_id)
+            if issue:
+                return issue
         except (TimeoutError, ConnectionError):
             return f"{actor}权限检查超时，请稍后重试"
         except tg_errors.FloodWaitError:
@@ -117,8 +131,12 @@ class ChannelService:
         )
         return ""
 
+    async def _record_standby_check(self, chat_id: int, issue: str) -> None:
+        await self.db.set_standby_ready(chat_id, ready=not issue)
+        self._standby_checks[chat_id] = (time.monotonic(), issue)
+
     async def next_ready_standby(self, should_stop) -> int | None:
-        for row in await self.db.list_standby_channels():
+        for row in await self.db.list_standby_channels(include_pending=True):
             chat_id = int(row["chat_id"])
             checked_at, issue = self._standby_checks.get(chat_id, (0, ""))
             # 等待备用频道的任务每两秒都会被领取，避免反复探测同一个受限频道。
@@ -133,10 +151,11 @@ class ChannelService:
                 # 仅在准备取用时沿用绑定的发送探测，刷新备用池不向频道发消息。
                 ok, error = await self.check_channel_access(chat_id)
                 if ok:
+                    await self.db.set_standby_ready(chat_id, ready=True)
                     self._standby_checks.pop(chat_id, None)
                     return chat_id
                 issue = f"发帖探测失败：{error}"
-            self._standby_checks[chat_id] = (time.monotonic(), issue)
+            await self._record_standby_check(chat_id, issue)
             logger.warning("跳过备用频道，保留在池中: channel=%s reason=%s", chat_id, issue)
             if self.is_transient_probe_error_text(issue):
                 break
@@ -150,18 +169,19 @@ class ChannelService:
                 "discovered": 0,
                 "checked_permissions": 0,
                 "skipped_permission_checks": 0,
-                "standby_count": len(await self.db.list_standby_channels()),
+                "standby_count": 0,
                 "warning": "Bot 未登录，无法校验备用频道权限",
             }
 
-        standby_channels = await self.db.list_standby_channels()
+        standby_channels = await self.db.list_standby_channels(include_pending=True)
         if standby_channels and not await self.telegram.is_user_authorized():
             self._standby_checks.clear()
             return {
                 "scanned_channels": 0,
-                "standby_count": len(standby_channels),
+                "standby_count": 0,
                 "warning": "请先登录 Telegram 用户账号，再检查备用频道权限",
             }
+        self._dialogs_checked_at = 0.0
         for row in standby_channels:
             chat_id = int(row["chat_id"])
             issue = await self._standby_issue(chat_id)
@@ -169,17 +189,18 @@ class ChannelService:
             # 只读权限检查无法推翻刚发生的实际发帖失败。
             if not issue and previous.startswith("发帖探测失败") and time.monotonic() - checked_at < 60:
                 continue
-            self._standby_checks[chat_id] = (time.monotonic(), issue)
+            await self._record_standby_check(chat_id, issue)
 
-        current = await self.list_standby()
+        current = await self.list_standby(include_pending=True)
+        ready = sum(row["is_standby"] == 1 for row in current)
         return {
             "scanned_channels": len(standby_channels),
             "discovered": len(current),
             "removed": 0,
             "checked_permissions": len(standby_channels),
             "skipped_permission_checks": 0,
-            "standby_count": len(current),
-            "blocked": sum(bool(row.get("standby_issue")) for row in current),
+            "standby_count": ready,
+            "blocked": len(current) - ready,
         }
 
     async def add_standby_channels_batch(self, refs_text: str) -> dict[str, Any]:
@@ -220,21 +241,28 @@ class ChannelService:
                     raise ValueError("Bot 不是该频道管理员，请先在 Telegram 里设置 Bot 为管理员")
 
                 active_bindings = await self.db.get_binding_by_channel(chat_id)
+                if active_bindings:
+                    raise ValueError("频道已绑定话题，不能作为备用频道")
+                issue = await self._standby_issue(chat_id)
                 existed = await self.db.get_channel(chat_id)
-                await self.db.upsert_channel(
+                saved = await self.db.upsert_channel(
                     chat_id=chat_id,
                     title=title,
-                    is_standby=not bool(active_bindings),
-                    in_use=bool(active_bindings),
+                    is_standby=not issue,
+                    pending_standby=bool(issue),
                     admin_check_at=now_iso,
                     username=username or None,
                     username_checked=True,
                 )
-                if existed:
+                if not saved["is_standby"] or saved["in_use"]:
+                    raise ValueError("频道已被占用，请刷新后核对")
+                self._standby_checks[chat_id] = (time.monotonic(), issue)
+                if issue:
+                    failed.append({"ref": ref, "error": f"已列为待核对，{issue}"})
+                elif existed:
                     updated += 1
                 else:
                     added += 1
-                self._standby_checks.pop(chat_id, None)
             except Exception as exc:
                 failed.append({"ref": ref, "error": str(exc)})
 
@@ -263,7 +291,7 @@ class ChannelService:
                 "error": f"频道 {chat_id} 正在绑定使用，不能从备用池删除",
             }
 
-        if int(channel_row.get("is_standby", 0)) != 1:
+        if int(channel_row.get("is_standby", 0)) not in (1, 2):
             return {
                 "ok": False,
                 "removed": False,
@@ -1095,11 +1123,15 @@ class ChannelService:
         return True, None
 
     async def list_channels(self) -> list[dict[str, Any]]:
-        return await self.db.list_channels()
+        rows = await self.db.list_channels()
+        for row in rows:
+            row["is_standby"] = int(row["is_standby"] == 1)
+        return rows
 
-    async def list_standby(self) -> list[dict[str, Any]]:
-        rows = await self.db.list_standby_channels()
+    async def list_standby(self, *, include_pending: bool = False) -> list[dict[str, Any]]:
+        rows = await self.db.list_standby_channels(include_pending=include_pending)
         for row in rows:
             check = self._standby_checks.get(int(row["chat_id"]))
             row["standby_issue"] = check[1] if check else None
-        return rows
+            row["is_standby"] = int(row["is_standby"] == 1 and row["standby_issue"] == "")
+        return rows if include_pending else [row for row in rows if row["is_standby"]]

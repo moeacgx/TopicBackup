@@ -955,6 +955,7 @@ class Database:
         admin_check_at: str | None = None,
         username: str | None = None,
         username_checked: bool = False,
+        pending_standby: bool = False,
     ) -> dict[str, Any]:
         now = self._now()
         consumed_at = now if consumed else None
@@ -978,12 +979,15 @@ class Database:
                 admin_check_at=COALESCE(excluded.admin_check_at, channels.admin_check_at),
                 last_seen_at=excluded.last_seen_at,
                 updated_at=excluded.updated_at
+            WHERE excluded.is_standby=0 OR NOT EXISTS (
+                SELECT 1 FROM topic_bindings WHERE channel_chat_id=excluded.chat_id AND active=1
+            )
             """,
             (
                 chat_id,
                 title,
                 (username or "").strip().lstrip("@") or None,
-                1 if is_standby else 0,
+                2 if pending_standby else int(is_standby),
                 1 if in_use else 0,
                 consumed_at,
                 admin_check_at,
@@ -1000,13 +1004,23 @@ class Database:
     async def list_channels(self) -> list[dict[str, Any]]:
         return await self._fetch_all("SELECT * FROM channels ORDER BY id DESC")
 
-    async def list_standby_channels(self) -> list[dict[str, Any]]:
+    async def list_standby_channels(self, *, include_pending: bool = False) -> list[dict[str, Any]]:
+        # 沿用原整数列，0 为非备用、1 为可取用、2 为等待双账号权限核对。
         return await self._fetch_all(
             """
-            SELECT * FROM channels WHERE is_standby=1 AND in_use=0
+            SELECT * FROM channels WHERE (is_standby=1 OR (? AND is_standby=2)) AND in_use=0
               AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=channels.chat_id AND active=1)
             ORDER BY id ASC
-            """
+            """,
+            (include_pending,),
+        )
+
+    async def set_standby_ready(self, chat_id: int, ready: bool) -> None:
+        await self._execute(
+            """UPDATE channels SET is_standby=?, updated_at=?
+               WHERE chat_id=? AND in_use=0 AND is_standby=?
+                 AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=? AND active=1)""",
+            (1 if ready else 2, self._now(), chat_id, 2 if ready else 1, chat_id),
         )
 
     async def reset_available_standby_channels(self) -> None:

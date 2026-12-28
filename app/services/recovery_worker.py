@@ -158,7 +158,14 @@ class RecoveryWorker:
                         return RecoveryRunResult(True, "stopped", queue_id, reason)
 
                     new_channel_id = expected_channel_id
-                    if not assigned_channel:
+                    if assigned_channel:
+                        # 已分配任务、旧版失败重试和手动回补也要复核主账号，避免空耗重试次数。
+                        issue = await self.channel_service.user_post_issue(new_channel_id)
+                        if issue:
+                            reason = f"{issue}，完成后请从断点继续"
+                            await self.db.mark_recovery_stopped(queue_id, summary=reason)
+                            return RecoveryRunResult(True, "stopped", queue_id, reason)
+                    else:
                         # 旧版可能已将发帖受限的频道排队，不能据此继续消耗备用频道。
                         if is_channel_permission_error(job.get("reason")):
                             reason = "原频道权限待核对，已停止自动换绑，请检查 Bot 和用户账号的发帖权限"

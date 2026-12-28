@@ -492,7 +492,7 @@ async function loadAll() {
     ["sourceGroups", "/api/source-groups"],
     ["topics", "/api/topics"],
     ["bindings", "/api/bindings"],
-    ["standby", "/api/channels/standby"],
+    ["standby", "/api/channels/standby?include_pending=true"],
     ["queue", "/api/queue/recovery"],
     ["banned", "/api/channels/banned"],
     ["folderConnection", "/api/folder-sync/service"],
@@ -1392,21 +1392,23 @@ function renderMappingRow(group, topic) {
 
 function renderStandbyPage() {
   const list = state.standby || [];
-  const rows = list
+  const ready = list.filter(item => item.is_standby === 1);
+  const pending = list.filter(item => item.is_standby !== 1);
+  const rows = channels => channels
     .map((item, index) => {
       const title = String(item.title || `频道 ${item.chat_id}`);
       const username = item.username ? ` · @${item.username}` : "";
       const issue = item.standby_issue;
-      const status = issue == null ? "待检查" : issue ? "待核对" : "权限通过";
+      const status = item.is_standby ? "权限通过" : issue ? "待核对" : "待检查";
       return `
         <div class="row">
           <span class="avatar sky">${icon("plane")}</span>
           <div class="grow">
             <strong>${esc(title)}</strong>
-            <small>取用顺序 ${index + 1}${esc(username)}</small>
+            <small>${item.is_standby ? `取用顺序 ${index + 1}` : `频道 ID ${esc(item.chat_id)}`}${esc(username)}</small>
             ${issue ? `<small>${esc(issue)}</small>` : ""}
           </div>
-          <span class="${issue ? "tag" : "status"}">${status}</span>
+          <span class="${item.is_standby ? "status" : "tag"}">${status}</span>
           <button type="button" class="icon" data-action="standby-remove" data-chat-id="${esc(item.chat_id)}" aria-label="移除 ${esc(title)}">${icon("trash")}</button>
         </div>
       `;
@@ -1414,10 +1416,12 @@ function renderStandbyPage() {
     .join("");
   return (
     pageHeader(
-      `备用频道 ${list.length} 个，按顺序取用权限正常的频道`,
+      `可用备用频道 ${ready.length} 个，按顺序取用`,
       `<button type="button" class="primary" data-action="standby-add">${icon("plus")}添加频道</button>`
     ) +
-    `<div class="box">${rows || `<div class="empty">暂无可用频道，添加后可自动换绑。</div>`}</div>
+    `<div class="box">${rows(ready) || `<div class="empty">暂无可用频道，请确认主账号和 Bot 均已加入并具备发布消息权限。</div>`}</div>
+    ${pending.length ? `<div class="box"><strong>等待权限核对 · ${pending.length}</strong>
+      <small>补齐权限后会自动复查，也可以点击「检查可用性」。</small>${rows(pending)}</div>` : ""}
     <div class="between">
       <button type="button" class="link" data-action="standby-check">${icon("refresh")}检查可用性</button>
       <button type="button" class="muted" data-action="standby-organize">批量整理</button>

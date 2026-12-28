@@ -22,9 +22,9 @@ async def list_channels(request: Request):
 
 
 @router.get("/standby")
-async def list_standby(request: Request):
+async def list_standby(request: Request, include_pending: bool = False):
     state = get_state(request)
-    return await state.channel_service.list_standby()
+    return await state.channel_service.list_standby(include_pending=include_pending)
 
 
 @router.post("/standby/batch")
