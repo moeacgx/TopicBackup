@@ -219,6 +219,12 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
         channel_title = (getattr(entity, "title", None) or str(channel_chat_id)).strip()
         channel_username = extract_public_username(entity)
 
+        try:
+            issue = await state.channel_service.user_post_issue(channel_chat_id)
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail="暂时无法核对主账号权限，请稍后重试") from exc
+        if issue:
+            raise HTTPException(status_code=400, detail=issue)
         ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)
         if not ok:
             raise HTTPException(

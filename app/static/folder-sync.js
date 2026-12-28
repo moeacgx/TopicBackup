@@ -11,7 +11,6 @@ function folderServiceFields(saved) {
     <div class="modes" role="group" aria-label="同步模式">${modes}</div>
     <div data-folder-mode="builtin" ${builtin ? "" : "hidden"}>
       <div id="folderAccount">${folderAccountHtml()}</div>
-      <p class="muted">直接使用 TopicBackup 的 Telegram 用户账号，在任务组中选择文件夹和分享链接。</p>
     </div>
     <div data-folder-mode="remote" ${builtin ? "hidden" : ""}>
     <label class="field">服务根地址<input data-input="folder-root" type="url" value="${esc(saved.root)}" autocomplete="off"></label>
@@ -22,7 +21,21 @@ function folderServiceFields(saved) {
       <button class="outline" type="button" data-action="folder-test">测试连接</button>
       <button class="primary" type="button" data-action="folder-save">保存设置</button>
     </div>
+    <div class="line under folder-target">
+      ${folderGroupEntry()}
+    </div>
   </div>`;
+}
+
+function folderGroupEntry() {
+  const groups = state.sourceGroups.map(group => [group.id, `${group.title || "未命名任务组"} · #${group.id}`]);
+  if (!groups.length) {
+    return `<p class="muted">先新建任务组，再选择要维护的文件夹和分享链接。</p>
+      <button type="button" class="outline" data-action="wizard-open">新建任务组</button>`;
+  }
+  const selected = groups.length === 1 ? groups[0][0] : "";
+  return `${folderSelect("任务组", "group_id", selected, groups)}
+    <button type="button" class="primary" data-action="folder-target">选择文件夹和分享链接</button>`;
 }
 
 function folderAccountHtml() {
@@ -57,8 +70,19 @@ async function configureFolderService(action, button) {
   const secret = panel.querySelector('[type="password"]');
   const saved = state.folderConnection;
   if (panel.dataset.serviceId !== saved.service_id) throw new Error("同步配置已改变，请刷新后核对。");
-  const test = action === "folder-test";
   const newAddress = mode === "remote" && root !== saved.root;
+  if (action === "folder-target") {
+    if (mode !== saved.mode || newAddress || (mode === "remote" && secret.value.trim()) || !saved.configured) {
+      throw new Error("请先保存文件夹同步服务设置，再选择文件夹和分享链接。");
+    }
+    const group = panel.querySelector('[name="group_id"]');
+    if (!group.value) {
+      group.focus();
+      throw new Error("请先选择任务组");
+    }
+    return openFolderGroup(Number(group.value), saved.service_id);
+  }
+  const test = action === "folder-test";
   if (newAddress && !secret.value.trim()) throw new Error("请为新服务地址重新输入 Token");
   if (!test && (mode !== saved.mode || newAddress)) {
     const ok = await askConfirm({
@@ -68,7 +92,7 @@ async function configureFolderService(action, button) {
     });
     if (!ok) return;
   }
-  const fields = panel.querySelectorAll("button, input");
+  const fields = panel.querySelectorAll("button, input, select");
   fields.forEach(field => { field.disabled = true; });
   try {
     const result = await api(folderBase + (test ? "/test" : "/service"), {
@@ -123,32 +147,36 @@ function folderJobList(jobs) {
   }).join("");
 }
 
-function folderSelect(label, name, selected, options) {
+function folderSelect(label, name, selected, options, placeholder = `请选择${label}`) {
   const content = options.map(([value, text, disabled]) =>
     `<option value="${esc(value)}" ${value === selected ? "selected" : ""} ${disabled ? "disabled" : ""}>${esc(text)}</option>`
   ).join("");
   const missing = selected && !options.some(([value]) => value === selected);
   return `<label class="field">${label}<select name="${name}">
-    <option value="">请选择${label}</option>
+    <option value="">${esc(placeholder)}</option>
     ${missing ? `<option disabled selected>${esc(selected)} · 待核对</option>` : ""}${content}
   </select></label>`;
 }
 
-async function openFolderGroup(groupId) {
+async function openFolderGroup(groupId, expectedServiceId) {
   const path = `${folderBase}/groups/${groupId}`;
   const modal = document.getElementById("modal");
   const title = `文件夹同步 · ${findGroup(groupId)?.title || groupId}`;
-  setModal({ title, body: '<p class="muted">正在读取同步配置…</p>' });
+  setModal({ title, body: '<p class="muted" role="status">正在读取同步配置、账号和文件夹…</p>' });
   let sequence = modalRenderSeq;
   const active = () => modal.open && sequence === modalRenderSeq;
   let data;
   try {
     data = await api(path);
   } catch (error) {
-    if (active()) setModalError(errorMessage(error));
+    if (active()) setModal({ title, body: `<p class="error">${esc(errorMessage(error))}</p>` });
     return;
   }
   if (!active()) return;
+  if (expectedServiceId && data.service_id !== expectedServiceId) {
+    setModal({ title, body: '<p class="error">同步服务已变更，请刷新页面后重新选择。</p>' });
+    return;
+  }
   const builtin = data.mode === "builtin";
   let needsLogin = false;
   const draft = {
@@ -161,8 +189,8 @@ async function openFolderGroup(groupId) {
     }
   }
   let accounts = [];
-  let folders = [];
-  let links = [];
+  let folders = null;
+  let links = null;
   let review = null;
   let busy = false;
   let feedback = "";
@@ -177,7 +205,7 @@ async function openFolderGroup(groupId) {
     account: draft.account, user_id: draft.user_id, folder_id: draft.folder_id });
 
   async function loadLinks() {
-    links = [];
+    links = null;
     if (!draft.folder_id) return;
     links = await api(`${folderBase}/folders/${draft.folder_id}/links?${query()}`);
     if (draft.invite_slug && !links.some(link => link.slug === draft.invite_slug)) {
@@ -186,8 +214,8 @@ async function openFolderGroup(groupId) {
   }
 
   async function loadFolders() {
-    folders = [];
-    links = [];
+    folders = null;
+    links = null;
     if (!draft.account) return;
     const info = await api(`${folderBase}/folders?${query()}`);
     if (draft.user_id && draft.user_id !== info.user_id) {
@@ -211,9 +239,11 @@ async function openFolderGroup(groupId) {
         : `${row.account} · ${row.unavailable ? "不可用" : row.username || row.user_id || "待核对"}`;
       return [row.account, label, row.unavailable];
     });
-    const folderOptions = folders.map(row => [row.id, `${row.title} · ${row.chat_count} 个会话 (#${row.id})`]);
-    const linkOptions = links.map(row => [row.slug, `${row.title || "分享链接"} · ${row.url}`]);
-    const link = links.find(row => row.slug === draft.invite_slug);
+    const folderOptions = (folders || []).map(row => [row.id, `${row.title} · ${row.chat_count} 个会话 (#${row.id})`]);
+    const linkOptions = (links || []).map(row => [row.slug, `${row.title || "分享链接"} · ${row.url}`]);
+    const link = links?.find(row => row.slug === draft.invite_slug);
+    const folderHint = !draft.account ? "请先选择账号" : folders?.length === 0 ? "暂无文件夹，可在下方新建" : "请选择文件夹";
+    const linkHint = !draft.folder_id ? "请先选择文件夹" : links?.length === 0 ? "暂无分享链接，可在下方新建" : "请选择固定分享链接";
     const switches = Object.entries(folderSwitches).map(([key, label]) =>
       `<div class="between optrow under"><span>${label}</span>
         <button type="button" role="switch" class="switch${draft[key] ? " active" : ""}" aria-label="${label}" aria-checked="${draft[key]}" data-folder="switch" data-key="${key}"></button></div>`
@@ -223,8 +253,8 @@ async function openFolderGroup(groupId) {
       ${data.stale ? '<p class="error">同步模式或服务地址已变化，请重新选择同步目标。</p>' : ""}
       ${folderSelect("账号", "account", draft.account, accountOptions)}
       ${!builtin && draft.user_id ? `<small>用户 ID　${esc(draft.user_id)}</small>` : ""}
-      ${folderSelect("文件夹", "folder_id", draft.folder_id, folderOptions)}
-      ${folderSelect("固定分享链接", "invite_slug", draft.invite_slug, linkOptions)}
+      ${folderSelect("文件夹", "folder_id", draft.folder_id, folderOptions, folderHint)}
+      ${folderSelect("固定分享链接", "invite_slug", draft.invite_slug, linkOptions, linkHint)}
       ${link ? `<div class="note">${esc(link.url)}</div>` : ""}
       <details class="box" ${creationOpen ? "open" : ""}><summary>新建文件夹或分享链接</summary><div class="body">
         <label class="field">名称<input name="title" value="${esc(creationTitle)}" placeholder="文件夹名称或分享链接标题"></label>
@@ -240,7 +270,7 @@ async function openFolderGroup(groupId) {
   }
   function reviewBody() {
     const { kind, title, preview } = review;
-    const folder = folders.find(item => item.id === draft.folder_id);
+    const folder = folders?.find(item => item.id === draft.folder_id);
     const targetName = kind === "folder" ? title : `${folder?.title || "文件夹"} #${draft.folder_id}`;
     const link = kind === "initialize" && draft.sync_link ? draft.invite_slug : "";
     return `<p>${esc(draft.account)}（${esc(draft.user_id)}） · ${esc(targetName)}</p>
@@ -307,7 +337,7 @@ async function openFolderGroup(groupId) {
 
   function selectFolder(id) {
     Object.assign(draft, { folder_id: id, invite_slug: "", sync_link: false });
-    links = [];
+    links = null;
   }
 
   async function selectTarget(select) {
@@ -422,10 +452,10 @@ async function openFolderGroup(groupId) {
     if (active()) setTimeout(poll, 3000);
   }
 
-  draw();
   if (data.configured) {
     await run(async () => {
       accounts = await api(`${folderBase}/accounts?service_id=${encodeURIComponent(data.service_id)}`);
+      if (!active()) return;
       if (builtin) {
         needsLogin = accounts.length === 0;
         if (needsLogin) return;
@@ -436,9 +466,16 @@ async function openFolderGroup(groupId) {
           feedback = "登录账号已切换，请重新选择账号、文件夹和固定链接后保存。";
           return;
         }
+        // 首次配置只读取当前账号的文件夹，绑定目标仍由用户选择并保存。
+        if (!data.config && !data.stale) {
+          draft.account = accounts[0].account;
+          draft.user_id = accounts[0].user_id;
+        }
       }
       await loadFolders();
     });
+  } else {
+    draw();
   }
   if (active()) setTimeout(poll, 3000);
 }

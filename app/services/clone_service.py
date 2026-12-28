@@ -19,11 +19,12 @@ try:
 except ImportError:
     fcntl = None
 
-from telethon.errors import FloodWaitError
+from telethon.errors import ChatAdminRequiredError, ChatWriteForbiddenError, FloodWaitError, RPCError
 from telethon.tl.custom.message import Message
 from telethon.tl.types import DocumentAttributeVideo, InputMediaUploadedDocument, InputMediaUploadedPhoto
 
 from app.db import Database
+from app.services.channel_service import is_channel_permission_error
 from app.services.clone_runtime_settings import CloneRuntimeSettings, CloneSettingsService
 from app.services.fast_telethon_transfer import fast_upload_file
 from app.services.media_md5_mutator import mutate_media_file_md5
@@ -42,6 +43,31 @@ TEMP_CLEANUP_INTERVAL_SECONDS = 60 * 60
 MAX_CONCURRENT_MUTATIONS = 1
 MAX_CONCURRENT_DOWNLOAD_TRANSFERS = 2
 MAX_TRACKED_ALBUM_GROUPS = 256
+
+
+def _history_failure_reason(error: Exception | None) -> str:
+    """面板和通知只展示诊断信息，不带消息正文、媒体对象或临时文件路径。"""
+    if error is None:
+        return "未收到发送成功结果"
+    name = type(error).__name__
+    if isinstance(error, FloodWaitError):
+        return f"Telegram 限流，需等待 {error.seconds} 秒（{name}）"
+    if is_channel_permission_error(error):
+        return f"请核对登录用户的频道访问和发帖权限（{name}）"
+    if isinstance(error, TimeoutError):
+        return f"Telegram 请求超时（{name}）"
+    if isinstance(error, ConnectionError):
+        return f"Telegram 连接中断（{name}）"
+    if isinstance(error, RPCError):
+        detail = str(error).partition("\n")[0][:180]
+        return f"{name}：{detail}"
+    if isinstance(error, OSError) and error.strerror:
+        return f"{name}：{error.strerror}"
+    if "could not find the input entity" in str(error).lower():
+        return "登录用户找不到目标频道，请确认已加入频道并可访问"
+    if str(error).startswith("下载媒体失败:"):
+        return "媒体下载失败，未取得文件"
+    return f"{name}，请查看对应消息的克隆日志"
 
 
 class DynamicConcurrencyLimiter:
@@ -371,7 +397,7 @@ class CloneService:
         if not text:
             return False
 
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 await self.telegram.user_client.send_message(
                     entity=target_channel,
@@ -387,6 +413,8 @@ class CloneService:
                     target_channel,
                     int(flood.seconds),
                 )
+                if attempt == 1 and on_error is not None:
+                    on_error(flood)
                 await asyncio.sleep(int(flood.seconds) + 1)
             except Exception as exc:
                 if on_error is not None:
@@ -433,7 +461,7 @@ class CloneService:
         caption = (getattr(message, "message", None) or getattr(message, "text", None)) or None
         caption_entities = getattr(message, "entities", None) if caption else None
 
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 try:
                     await self.telegram.user_client.send_file(
@@ -444,6 +472,9 @@ class CloneService:
                     )
                     logger.info("媒体复制成功(直传媒体对象): msg_id=%s target=%s", message_id, target_channel)
                     return True
+                except (FloodWaitError, ChatAdminRequiredError, ChatWriteForbiddenError):
+                    # 限流或明确缺少发帖权限时，下载重传也无法解决问题。
+                    raise
                 except Exception as direct_send_exc:
                     logger.warning(
                         "直传媒体对象失败，改为下载重传: msg_id=%s target=%s reason=%s",
@@ -465,6 +496,8 @@ class CloneService:
                     target_channel,
                     int(flood.seconds),
                 )
+                if attempt == 1 and on_error is not None:
+                    on_error(flood)
                 await asyncio.sleep(int(flood.seconds) + 1)
             except Exception as exc:
                 if on_error is not None:
@@ -597,6 +630,7 @@ class CloneService:
         source_chat_id: int,
         target_channel: int,
         runtime_settings: CloneRuntimeSettings,
+        on_error: Callable[[Exception], None],
     ) -> int:
         if not messages:
             return 0
@@ -606,6 +640,7 @@ class CloneService:
                 messages=messages,
                 target_channel=target_channel,
                 runtime_settings=runtime_settings,
+                on_error=on_error,
             )
             return len(messages) if ok else 0
 
@@ -638,7 +673,7 @@ class CloneService:
                 await asyncio.sleep(0.03)
                 continue
 
-            ok = await self._copy_single_message(msg, target_channel, runtime_settings=runtime_settings)
+            ok = await self._copy_single_message(msg, target_channel, runtime_settings, on_error=on_error)
             if ok:
                 success += 1
             await asyncio.sleep(0.03)
@@ -891,7 +926,7 @@ class CloneService:
             return False
 
         message_ids = [int(getattr(item.message, "id", 0) or 0) for item in prepared_items]
-        for _ in range(2):
+        for attempt in range(2):
             try:
                 media_inputs = []
                 for item in prepared_items:
@@ -928,6 +963,8 @@ class CloneService:
                     target_channel,
                     int(flood.seconds),
                 )
+                if attempt == 1 and on_error is not None:
+                    on_error(flood)
                 await asyncio.sleep(int(flood.seconds) + 1)
             except Exception as exc:
                 if on_error is not None:
@@ -971,7 +1008,13 @@ class CloneService:
                     attr.supports_streaming = True
         return normalized
 
-    async def _consume_history_unit(self, unit: HistoryCloneUnit, source_chat_id: int, target_channel: int) -> int:
+    async def _consume_history_unit(
+        self,
+        unit: HistoryCloneUnit,
+        source_chat_id: int,
+        target_channel: int,
+        on_error: Callable[[Exception], None],
+    ) -> int:
         try:
             if not unit.messages:
                 return 0
@@ -982,15 +1025,17 @@ class CloneService:
                         prepared_items=unit.prepared_media_items,
                         target_channel=target_channel,
                         upload_connections=unit.runtime_settings.upload_connections,
+                        on_error=on_error,
                     )
                 else:
-                    ok = await self._send_text_message(unit.messages[0], target_channel)
+                    ok = await self._send_text_message(unit.messages[0], target_channel, on_error=on_error)
             elif len(unit.messages) > 1:
                 ok_count = await self._clone_media_group_no_reference(
                     messages=unit.messages,
                     source_chat_id=source_chat_id,
                     target_channel=target_channel,
                     runtime_settings=unit.runtime_settings,
+                    on_error=on_error,
                 )
                 return ok_count
             else:
@@ -998,6 +1043,7 @@ class CloneService:
                     unit.messages[0],
                     target_channel,
                     runtime_settings=unit.runtime_settings,
+                    on_error=on_error,
                 )
 
             return len(unit.messages) if ok else 0
@@ -1068,12 +1114,17 @@ class CloneService:
             nonlocal cloned, skipped, total, checkpoint_message_id, pending_checkpoint_count, processed_units, last_persisted_checkpoint_message_id
             total += prepared_unit.total_count
             skipped += prepared_unit.skipped_count
-            ok_count = await self._consume_history_unit(prepared_unit, source_chat_id, target_channel)
+            errors: list[Exception] = []
+            ok_count = await self._consume_history_unit(prepared_unit, source_chat_id, target_channel, errors.append)
             if ok_count != prepared_unit.cloneable_count:
                 unit_type = "相册" if len(prepared_unit.messages) > 1 else "单条"
+                cause = errors[0] if errors else None
+                message_ids = ", ".join(str(message.id) for message in prepared_unit.messages)
                 raise RuntimeError(
-                    f"{unit_type}克隆失败: source={source_chat_id} topic={topic_id} checkpoint={prepared_unit.checkpoint_message_id} success={ok_count}/{prepared_unit.cloneable_count}"
-                )
+                    f"{unit_type}克隆失败：{_history_failure_reason(cause)}。"
+                    f"源群 {source_chat_id}，话题 {topic_id}，消息 {message_ids}，"
+                    f"目标频道 {target_channel}，成功 {ok_count}/{prepared_unit.cloneable_count}"
+                ) from cause
             cloned += ok_count
             checkpoint_message_id = prepared_unit.checkpoint_message_id
             processed_units += 1

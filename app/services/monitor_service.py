@@ -1,38 +1,12 @@
 import logging
-from telethon import errors as tg_errors
 
 from app.db import Database
-from app.services.channel_service import ChannelService
+from app.services.channel_service import ChannelService, is_channel_permission_error, is_channel_unavailable_error
 from app.services.channel_usernames import topic_lock_guard
 from app.services.notification_messages import channel_invalid_notice
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
-
-
-def is_channel_unavailable_error(exc: Exception) -> bool:
-    unavailable_errors = (
-        tg_errors.ChannelPrivateError,
-        tg_errors.ChannelInvalidError,
-        tg_errors.ChannelPublicGroupNaError,
-        tg_errors.ChatAdminRequiredError,
-    )
-    if isinstance(exc, unavailable_errors):
-        return True
-
-    text = str(exc).lower()
-    keywords = [
-        "channelprivateerror",
-        "channelinvaliderror",
-        "chatadminrequirederror",
-        "chat_write_forbidden",
-        "forbidden",
-        "private channel",
-        "have no rights",
-        "violates the telegram terms of service",
-        "couldn't be displayed on your device",
-    ]
-    return any(word in text for word in keywords)
 
 
 class MonitorService:
@@ -52,6 +26,7 @@ class MonitorService:
         scanned = 0
         skipped_source_disabled = 0
         transient_errors = 0
+        permission_errors = 0
         unavailable = 0
         enqueued = 0
         already_queued = 0
@@ -68,10 +43,13 @@ class MonitorService:
             if ok:
                 continue
 
-            if self.channel_service.is_transient_probe_error_text(error_text):
-                transient_errors += 1
+            if not is_channel_unavailable_error(error_text):
+                if is_channel_permission_error(error_text):
+                    permission_errors += 1
+                else:
+                    transient_errors += 1
                 logger.warning(
-                    "巡检遇到临时错误，跳过失效判定: source_group_id=%s topic_id=%s channel=%s reason=%s",
+                    "巡检未确认频道失效，保留绑定: source_group_id=%s topic_id=%s channel=%s reason=%s",
                     binding["source_group_id"],
                     binding["topic_id"],
                     binding["channel_chat_id"],
@@ -209,6 +187,7 @@ class MonitorService:
             "scanned": scanned,
             "skipped_source_disabled": skipped_source_disabled,
             "transient_errors": transient_errors,
+            "permission_errors": permission_errors,
             "unavailable": unavailable,
             "enqueued": enqueued,
             "already_queued": already_queued,

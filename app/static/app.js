@@ -492,7 +492,7 @@ async function loadAll() {
     ["sourceGroups", "/api/source-groups"],
     ["topics", "/api/topics"],
     ["bindings", "/api/bindings"],
-    ["standby", "/api/channels/standby"],
+    ["standby", "/api/channels/standby?include_pending=true"],
     ["queue", "/api/queue/recovery"],
     ["banned", "/api/channels/banned"],
     ["folderConnection", "/api/folder-sync/service"],
@@ -1392,18 +1392,23 @@ function renderMappingRow(group, topic) {
 
 function renderStandbyPage() {
   const list = state.standby || [];
-  const rows = list
+  const ready = list.filter(item => item.is_standby === 1);
+  const pending = list.filter(item => item.is_standby !== 1);
+  const rows = channels => channels
     .map((item, index) => {
       const title = String(item.title || `频道 ${item.chat_id}`);
       const username = item.username ? ` · @${item.username}` : "";
+      const issue = item.standby_issue;
+      const status = item.is_standby ? "权限通过" : issue ? "待核对" : "待检查";
       return `
         <div class="row">
           <span class="avatar sky">${icon("plane")}</span>
           <div class="grow">
             <strong>${esc(title)}</strong>
-            <small>取用顺序 ${index + 1}${esc(username)}</small>
+            <small>${item.is_standby ? `取用顺序 ${index + 1}` : `频道 ID ${esc(item.chat_id)}`}${esc(username)}</small>
+            ${issue ? `<small>${esc(issue)}</small>` : ""}
           </div>
-          <span class="status">可用</span>
+          <span class="${item.is_standby ? "status" : "tag"}">${status}</span>
           <button type="button" class="icon" data-action="standby-remove" data-chat-id="${esc(item.chat_id)}" aria-label="移除 ${esc(title)}">${icon("trash")}</button>
         </div>
       `;
@@ -1411,10 +1416,12 @@ function renderStandbyPage() {
     .join("");
   return (
     pageHeader(
-      `可用频道 ${list.length} 个，按列表顺序取用`,
+      `可用备用频道 ${ready.length} 个，按顺序取用`,
       `<button type="button" class="primary" data-action="standby-add">${icon("plus")}添加频道</button>`
     ) +
-    `<div class="box">${rows || `<div class="empty">暂无可用频道，添加后可自动换绑。</div>`}</div>
+    `<div class="box">${rows(ready) || `<div class="empty">暂无可用频道，请确认主账号和 Bot 均已加入并具备发布消息权限。</div>`}</div>
+    ${pending.length ? `<div class="box"><strong>等待权限核对 · ${pending.length}</strong>
+      <small>补齐权限后会自动复查，也可以点击「检查可用性」。</small>${rows(pending)}</div>` : ""}
     <div class="between">
       <button type="button" class="link" data-action="standby-check">${icon("refresh")}检查可用性</button>
       <button type="button" class="muted" data-action="standby-organize">批量整理</button>
@@ -1427,6 +1434,7 @@ function renderStandbyPage() {
 function renderRecoveryPage() {
   const jobs = state.queue || [];
   const banned = state.banned || [];
+  const permissions = banned.filter(item => item.permission_issue).length;
   const jobHtml = jobs.length
     ? `<div class="box recovery">${jobs.map((job, index) => renderRecoveryJob(job, index)).join("")}</div>`
     : `<div class="box empty">暂无恢复任务</div>`;
@@ -1443,7 +1451,7 @@ function renderRecoveryPage() {
                 <small>${esc(sourceTitle)} / ${esc(topicTitle)} · 频道 ID ${esc(item.channel_chat_id)} · ${esc(formatDateTime(item.detected_at))}</small>
                 <small>原因：${esc(item.reason || "频道不可访问")}</small>
               </div>
-              <span class="tag">频道失效</span>
+              <span class="tag">${item.permission_issue ? "权限待核对" : "频道失效"}</span>
             </div>
           `;
         })
@@ -1462,7 +1470,7 @@ function renderRecoveryPage() {
       <details>
         <summary>
           <span class="avatar">${icon("folder")}</span>
-          <span class="grow"><strong>封禁记录</strong><span class="muted">${banned.length ? `${banned.length} 个失效频道` : "暂无失效频道"}</span></span>
+          <span class="grow"><strong>封禁记录</strong><span class="muted">${banned.length ? `${banned.length - permissions} 个失效频道` : "暂无失效频道"}${permissions ? ` · ${permissions} 条权限待核对` : ""}</span></span>
           ${icon("right", "fold")}
         </summary>
         <div class="body">${bannedRows}${bannedClear}</div>
@@ -2693,9 +2701,6 @@ function ensureUsernameRuleState(target) {
     retries = DEFAULT_AUTO_USERNAME_RETRIES;
   }
   target.ruleRetries = retries;
-  if (typeof target.ruleApply !== "boolean") {
-    target.ruleApply = false;
-  }
   if (
     !Number.isInteger(target.previewNonce) ||
     target.previewNonce < 0
@@ -2728,32 +2733,6 @@ function currentUsernameRule(scope) {
   };
 }
 
-function bindingForUsernameScope(scope) {
-  if (scope === "wizard") {
-    const wizard = state.wizard;
-    if (!wizard || !wizard.selectedTopicId) {
-      return null;
-    }
-    const groupId = wizard.groupId ?? wizard.existingGroupId;
-    if (groupId === null || groupId === undefined || groupId === "") {
-      return null;
-    }
-    return getBinding(groupId, wizard.selectedTopicId);
-  }
-  const tm = state.topicModal;
-  if (!tm) {
-    return null;
-  }
-  return getBinding(tm.groupId, tm.topicId);
-}
-
-function channelInputForUsernameScope(scope) {
-  if (scope === "wizard") {
-    return String((state.wizard && state.wizard.channelRef) || "").trim();
-  }
-  return String((state.topicModal && state.topicModal.channelValue) || "").trim();
-}
-
 function channelInputMatchesBinding(binding, channelInput) {
   if (!binding) {
     return false;
@@ -2774,31 +2753,6 @@ function channelInputMatchesBinding(binding, channelInput) {
   return candidates.some((item) => item && item === input);
 }
 
-function usernameApplyVisible(scope) {
-  const rule = currentUsernameRule(scope);
-  const binding = bindingForUsernameScope(scope);
-  return (
-    rule.enabled &&
-    !!binding &&
-    channelInputMatchesBinding(binding, channelInputForUsernameScope(scope))
-  );
-}
-
-function usernameApplyHint(scope) {
-  const ruleState = usernameRuleScopeState(scope);
-  const rule = currentUsernameRule(scope);
-  const binding = bindingForUsernameScope(scope);
-  const unchanged =
-    !!binding &&
-    channelInputMatchesBinding(binding, channelInputForUsernameScope(scope));
-  if (rule.enabled && unchanged) {
-    return ruleState && ruleState.ruleApply
-      ? "保存后将更新当前频道链接。私有频道会变为公开频道。"
-      : "当前链接继续使用。下次绑定或恢复换绑时，设置用户名会让私有频道公开。";
-  }
-  return "新绑定的频道将使用此模板。设置公开用户名会让私有频道公开。";
-}
-
 function updateUsernameRuleUi(scope, { reroll = false, skipPreview = false } = {}) {
   const ruleState = usernameRuleScopeState(scope);
   if (!ruleState) {
@@ -2808,37 +2762,32 @@ function updateUsernameRuleUi(scope, { reroll = false, skipPreview = false } = {
     ruleState.previewNonce = Number(ruleState.previewNonce || 0) + 1;
   }
   const enabled = !!ruleState.ruleEnabled;
+  const canRename = scope === "topic" && channelInputMatchesBinding(
+    getBinding(ruleState.groupId, ruleState.topicId), ruleState.channelValue
+  );
+  const rename = document.getElementById(`${scope}-rename-now`);
+  if (rename) rename.hidden = !canRename;
+  const feedback = document.getElementById(`${scope}-rename-feedback`);
+  if (feedback) feedback.hidden = true;
   const fields = document.getElementById(`${scope}-rule-fields`);
   const stateLabel = document.getElementById(`${scope}-rule-state`);
   if (fields) {
-    fields.hidden = !enabled;
+    fields.hidden = !enabled && !canRename;
   }
   if (stateLabel) {
-    stateLabel.textContent = enabled ? "已开启" : "已关闭";
-  }
-  const applyVisible = usernameApplyVisible(scope);
-  const applyRow = document.getElementById(`${scope}-apply-row`);
-  const applyInput = document.getElementById(`${scope}-apply-current`);
-  if (applyInput) {
-    applyInput.checked = !!ruleState.ruleApply;
-  }
-  if (applyRow) {
-    applyRow.hidden = !applyVisible;
-  }
-  const applyText = document.getElementById(`${scope}-apply-text`);
-  if (applyText) {
-    applyText.textContent = usernameApplyHint(scope);
+    stateLabel.textContent = enabled ? "自动设置已开启" : "自动设置已关闭";
   }
   const previewEl = document.getElementById(`${scope}-candidate`);
   if (!previewEl) {
     return;
   }
-  if (!enabled) {
+  if (!enabled && !canRename) {
     previewEl.textContent = "";
     previewEl.className = "";
     return;
   }
   if (skipPreview) {
+    if (ruleState.lastRulePreview) previewEl.textContent = `@${ruleState.lastRulePreview}`;
     return;
   }
   const seconds =
@@ -2881,10 +2830,9 @@ function renderUsernameRuleSection(scope, ruleState, { disabled = false, open = 
     (_, count) =>
       `<option value="${count}" ${rule.retries === count ? "selected" : ""}>${count} 次</option>`
   ).join("");
-  const applyVisible = usernameApplyVisible(scope);
   return `
     <details class="box fold4" id="${scope}-rule-fold" ${open ? "open" : ""}>
-      <summary>自动设置用户名<span class="muted right" id="${scope}-rule-state">${rule.enabled ? "已开启" : "已关闭"}</span>${icon("right", "fold")}</summary>
+      <summary>频道用户名<span class="muted right" id="${scope}-rule-state">${rule.enabled ? "自动设置已开启" : "自动设置已关闭"}</span>${icon("right", "fold")}</summary>
       <div class="body">
         <label class="optrow"><input id="${scope}-auto-name" type="checkbox" data-change="${scope}-username-enabled" ${rule.enabled ? "checked" : ""}${disabledAttr}>绑定新频道或自动恢复换绑时设置</label>
         <div id="${scope}-rule-fields"${rule.enabled ? "" : " hidden"}>
@@ -2898,8 +2846,10 @@ function renderUsernameRuleSection(scope, ruleState, { disabled = false, open = 
           </div>
           <label class="optrow"><span class="grow">被占用后最多重试</span><select id="${scope}-retries" data-change="${scope}-username-retries"${disabledAttr}>${retriesOptions}</select></label>
           <small>仅重名时换一个候选名。权限不足、公开频道达到上限或遇到限流时停止。</small>
-          <label class="optrow apply4" id="${scope}-apply-row"${applyVisible ? "" : " hidden"}><input id="${scope}-apply-current" type="checkbox" data-change="${scope}-username-apply" ${ruleState.ruleApply ? "checked" : ""}${disabledAttr}>同时修改当前频道用户名</label>
-          <small id="${scope}-apply-text">${esc(usernameApplyHint(scope))}</small>
+          ${scope === "topic" ? `<div class="line" id="topic-rename-now" hidden>
+            <button type="button" class="primary sm" data-action="topic-rename-now"${disabledAttr}>${ruleState.renaming ? "修改中…" : "立即修改用户名"}</button>
+          </div><p id="topic-rename-feedback" role="status" hidden></p>` : ""}
+          <small>设置用户名会让私有频道公开。</small>
         </div>
       </div>
     </details>
@@ -3014,10 +2964,11 @@ function renderTopicModal() {
     ${usernameBox}
     ${ops}
   `;
-  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save"${disabled}>${saving ? "保存中..." : hasBinding ? "保存设置" : "绑定并启用"}</button>`;
+  const saveLabel = saving && !tm.renaming ? "保存中..." : hasBinding ? "保存设置" : "绑定并启用";
+  const footer = `<button type="button" class="outline" data-action="modal-close">取消</button><button type="button" class="primary" data-action="topic-save"${disabled}>${saveLabel}</button>`;
   setModal({ title: hasBinding ? "管理话题" : "绑定频道", body, footer });
   document.getElementById("modal")?.classList?.add("channel4");
-  updateUsernameRuleUi("topic");
+  updateUsernameRuleUi("topic", { skipPreview: !!tm.lastRulePreview });
   tm.modalToken = modalRenderSeq;
 }
 
@@ -3037,7 +2988,6 @@ function openTopicModal(groupId, topicId, openSection = "") {
     ruleEnabled: rule.enabled,
     rulePattern: rule.pattern,
     ruleRetries: rule.retries,
-    ruleApply: false,
     previewNonce: 0,
     lastRulePreview: "",
     openSection: openSection || "",
@@ -3061,7 +3011,6 @@ function openWizard() {
     ruleEnabled: false,
     rulePattern: DEFAULT_USERNAME_PATTERN,
     ruleRetries: DEFAULT_AUTO_USERNAME_RETRIES,
-    ruleApply: false,
     ruleOpen: false,
     ruleTopicKey: null,
     previewNonce: 0,
@@ -3093,7 +3042,6 @@ function syncWizardRuleFromTopic(force = false) {
   wizard.ruleEnabled = rule.enabled;
   wizard.rulePattern = rule.pattern;
   wizard.ruleRetries = rule.retries;
-  wizard.ruleApply = false;
   wizard.previewNonce = 0;
   wizard.lastRulePreview = "";
   wizard.ruleOpen = false;
@@ -3508,6 +3456,84 @@ async function toggleTopic(groupId, topicId, button) {
   }
 }
 
+async function renameCurrentChannel() {
+  const tm = state.topicModal;
+  if (!tm || tm.saving) return;
+  const binding = getBinding(tm.groupId, tm.topicId);
+  if (!channelInputMatchesBinding(binding, tm.channelValue) ||
+      (binding.binding_revision || "") !== tm.bindingRevision) {
+    setModalError("当前绑定已变化，请重新打开话题核对频道");
+    return;
+  }
+  const rule = currentUsernameRule("topic");
+  const candidate = tm.lastRulePreview;
+  if (!candidate) {
+    document.getElementById("topic-pattern")?.focus();
+    return;
+  }
+  tm.openSection = "name";
+  const details = [
+    `${bindingLabel(binding)} · ${binding.channel_chat_id}`,
+    "私有频道会变为公开频道，原用户名链接可能失效。",
+  ];
+  if (rule.retries) details.push(`若被占用，按当前模板最多再尝试 ${rule.retries} 次。`);
+  const confirmed = await askConfirm({
+    title: "立即修改频道用户名",
+    message: `本次使用 @${candidate}。自动设置和模板需另行保存。`,
+    details, confirmText: "确认修改",
+  });
+  if (!topicModalActive(tm)) return;
+  if (!confirmed) {
+    renderTopicModal();
+    return;
+  }
+  tm.saving = true;
+  tm.renaming = true;
+  renderTopicModal();
+  let feedback;
+  let warning = true;
+  try {
+    const { username_result: result } = await api("/api/bindings/username", {
+      method: "POST",
+      body: JSON.stringify({
+        source_group_id: tm.groupId, topic_id: tm.topicId,
+        expected_binding_revision: tm.bindingRevision, expected_channel_chat_id: binding.channel_chat_id,
+        pattern: rule.pattern, retries: rule.retries, candidate,
+      }),
+    });
+    if (!result.ok) throw new Error(result.message || "修改频道用户名失败");
+    tm.channelValue = String(binding.channel_chat_id);
+    tm.lastRulePreview = result.username;
+    const current = getBinding(tm.groupId, tm.topicId);
+    if (current && current.channel_chat_id === binding.channel_chat_id &&
+        (current.binding_revision || "") === tm.bindingRevision) {
+      for (const row of state.bindings) {
+        if (row.channel_chat_id !== binding.channel_chat_id) continue;
+        row.channel_username = result.username;
+        row.channel_url = `https://t.me/${result.username}`;
+      }
+      render();
+    }
+    feedback = result.message;
+    warning = result.local_saved === false;
+  } catch (error) {
+    feedback = errorMessage(error);
+  } finally {
+    tm.saving = false;
+    tm.renaming = false;
+    if (topicModalOwns(tm)) {
+      renderTopicModal();
+      const message = document.getElementById("topic-rename-feedback");
+      message.className = warning ? "error" : "note";
+      message.textContent = feedback;
+      message.hidden = false;
+      message.scrollIntoView({ block: "center" });
+    } else {
+      toast(feedback, warning ? "warning" : "success");
+    }
+  }
+}
+
 async function saveTopic(button) {
   const tm = state.topicModal;
   if (!tm) {
@@ -3547,11 +3573,6 @@ async function saveTopic(button) {
   const topic = findTopic(tm.groupId, tm.topicId);
   const storedRule = usernameRuleFromTopic(topic);
   const ruleChanged = !usernameRulesEqual(rule, storedRule);
-  const applyCurrent = !!(
-    rule.enabled &&
-    tm.ruleApply &&
-    channelInputMatchesBinding(getBinding(tm.groupId, tm.topicId), channelRef)
-  );
   tm.saving = true;
   setModalError("");
   renderTopicModal();
@@ -3589,12 +3610,7 @@ async function saveTopic(button) {
     state.topicModal = null;
     return;
   }
-  if (
-    preview.same_target &&
-    preview.binding_active &&
-    !ruleChanged &&
-    !applyCurrent
-  ) {
+  if (preview.same_target && preview.binding_active && !ruleChanged) {
     tm.saving = false;
     state.topicModal = null;
     closeModal();
@@ -3630,7 +3646,6 @@ async function saveTopic(button) {
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
-        apply_username_to_current: applyCurrent,
         expected_binding_revision: tm.bindingRevision,
         expected_channel_chat_id: preview.channel_chat_id ?? null,
       }),
@@ -4075,14 +4090,6 @@ async function wizardAdvance(button) {
     setModalError("请填写目标频道");
     return;
   }
-  const applyCurrent = !!(
-    rule.enabled &&
-    wizard.ruleApply &&
-    channelInputMatchesBinding(
-      bindingForUsernameScope("wizard"),
-      submission.channelRef
-    )
-  );
   wizard.saving = true;
   setModalError("");
   renderWizardDialog();
@@ -4156,7 +4163,6 @@ async function wizardAdvance(button) {
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
-        apply_username_to_current: applyCurrent,
         expected_binding_revision: expectedBindingRevision,
         expected_channel_chat_id: expectedChannelChatId,
       }),
@@ -4299,10 +4305,10 @@ async function checkStandby(button) {
     if (result.warning) {
       toast(result.warning, "warning");
     } else {
-      const removed = Number(result.removed || 0);
+      const blocked = Number(result.blocked || 0);
       toast(
-        `可用频道 ${Number(result.standby_count ?? result.discovered ?? 0)} 个${removed ? `，移除失效 ${removed} 个` : ""}`,
-        "success"
+        `备用频道 ${Number(result.standby_count ?? result.discovered ?? 0)} 个，待核对 ${blocked} 个`,
+        blocked ? "warning" : "success"
       );
     }
   } catch (error) {
@@ -4507,8 +4513,8 @@ async function runMonitorOnce(button) {
     const summary =
       `扫描 ${result.scanned ?? 0} 个频道，不可访问 ${result.unavailable ?? 0} 个，` +
       `新增入队 ${result.enqueued ?? 0} 个，已在队列 ${result.already_queued ?? 0} 个，` +
-      `临时错误 ${result.transient_errors ?? 0} 个，跳过停用任务组 ${result.skipped_source_disabled ?? 0} 个`;
-    toast(`巡检完成（${elapsedSeconds.toFixed(1)} 秒）：${summary}`, "success");
+      `权限待核对 ${result.permission_errors ?? 0} 个，临时错误 ${result.transient_errors ?? 0} 个，跳过停用任务组 ${result.skipped_source_disabled ?? 0} 个`;
+    toast(`巡检完成（${elapsedSeconds.toFixed(1)} 秒）：${summary}`, result.permission_errors ? "warning" : "success");
   } catch (error) {
     showError(error, "手动巡检失败");
     setBusy(button, false);
@@ -5152,6 +5158,7 @@ async function handleAction(action, el) {
       return;
     case "folder-test":
     case "folder-save":
+    case "folder-target":
       await configureFolderService(action, el);
       return;
     case "folder-group":
@@ -5237,6 +5244,9 @@ async function handleAction(action, el) {
       return;
     case "username-rule-reroll":
       updateUsernameRuleUi(String(el.dataset.scope || "topic"), { reroll: true });
+      return;
+    case "topic-rename-now":
+      await renameCurrentChannel();
       return;
     case "topic-save":
       await saveTopic(el);
@@ -5566,14 +5576,6 @@ async function handleChangeEvent(event) {
     }
     return;
   }
-  if (type === "topic-username-apply") {
-    const ruleState = usernameRuleScopeState("topic");
-    if (ruleState) {
-      ruleState.ruleApply = !!el.checked;
-      updateUsernameRuleUi("topic", { skipPreview: true });
-    }
-    return;
-  }
   if (type === "wizard-username-enabled") {
     const ruleState = usernameRuleScopeState("wizard");
     if (ruleState) {
@@ -5597,14 +5599,6 @@ async function handleChangeEvent(event) {
     ) {
       ruleState.ruleRetries = retries;
       updateUsernameRuleUi("wizard");
-    }
-    return;
-  }
-  if (type === "wizard-username-apply") {
-    const ruleState = usernameRuleScopeState("wizard");
-    if (ruleState) {
-      ruleState.ruleApply = !!el.checked;
-      updateUsernameRuleUi("wizard", { skipPreview: true });
     }
     return;
   }

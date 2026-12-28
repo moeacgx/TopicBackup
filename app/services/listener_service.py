@@ -5,7 +5,7 @@ from telethon import events
 from app.db import Database
 from app.services.clone_service import CloneService
 from app.services.channel_usernames import topic_lock_guard
-from app.services.monitor_service import is_channel_unavailable_error
+from app.services.channel_service import is_channel_permission_error, is_channel_unavailable_error
 from app.services.notification_messages import channel_invalid_notice
 from app.services.telegram_manager import TelegramManager
 
@@ -108,6 +108,12 @@ class ListenerService:
                     )
             except Exception as exc:
                 if not is_channel_unavailable_error(exc):
+                    if is_channel_permission_error(exc):
+                        logger.warning(
+                            "实时克隆发送受限，请核对用户账号发帖权限: channel=%s message_id=%s reason=%s",
+                            binding["channel_chat_id"], getattr(message, "id", None), exc,
+                        )
+                        return
                     raise
                 async with topic_lock_guard(self.db, source_group_id, topic_id):
                     current_binding = await self.db.get_binding(

@@ -100,8 +100,9 @@ class BotChannelSyncService:
         await self.db.upsert_channel(
             chat_id=chat_id,
             title=title,
-            # 备用池来源只认 Bot 事件：被设置为管理员即候选备用频道。
-            is_standby=is_admin and not bool(active_bindings),
+            # Bot 管理员事件只能发现候选，刷新核对主账号后才允许取用。
+            is_standby=False,
+            pending_standby=is_admin and not active_bindings,
             in_use=bool(active_bindings),
             admin_check_at=now_iso,
             username=username or None,
