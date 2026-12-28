@@ -904,6 +904,13 @@ dialog .body {
   font-weight: 400;
 }
 
+.standby-hint:not(:empty) {
+  display: block;
+  margin-top: 6px;
+  overflow-wrap: anywhere;
+  font-weight: 400;
+}
+
 .steps {
   gap: 10px;
   margin: 0 0 20px;

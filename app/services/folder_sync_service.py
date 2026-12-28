@@ -74,6 +74,21 @@ class FolderSyncService:
         config = await self.config(group_id)
         stale = bool(config and service["service_id"] != config["service_id"])
         revision = config["revision"] if config else ""
+        cloning = []
+        if config and not stale and config["enabled"] and config["add_completed"]:
+            cloning = await self.db._fetch_all(
+                """SELECT q.id, q.topic_id, q.status, q.new_channel_chat_id AS channel_id,
+                          t.title, q.folder_revision=? AS same_config
+                   FROM recovery_queue q JOIN topic_bindings b USING(source_group_id, topic_id)
+                   LEFT JOIN topics t USING(source_group_id, topic_id)
+                   WHERE q.source_group_id=? AND b.active=1 AND b.failed_at IS NULL
+                     AND q.new_channel_chat_id=b.channel_chat_id
+                     AND (q.status IN ('pending','running','stopping','waiting_standby')
+                          OR (b.folder_pending_old_id IS NOT NULL AND q.status IN ('failed','stopped')
+                              AND q.id=(SELECT MAX(r.id) FROM recovery_queue r
+                                        WHERE r.source_group_id=b.source_group_id AND r.topic_id=b.topic_id)))
+                   ORDER BY q.id""", (revision, group_id),
+            )
         jobs = await self.db._fetch_all(
             """SELECT id, kind, status, attempts, due, detail, updated_at, result, revision, service_id,
                       folder_id, payload FROM folder_jobs WHERE source_group_id=?
@@ -84,13 +99,17 @@ class FolderSyncService:
         )
         for job in jobs:
             payload = json.loads(job.pop("payload"))
+            if job["kind"] in ("bind", "completed", "invalid"):
+                job["add"] = payload["add"]
+                job["remove"] = payload["remove"]
+                job["sync_link"] = bool(payload.get("invite_slug"))
             job["account"] = payload["account"]
             job["user_id"] = payload["user_id"]
             job["result"] = json.loads(job["result"]) if job["result"] else {}
             if job["status"] != "done" and (job["service_id"] != service["service_id"] or job["revision"] != revision):
                 job["status"] = "obsolete"
         return {**service, "config": None if stale else config, "revision": revision,
-                "stale": stale, "jobs": jobs}
+                "stale": stale, "cloning": cloning, "jobs": jobs}
 
     async def checked_config(self, group_id, revision):
         config = await self.config(group_id)

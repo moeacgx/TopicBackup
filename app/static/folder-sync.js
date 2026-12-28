@@ -127,19 +127,35 @@ const folderStatuses = {
   partial: "部分跳过", deferred: "延迟移除", obsolete: "已失效",
 };
 
-function folderJobList(jobs) {
-  if (!jobs.length) return '<p class="muted">暂无同步记录</p>';
-  return jobs.map(job => {
+function folderJobList({ jobs, cloning }) {
+  if (!jobs.length && !cloning.length) return '<p class="muted">暂无同步记录</p>';
+  const waiting = cloning.map(task => {
+    const status = task.status === "running" ? "克隆中" : queueStatusMeta(task.status).label;
+    let next = task.same_config ? "克隆完成后自动同步" : "入队时未启用当前配置，完成后请预览初始化";
+    if (["failed", "stopped", "stopping"].includes(task.status)) {
+      next = "克隆未完成，请先在恢复队列中核对任务。";
+    }
+    return `<div class="optrow under"><div class="grow">
+      <strong>${esc(task.title || `话题 ${task.topic_id}`)} · ${status}</strong>
+      <div class="muted">恢复任务 #${task.id} · 频道 ${esc(task.channel_id)}</div>
+      <div>${next}</div>
+    </div></div>`;
+  }).join("");
+  return waiting + jobs.map(job => {
     const result = job.result;
     const retry = ["retry", "partial", "failed", "deferred"].includes(job.status);
     const next = job.status === "retry" ? ` · ${formatDateTime(job.due * 1000)} 重试` : "";
     const folderId = result.folder_id || job.folder_id;
     const target = result.url || (folderId ? `文件夹 #${folderId}` : "");
+    const changes = [];
+    if (job.add?.length) changes.push(`添加 ${job.add.join("，")}`);
+    if (job.remove?.length) changes.push(`移除 ${job.remove.join("，")}`);
     return `<div class="optrow under">
       <div class="grow">
         <strong>${esc(folderActions[job.kind])} · ${esc(folderStatuses[job.status])}</strong>
         <div class="muted">#${job.id} · ${esc(job.account)} · ${esc(formatDateTime(job.updated_at.replace(" ", "T") + "Z"))}${esc(next)}</div>
-        ${target ? `<div>${esc(target)}</div>` : ""}
+        ${target ? `<div>${esc(target)}${job.sync_link ? " · 固定分享链接" : ""}</div>` : ""}
+        ${changes.length ? `<div class="muted">同步目标 · ${esc(changes.join(" · "))}</div>` : ""}
         ${job.detail ? `<div class="${retry ? "error" : "muted"}">${esc(job.detail)}</div>` : ""}
       </div>
       ${retry ? `<button type="button" class="outline sm" data-folder="retry" data-id="${job.id}">重试</button>` : ""}
@@ -293,7 +309,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
     const position = modal.scrollTop;
     const body = review ? reviewBody() : `${data.configured ? fields() : '<p class="note">请先在系统设置中配置文件夹同步服务。</p>'}
       <div class="between optrow"><strong>同步记录</strong><button type="button" class="link" data-folder="refresh">刷新状态</button></div>
-      <div id="folder-jobs">${folderJobList(data.jobs)}</div>`;
+      <div id="folder-jobs">${folderJobList(data)}</div>`;
     const footer = review ? `<button class="outline" data-folder="back">返回</button>
       <button class="primary" data-folder="confirm" ${review.preview.can_write ? "" : "disabled"}>确认${folderActions[review.kind]}</button>`
       : `<button class="outline" data-action="modal-close">关闭</button>
@@ -363,6 +379,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
       throw new Error("同步配置已改变，请关闭后重新打开。");
     }
     data.jobs = latest.jobs;
+    data.cloning = latest.cloning;
     const job = data.jobs.find(row => row.id === watchedId);
     const created = job?.status === "done" && ["folder", "link"].includes(job.kind)
       && job.account === draft.account && job.user_id === draft.user_id;
@@ -370,7 +387,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
       if (!job || !["pending", "retry"].includes(job.status)) watchedId = null;
       if (pollSequence !== null) {
         const jobs = modal.querySelector("#folder-jobs");
-        jobs.innerHTML = folderJobList(data.jobs);
+        jobs.innerHTML = folderJobList(data);
         bindButtons(jobs);
       }
       return;
@@ -441,7 +458,9 @@ async function openFolderGroup(groupId, expectedServiceId) {
 
   async function poll() {
     if (!active()) return;
-    if (!busy && !review && (watchedId || data.jobs.some(row => ["pending", "retry"].includes(row.status)))) {
+    const pending = watchedId || data.cloning.some(task => ACTIVE_QUEUE_STATUSES.has(task.status))
+      || data.jobs.some(row => ["pending", "retry"].includes(row.status));
+    if (!busy && !review && (pending || data.config?.enabled)) {
       const pollSequence = sequence;
       try {
         await refresh(pollSequence);
@@ -449,7 +468,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
         if (active() && sequence === pollSequence) setModalError(errorMessage(error));
       }
     }
-    if (active()) setTimeout(poll, 3000);
+    if (active()) setTimeout(poll, pending ? 3000 : 10000);
   }
 
   if (data.configured) {

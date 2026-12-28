@@ -73,11 +73,17 @@ BEGIN
 END;
 """
 
-# 恢复阶段已经换绑，但尚未完成历史克隆。
+# 换绑恢复由绑定标记保护。同频道回补沿用原绑定，也要等当前回补结束才能新增到文件夹。
 VALID_CHANNELS = """
-SELECT DISTINCT channel_chat_id FROM topic_bindings
-WHERE source_group_id=? AND active=1 AND failed_at IS NULL AND folder_pending_old_id IS NULL
-ORDER BY channel_chat_id
+SELECT DISTINCT b.channel_chat_id FROM topic_bindings b
+WHERE b.source_group_id=? AND b.active=1 AND b.failed_at IS NULL AND b.folder_pending_old_id IS NULL
+  AND NOT EXISTS (
+      SELECT 1 FROM recovery_queue q
+      WHERE q.source_group_id=b.source_group_id AND q.topic_id=b.topic_id
+        AND q.new_channel_chat_id=b.channel_chat_id
+        AND q.status IN ('pending','running','stopping','waiting_standby')
+  )
+ORDER BY b.channel_chat_id
 """
 
 

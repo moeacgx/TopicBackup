@@ -1,4 +1,5 @@
 import logging
+from contextlib import nullcontext
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -6,6 +7,7 @@ from pydantic import BaseModel
 from telethon.tl.types import Channel
 from telethon.utils import get_peer_id
 
+from app.db import RecoveryConflictError
 from app.deps import get_state, require_panel_auth
 from app.services.channel_usernames import (
     UsernameRuleError,
@@ -25,6 +27,7 @@ class BindRequest(BaseModel):
     topic_id: int
     channel_chat_id: int | None = None
     channel_ref: str | None = None
+    from_standby: bool = False
     auto_username_enabled: bool | None = None
     auto_username_pattern: str | None = None
     auto_username_retries: Any = None
@@ -223,35 +226,53 @@ async def bind_topic(payload: BindRequest, request: Request):
                 detail="目标频道解析结果已变化，请重新确认频道后再保存",
             )
 
-        ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)
-        if not ok:
-            raise HTTPException(
-                status_code=400,
-                detail=error_text or "Bot 无法访问或无权限发送到该频道，请确认 Bot 已在频道内且具备管理员发送权限",
+        service = state.channel_service
+        topic_title = str(topic.get("title") or payload.topic_id)
+        standby_guard = service.standby_locks[channel_chat_id] if payload.from_standby else nullcontext()
+        async with standby_guard:
+            if payload.from_standby:
+                ok, error_text = await service.check_selected_standby(channel_chat_id)
+            else:
+                ok, error_text = await service.check_channel_access(channel_chat_id)
+            if not ok:
+                raise HTTPException(
+                    status_code=409 if payload.from_standby else 400,
+                    detail=error_text or "Bot 无法访问或无权限发送到该频道，请确认 Bot 已在频道内且具备管理员发送权限",
+                )
+
+            channel_getter = getattr(state.db, "get_channel", None)
+            existing_channel = (
+                await channel_getter(channel_chat_id) if callable(channel_getter) else None
+            )
+            current_username = channel_username or str(
+                (existing_channel or {}).get("username") or ""
+            ).strip().lstrip("@")
+            await service.apply_topic_profile(
+                channel_chat_id=channel_chat_id,
+                topic_title=topic_title,
+                topic_avatar_path=str(topic.get("avatar_path") or ""),
             )
 
-        channel_getter = getattr(state.db, "get_channel", None)
-        existing_channel = (
-            await channel_getter(channel_chat_id) if callable(channel_getter) else None
-        )
-        current_username = channel_username or str(
-            (existing_channel or {}).get("username") or ""
-        ).strip().lstrip("@")
-        topic_title = str(topic.get("title") or payload.topic_id)
-        await state.channel_service.apply_topic_profile(
-            channel_chat_id=channel_chat_id,
-            topic_title=topic_title,
-            topic_avatar_path=str(topic.get("avatar_path") or ""),
-        )
+            # 备用频道已有记录，由绑定事务核对并占用，不能提前将其移出备用池。
+            if not payload.from_standby:
+                await state.db.upsert_channel(
+                    chat_id=channel_chat_id,
+                    title=topic_title,
+                    is_standby=False,
+                    in_use=True,
+                    username=channel_username or None,
+                    username_checked=True,
+                )
+            try:
+                binding = await state.db.upsert_binding(
+                    source_group_id=payload.source_group_id,
+                    topic_id=payload.topic_id,
+                    channel_chat_id=channel_chat_id,
+                    start_kind="standby" if payload.from_standby else "bind",
+                )
+            except RecoveryConflictError as exc:
+                raise HTTPException(status_code=409, detail=f"{exc}，请重新选择备用频道") from exc
 
-        await state.db.upsert_channel(
-            chat_id=channel_chat_id,
-            title=topic_title,
-            is_standby=False,
-            in_use=True,
-            username=channel_username or None,
-            username_checked=True,
-        )
         binding_was_active = bool(
             existing_binding and int(existing_binding.get("active", 0)) == 1
         )
@@ -260,12 +281,6 @@ async def bind_topic(payload: BindRequest, request: Request):
             and int(existing_binding.get("channel_chat_id") or 0) == int(channel_chat_id)
         )
         reactivated = bool(same_target and not binding_was_active)
-        binding = await state.db.upsert_binding(
-            source_group_id=payload.source_group_id,
-            topic_id=payload.topic_id,
-            channel_chat_id=channel_chat_id,
-            start_kind="bind",
-        )
 
         if rule_fields_provided:
             saved_topic = await state.db.set_topic_username_rule(

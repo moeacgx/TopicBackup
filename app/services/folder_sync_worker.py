@@ -54,15 +54,18 @@ class FolderSyncWorker:
                 raise FolderError("原配置已变更，请刷新核对")
             if job["status"] not in ("failed", "retry", "partial", "deferred"):
                 raise FolderError("该任务无需重试")
-            payload = json.loads(job["payload"])
-            # 成功但部分跳过或延迟的请求已经完成，重新计算增量需使用新编号。
-            if job["status"] in ("partial", "deferred"):
-                payload["request_id"] = uuid.uuid4().hex
-            await self.db._execute(
-                """UPDATE folder_jobs SET status='pending', attempts=0, due=0, detail='',
-                   notice_due=NULL, payload=?, updated_at=CURRENT_TIMESTAMP WHERE id=?""",
-                (json.dumps(payload), job_id),
-            )
+            await self._requeue(job)
+
+    async def _requeue(self, job):
+        payload = json.loads(job["payload"])
+        # 成功但部分跳过或延迟的请求已经完成，重新计算增量需使用新编号。
+        if job["status"] in ("partial", "deferred"):
+            payload["request_id"] = uuid.uuid4().hex
+        await self.db._execute(
+            """UPDATE folder_jobs SET status='pending', attempts=0, due=0, detail='',
+               notice_due=NULL, payload=?, updated_at=CURRENT_TIMESTAMP WHERE id=?""",
+            (json.dumps(payload), job["id"]),
+        )
 
     async def prepare(self, job, payload):
         group_id = job["source_group_id"]
@@ -108,7 +111,14 @@ class FolderSyncWorker:
             await self.finish(job, "failed", f"同步请求异常（{type(exc).__name__}）")
             return
         summary = {k: result[k] for k in ("folder_id", "slug", "url", "added", "removed", "link_added",
-                                           "link_removed", "skipped_ids", "deferred_ids") if k in result}
+                                           "link_removed", "link_skipped_ids", "skipped_ids", "deferred_ids") if k in result}
+        if result.get("link_skipped_ids"):
+            await self.finish(
+                job, "partial",
+                f"频道 {result['link_skipped_ids']} 已在文件夹中，未加入固定链接。请核对主账号的邀请用户权限后重试。",
+                summary,
+            )
+            return
         skipped = result.get("skipped_ids", [])
         deferred = result.get("deferred_ids", [])
         if skipped and job["kind"] not in ("folder", "link"):
@@ -120,6 +130,15 @@ class FolderSyncWorker:
             await self.finish(job, "done", detail, summary)
         if payload.get("remove") and not deferred and not set(payload["remove"]).intersection(skipped):
             await self.retire_removals(job, payload["remove"])
+        if job["kind"] in ("bind", "completed") and payload["add"] and not skipped and not deferred:
+            # 手动改绑或连续换绑可能没有携带最早的旧 ID。新频道就绪后再核对同配置下延迟的失效项。
+            waiting = await self.db._fetch_all(
+                """SELECT id, payload, status FROM folder_jobs WHERE source_group_id=? AND revision=?
+                   AND kind='invalid' AND status='deferred' AND id<?""",
+                (job["source_group_id"], job["revision"], job["id"]),
+            )
+            for row in waiting:
+                await self._requeue(row)
 
     async def retire_removals(self, job, removed):
         # 恢复完成时已补移除，先前的失效任务即使延迟或超时也无需再发。

@@ -120,6 +120,7 @@ class RecoveryWorker:
                 job.get("username_result")
             )
             username_required = bool(int(job.get("username_required") or 0))
+            completed = False
             try:
                 source_group_id = int(job["source_group_id"])
                 topic_id = int(job["topic_id"])
@@ -180,14 +181,15 @@ class RecoveryWorker:
                         new_channel_id = standby_id
                         username_required = topic_username_rule(topic)["enabled"]
                         # 只替换当前话题的绑定，其他共用旧频道的话题仍须各自恢复。
-                        await self.db.upsert_binding(
-                            source_group_id=source_group_id,
-                            topic_id=topic_id,
-                            channel_chat_id=new_channel_id,
-                            start_kind="restore",
-                            standby_queue_id=queue_id,
-                            username_required=username_required,
-                        )
+                        async with self.channel_service.standby_locks[new_channel_id]:
+                            await self.db.upsert_binding(
+                                source_group_id=source_group_id,
+                                topic_id=topic_id,
+                                channel_chat_id=new_channel_id,
+                                start_kind="restore",
+                                standby_queue_id=queue_id,
+                                username_required=username_required,
+                            )
 
                     # 资料同步与消息断点独立，第一条消息失败后重试也无需重复上传头像。
                     if new_channel_id != old_channel_id and job.get("profile_channel_id") != new_channel_id:
@@ -311,6 +313,7 @@ class RecoveryWorker:
                     summary=summary,
                     last_cloned_message_id=last_cloned_message_id,
                 )
+                completed = True
                 await self.telegram.send_notification(
                     recovery_completed_notice(
                         queue_id=queue_id,
@@ -345,6 +348,10 @@ class RecoveryWorker:
                 return RecoveryRunResult(True, "done", queue_id, "恢复任务已完成")
 
             except Exception as exc:
+                if completed:
+                    # 完成和文件夹增量已提交，通知或清理异常不能把任务退回克隆队列。
+                    logger.exception("恢复完成后的通知或清理失败(queue_id=%s)", queue_id)
+                    return RecoveryRunResult(True, "done", queue_id, "恢复已完成，通知或清理失败")
                 error_text = str(exc)
                 if ("任务已手动停止" in error_text) or (await self.db.is_recovery_stop_requested(queue_id)):
                     row = await self.db.get_recovery_by_id(queue_id)
