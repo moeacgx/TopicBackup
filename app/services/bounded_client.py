@@ -7,7 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from telethon import TelegramClient
-from telethon.errors import InvalidBufferError
+from telethon.errors import AuthKeyNotFound, InvalidBufferError
 from telethon.network.connection import ConnectionTcpAbridged, ConnectionTcpFull
 
 logger = logging.getLogger(__name__)
@@ -43,6 +43,8 @@ class BoundedClient(TelegramClient):
         self._failures = 0
         self._next_open = 0.0
         self._login_retry_available = False
+        self.key_rejected = False
+        self._suspended = False
         self.reconnects = 0
         self.last_failure = 'none'
         # 1.41.2's default _start_reconnect drops the task handle. Keep it
@@ -92,29 +94,36 @@ class BoundedClient(TelegramClient):
             self._closing = False
             return await super().connect()
         async with self._opening:
+            if self._suspended or (for_login and self.key_rejected):
+                raise AuthKeyNotFound()
             if self.is_connected():
                 return
             remaining = self._next_open - self.loop.time()
             if for_login and self._login_retry_available:
-                # 初始化超时后，允许用户主动登录时用同一会话尝试一次精简传输。
-                self._connection = ConnectionTcpAbridged
+                # 主动登录可提前使用一次备用传输，后台仍按原间隔重连。
                 self._login_retry_available = False
             elif remaining > 0:
+                if self.key_rejected:
+                    raise AuthKeyNotFound()
                 raise ConnectionError(f'Telegram 连接正在恢复，请在 {math.ceil(remaining)} 秒后重试')
             self._closing = False
             self._opening_task = asyncio.current_task()
             try:
                 async with asyncio.timeout(10 if for_login else self.connect_timeout):
                     await super().connect()
+                self.key_rejected = False
                 self._login_retry_available = False
                 self._next_open = 0.0
                 self._failures = 0
             except (Exception, asyncio.CancelledError) as exc:
                 self._next_open = self.loop.time() + 30
-                if isinstance(exc, TimeoutError):
-                    self._login_retry_available = self._connection is ConnectionTcpFull
-                if self._connection is ConnectionTcpAbridged:
-                    self._connection = ConnectionTcpFull
+                if isinstance(exc, AuthKeyNotFound):
+                    self.key_rejected = True
+                if isinstance(exc, TimeoutError) and self._connection in (ConnectionTcpFull, ConnectionTcpAbridged):
+                    # 初始化超时只更换下次连接的传输方式，继续使用原密钥。
+                    was_full = self._connection is ConnectionTcpFull
+                    self._connection = ConnectionTcpAbridged if was_full else ConnectionTcpFull
+                    self._login_retry_available = was_full
                 if self.last_failure == 'none':
                     self.last_failure = type(exc).__name__
                 # Initialization hasn't finished. Do not persist empty update
@@ -125,6 +134,21 @@ class BoundedClient(TelegramClient):
                 raise
             finally:
                 self._opening_task = None
+
+    async def suspend_rejected_session(self):
+        """主动登录期间暂停旧连接，保留原会话和更新进度。"""
+        async with self._opening:
+            if not self.key_rejected or (self.is_connected() and self._authorized is True):
+                raise RuntimeError("原用户连接状态已变化，请刷新后核对登录账号")
+            await self._disconnect()
+            self._suspended = True
+
+    def resume_rejected_session(self):
+        self._suspended = False
+
+    def new_login_client(self, session_name):
+        # 沿用刚刚收到 Telegram 响应的传输方式，新会话单独协商密钥。
+        return BoundedClient(session_name, self.api_id, self.api_hash, connection=self._connection)
 
     async def _disconnect(self):
         self._closing = True

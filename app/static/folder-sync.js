@@ -7,11 +7,10 @@ function folderServiceFields(saved) {
     `<button type="button" class="${mode === saved.mode ? "selected" : ""}" data-action="folder-mode"
       data-mode="${mode}" aria-pressed="${mode === saved.mode}">${label}</button>`
   ).join("");
-  const account = state.authStatus?.user;
   return `<div id="folder-service" data-mode="${saved.mode}" data-service-id="${esc(saved.service_id)}">
     <div class="modes" role="group" aria-label="同步模式">${modes}</div>
     <div data-folder-mode="builtin" ${builtin ? "" : "hidden"}>
-      ${account ? `<p>当前登录账号 · ${esc(accountText(account))}</p>` : folderLoginPrompt()}
+      <div id="folderAccount">${folderAccountHtml()}</div>
       <p class="muted">直接使用 TopicBackup 的 Telegram 用户账号，在任务组中选择文件夹和分享链接。</p>
     </div>
     <div data-folder-mode="remote" ${builtin ? "hidden" : ""}>
@@ -24,6 +23,13 @@ function folderServiceFields(saved) {
       <button class="primary" type="button" data-action="folder-save">保存设置</button>
     </div>
   </div>`;
+}
+
+function folderAccountHtml() {
+  const auth = state.authStatus;
+  if (!auth) return '<p class="muted">正在读取登录状态...</p>';
+  if (auth.statusError || auth.user_error) return '<p class="error">请在 Telegram 账号中核对连接状态。</p>';
+  return auth.user ? `<p>当前登录账号 · ${esc(accountText(auth.user))}</p>` : folderLoginPrompt();
 }
 
 function folderLoginPrompt() {
