@@ -145,6 +145,13 @@ class TelegramManager:
         await self.ensure_user_connected()
         return await self.user_client.is_user_authorized()
 
+    @asynccontextmanager
+    async def user_session(self) -> AsyncIterator[TelegramClient]:
+        """同一组用户操作期间避免退出登录或替换客户端。"""
+        async with self._user_session_lock:
+            await self.ensure_user_connected()
+            yield self.user_client
+
     async def is_bot_authorized(self) -> bool:
         await self.ensure_bot_connected()
         return await self.bot_client.is_user_authorized()

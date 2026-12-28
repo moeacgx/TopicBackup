@@ -2310,7 +2310,7 @@ function renderSettingsPage() {
     {
       iconKey: "folder",
       title: "文件夹同步服务",
-      subtitle: `<span class="muted">${state.folderConnection?.configured ? "已配置" : "未配置"}</span>`,
+      subtitle: `<span class="muted">${state.folderConnection?.mode === "builtin" ? "内置 · 当前账号" : "远程 · 多账号"}</span>`,
       body: folderServiceFields(state.folderConnection),
     },
   ];
@@ -5100,6 +5100,9 @@ async function logout() {
 
 async function handleAction(action, el) {
   switch (action) {
+    case "folder-mode":
+      selectFolderMode(el);
+      return;
     case "folder-test":
     case "folder-save":
       await configureFolderService(action, el);

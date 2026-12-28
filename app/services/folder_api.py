@@ -7,9 +7,10 @@ from urllib.parse import urlencode, urlsplit
 
 
 class FolderError(Exception):
-    def __init__(self, message: str, retryable: bool = False):
+    def __init__(self, message: str, retryable: bool = False, *, retry_after: int = 0):
         super().__init__(message)
         self.retryable = retryable
+        self.retry_after = retry_after
 
 
 def normalize_root(value: str) -> str:
@@ -92,3 +93,17 @@ class FolderAPI:
     async def links(self, account, user_id, folder_id):
         rows = await self.folder_items(account, user_id, folder_id, "links")
         return [{key: row[key] for key in ("slug", "title", "url", "chat_count")} for row in rows]
+
+    async def chats(self, account, user_id, folder_id):
+        return await self.folder_items(account, user_id, folder_id, "chats")
+
+    async def preview_folder(self, payload):
+        return await self.request("/folders/preview", payload)
+
+    async def preview_sync(self, folder_id, payload):
+        return await self.request(f"/folders/{folder_id}/preview", payload)
+
+    async def write(self, job, payload):
+        folder_path = f"/folders/{job['folder_id']}"
+        path = {"folder": "/folders", "link": folder_path + "/links"}.get(job["kind"], folder_path + "/sync")
+        return await self.request(path, payload)

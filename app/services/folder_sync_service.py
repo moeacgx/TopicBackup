@@ -5,47 +5,63 @@ import json
 import time
 import uuid
 
-from app.folder_sync_store import INSERT_JOB, VALID_CHANNELS, sync_payload
+from app.folder_sync_store import INSERT_JOB, sync_payload, valid_ids
+from app.services.builtin_folders import BuiltinFolders
 from app.services.folder_api import FolderAPI, FolderError, normalize_root
 
 
 class FolderSyncService:
-    def __init__(self, db):
+    def __init__(self, db, telegram):
         self.db = db
+        self.builtin = BuiltinFolders(telegram, db)
         self.lock = asyncio.Lock()
         self.previews = {}
 
     async def connection(self, service_id=None):
-        row = await self.db._fetch_one("SELECT * FROM folder_service WHERE id=1")
+        row = await self.db._fetch_one(
+            """SELECT mode, root, service_id,
+                      CASE WHEN mode='builtin' AND inactive_root=root THEN inactive_token ELSE token END AS token
+               FROM folder_service JOIN folder_mode USING(id) WHERE id=1"""
+        )
         if service_id is not None and row["service_id"] != service_id:
-            raise FolderError("服务地址已变更，请重新打开设置")
+            raise FolderError("同步模式或服务地址已变更，请重新打开设置")
         return row
 
     async def client(self, service_id):
         row = await self.connection(service_id)
+        if row["mode"] == "builtin":
+            return self.builtin
         return FolderAPI(row["root"], row["token"])
 
     async def public_connection(self):
         row = await self.connection()
-        return {"root": row["root"], "configured": bool(row["token"]), "service_id": row["service_id"]}
+        return {
+            "mode": row["mode"], "root": row["root"], "service_id": row["service_id"],
+            "configured": row["mode"] == "builtin" or bool(row["token"]),
+            "remote_configured": bool(row["token"]),
+        }
 
-    async def configure(self, root, token, service_id, test=False):
-        root = normalize_root(root)
+    async def configure(self, payload, test=False):
         async with self.lock:
-            saved = await self.connection(service_id)
-            if root != saved["root"]:
-                if not token:
+            saved = await self.connection(payload.service_id)
+            root, token = saved["root"], saved["token"]
+            if payload.mode == "remote":
+                root = normalize_root(payload.root)
+                supplied = payload.token.get_secret_value().strip()
+                if root != saved["root"] and not supplied:
                     raise FolderError("服务地址已改变，请为新地址重新输入 Token")
-                service_id = uuid.uuid4().hex
-            token = token or saved["token"]
-            client = FolderAPI(root, token)
-            if test:
-                await client.request("/health")
+                token = supplied or token
+                client = FolderAPI(root, token)
+                if test:
+                    await client.request("/health")
+                    return {"ok": True}
+            elif test:
+                await self.builtin.check_login()
                 return {"ok": True}
-            await self.db._execute(
-                "UPDATE folder_service SET root=?, token=?, service_id=? WHERE id=1",
-                (root, token, service_id),
-            )
+            service_id = saved["service_id"]
+            if payload.mode != saved["mode"] or root != saved["root"]:
+                service_id = uuid.uuid4().hex
+            await self.db.save_folder_service(payload.mode, root, token, service_id)
             return await self.public_connection()
 
     async def config(self, group_id):
@@ -125,28 +141,24 @@ class FolderSyncService:
             )
             return await self.group(group_id)
 
-    async def valid_ids(self, group_id):
-        rows = await self.db._fetch_all(VALID_CHANNELS, (group_id,))
-        return [row["channel_chat_id"] for row in rows]
-
     async def preview(self, group_id, selection):
         client = await self.client(selection.service_id)
         config = await self.checked_config(group_id, selection.revision)
         kind, folder_id = selection.kind, selection.folder_id
         payload = {"account": selection.account, "user_id": selection.user_id}
         if kind == "link":
-            chats = await client.folder_items(selection.account, selection.user_id, folder_id, "chats")
+            chats = await client.chats(selection.account, selection.user_id, folder_id)
             ids = [chat["id"] for chat in chats if chat["shareable"]]
             skipped = [chat["id"] for chat in chats if not chat["shareable"]]
             payload.update(title=selection.title, chats=ids)
             result = {"added": ids, "skipped_ids": skipped}
         else:
-            ids = await self.valid_ids(group_id)
+            ids = await valid_ids(self.db, group_id)
             if not ids:
                 raise FolderError("任务组暂无已就绪的有效频道")
             if kind == "folder":
                 folder_id = 0
-                result = await client.request("/folders/preview", {**payload, "chats": ids})
+                result = await client.preview_folder({**payload, "chats": ids})
                 allowed = set(result["added"])
                 payload.update(title=selection.title, chats=[channel for channel in ids if channel in allowed])
             else:
@@ -156,7 +168,7 @@ class FolderSyncService:
                 ):
                     raise FolderError("请先保存并开启当前任务组同步")
                 payload = sync_payload(config, ids, [])
-                result = await client.request(f"/folders/{folder_id}/preview", payload)
+                result = await client.preview_sync(folder_id, payload)
                 skipped = set(result.get("skipped_ids", []))
                 payload["add"] = [channel for channel in ids if channel not in skipped]
         request_id = uuid.uuid4().hex
@@ -179,9 +191,11 @@ class FolderSyncService:
             _, selection, folder_id, payload, ids = preview
             if request_id != payload["request_id"] or not (payload.get("chats") or payload.get("add")):
                 raise FolderError("预览已变更或没有可写入的频道，请重新预览")
-            await self.connection(selection.service_id)
+            connection = await self.connection(selection.service_id)
             await self.checked_config(group_id, selection.revision)
-            if selection.kind != "link" and ids != await self.valid_ids(group_id):
+            if connection["mode"] == "builtin":
+                await self.builtin.current_user(selection.account, selection.user_id)
+            if selection.kind != "link" and ids != await valid_ids(self.db, group_id):
                 raise FolderError("任务组频道已变化，请重新预览")
             job_id = await self.db._execute(INSERT_JOB, (
                 group_id, selection.service_id, selection.revision, key, selection.kind, folder_id,

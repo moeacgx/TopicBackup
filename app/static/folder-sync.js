@@ -2,10 +2,23 @@ const folderBase = "/api/folder-sync";
 
 function folderServiceFields(saved) {
   if (!saved) return '<p class="error">服务配置加载失败，请刷新页面。</p>';
-  return `<div id="folder-service">
+  const builtin = saved.mode === "builtin";
+  const modes = [["builtin", "内置"], ["remote", "远程"]].map(([mode, label]) =>
+    `<button type="button" class="${mode === saved.mode ? "selected" : ""}" data-action="folder-mode"
+      data-mode="${mode}" aria-pressed="${mode === saved.mode}">${label}</button>`
+  ).join("");
+  const account = state.authStatus?.user;
+  return `<div id="folder-service" data-mode="${saved.mode}" data-service-id="${esc(saved.service_id)}">
+    <div class="modes" role="group" aria-label="同步模式">${modes}</div>
+    <div data-folder-mode="builtin" ${builtin ? "" : "hidden"}>
+      ${account ? `<p>当前登录账号 · ${esc(accountText(account))}</p>` : folderLoginPrompt()}
+      <p class="muted">直接使用 TopicBackup 的 Telegram 用户账号，在任务组中选择文件夹和分享链接。</p>
+    </div>
+    <div data-folder-mode="remote" ${builtin ? "hidden" : ""}>
     <label class="field">服务根地址<input data-input="folder-root" type="url" value="${esc(saved.root)}" autocomplete="off"></label>
-    <label class="field">Token<input type="password" autocomplete="new-password" placeholder="${saved.configured ? "已设置，留空保留" : "输入服务 Token"}"></label>
+    <label class="field">Token<input type="password" autocomplete="new-password" placeholder="${saved.remote_configured ? "已设置，留空保留" : "输入服务 Token"}"></label>
     <p class="muted">更换服务地址需重新输入 Token，并在任务组中重新选择同步目标。</p>
+    </div>
     <div class="line">
       <button class="outline" type="button" data-action="folder-test">测试连接</button>
       <button class="primary" type="button" data-action="folder-save">保存设置</button>
@@ -13,16 +26,37 @@ function folderServiceFields(saved) {
   </div>`;
 }
 
+function folderLoginPrompt() {
+  return `<p class="note">请先登录 Telegram 用户账号。</p>
+    <button type="button" class="link" data-action="open-login">登录 Telegram</button>`;
+}
+
+function selectFolderMode(button) {
+  const panel = button.closest("#folder-service");
+  const mode = button.dataset.mode;
+  panel.dataset.mode = mode;
+  panel.querySelectorAll('[data-action="folder-mode"]').forEach(item => {
+    item.classList.toggle("selected", item === button);
+    item.setAttribute("aria-pressed", String(item === button));
+  });
+  panel.querySelectorAll("[data-folder-mode]").forEach(section => {
+    section.hidden = section.dataset.folderMode !== mode;
+  });
+}
+
 async function configureFolderService(action, button) {
   const panel = button.closest("#folder-service");
+  const mode = panel.dataset.mode;
   const root = panel.querySelector('[type="url"]').value.trim().replace(/\/+$/, "");
   const secret = panel.querySelector('[type="password"]');
   const saved = state.folderConnection;
+  if (panel.dataset.serviceId !== saved.service_id) throw new Error("同步配置已改变，请刷新后核对。");
   const test = action === "folder-test";
-  if (root !== saved.root && !secret.value.trim()) throw new Error("请为新服务地址重新输入 Token");
-  if (!test && root !== saved.root && saved.configured) {
+  const newAddress = mode === "remote" && root !== saved.root;
+  if (newAddress && !secret.value.trim()) throw new Error("请为新服务地址重新输入 Token");
+  if (!test && (mode !== saved.mode || newAddress)) {
     const ok = await askConfirm({
-      title: "更换文件夹同步服务？", message: root,
+      title: "更换文件夹同步服务？", message: mode === "builtin" ? "切换到内置模式，使用当前登录账号" : `远程服务 · ${root}`,
       details: ["各任务组需要重新选择账号、文件夹和固定链接。原配置的待处理任务将失效。"],
       confirmText: "确认更换",
     });
@@ -33,7 +67,8 @@ async function configureFolderService(action, button) {
   try {
     const result = await api(folderBase + (test ? "/test" : "/service"), {
       method: test ? "POST" : "PUT",
-      body: JSON.stringify({ service_id: saved.service_id, root, token: secret.value }),
+      body: JSON.stringify({ service_id: saved.service_id, mode,
+        ...(mode === "remote" ? { root, token: secret.value } : {}) }),
     });
     if (!test) {
       secret.value = "";
@@ -108,6 +143,8 @@ async function openFolderGroup(groupId) {
     return;
   }
   if (!active()) return;
+  const builtin = data.mode === "builtin";
+  let needsLogin = false;
   const draft = {
     account: "", user_id: 0, folder_id: 0, invite_slug: "", enabled: false,
     remove_invalid: true, add_completed: true, sync_link: false, notify_failure: true,
@@ -159,8 +196,15 @@ async function openFolderGroup(groupId) {
   }
 
   function fields() {
-    const accountOptions = accounts.map(row => [row.account,
-      `${row.account} · ${row.unavailable ? "不可用" : row.username || row.user_id || "待核对"}`, row.unavailable]);
+    const oldAccount = builtin && data.config?.enabled && (needsLogin || (accounts.length && accounts[0].user_id !== data.config.user_id));
+    const stop = oldAccount ? `<p class="note">账号 ${esc(data.config.user_id)} 的自动同步仍在运行。停用后，待处理任务将失效。</p>
+      <button type="button" class="outline sm" data-folder="stop">停用原账号同步</button>` : "";
+    if (needsLogin) return folderLoginPrompt() + stop;
+    const accountOptions = accounts.map(row => {
+      const label = builtin ? `当前登录 · ${accountText({ ...row, id: row.user_id })}`
+        : `${row.account} · ${row.unavailable ? "不可用" : row.username || row.user_id || "待核对"}`;
+      return [row.account, label, row.unavailable];
+    });
     const folderOptions = folders.map(row => [row.id, `${row.title} · ${row.chat_count} 个会话 (#${row.id})`]);
     const linkOptions = links.map(row => [row.slug, `${row.title || "分享链接"} · ${row.url}`]);
     const link = links.find(row => row.slug === draft.invite_slug);
@@ -168,9 +212,11 @@ async function openFolderGroup(groupId) {
       `<div class="between optrow under"><span>${label}</span>
         <button type="button" role="switch" class="switch${draft[key] ? " active" : ""}" aria-label="${label}" aria-checked="${draft[key]}" data-folder="switch" data-key="${key}"></button></div>`
     ).join("");
-    return `${data.stale ? '<p class="error">服务地址已变化，请重新选择同步目标。</p>' : ""}
+    return `<p class="muted">${builtin ? "内置 · 当前登录账号" : "远程 · 多账号"}</p>
+      ${stop}
+      ${data.stale ? '<p class="error">同步模式或服务地址已变化，请重新选择同步目标。</p>' : ""}
       ${folderSelect("账号", "account", draft.account, accountOptions)}
-      ${draft.user_id ? `<small>用户 ID　${esc(draft.user_id)}</small>` : ""}
+      ${!builtin && draft.user_id ? `<small>用户 ID　${esc(draft.user_id)}</small>` : ""}
       ${folderSelect("文件夹", "folder_id", draft.folder_id, folderOptions)}
       ${folderSelect("固定分享链接", "invite_slug", draft.invite_slug, linkOptions)}
       ${link ? `<div class="note">${esc(link.url)}</div>` : ""}
@@ -215,7 +261,7 @@ async function openFolderGroup(groupId) {
     const footer = review ? `<button class="outline" data-folder="back">返回</button>
       <button class="primary" data-folder="confirm" ${review.preview.can_write ? "" : "disabled"}>确认${folderActions[review.kind]}</button>`
       : `<button class="outline" data-action="modal-close">关闭</button>
-         ${data.configured ? '<button class="primary" data-folder="save">保存设置</button>' : ""}`;
+         ${data.configured && !needsLogin ? '<button class="primary" data-folder="save">保存设置</button>' : ""}`;
     setModal({ title: review ? folderActions[review.kind] : title,
       body: `<div class="folder-panel">${feedback ? `<p class="note" role="status">${esc(feedback)}</p>` : ""}${body}</div>`,
       footer });
@@ -320,6 +366,10 @@ async function openFolderGroup(groupId) {
     if (action === "switch") {
       const key = button.dataset.key;
       draft[key] = !draft[key];
+    } else if (action === "stop") {
+      data = await api(path, { method: "PUT", body: JSON.stringify({ ...data.config, enabled: false }) });
+      draft.enabled = false;
+      feedback = "原账号的自动同步已停用";
     } else if (action === "save") {
       if (!draft.user_id || !draft.folder_id) throw new Error("请先选择账号和文件夹");
       if (draft.enabled && draft.sync_link && !draft.invite_slug) throw new Error("请选择要同步的固定分享链接");
@@ -370,6 +420,17 @@ async function openFolderGroup(groupId) {
   if (data.configured) {
     await run(async () => {
       accounts = await api(`${folderBase}/accounts?service_id=${encodeURIComponent(data.service_id)}`);
+      if (builtin) {
+        needsLogin = accounts.length === 0;
+        if (needsLogin) return;
+        if (draft.user_id && draft.user_id !== accounts[0].user_id) {
+          draft.account = "";
+          draft.user_id = 0;
+          selectFolder(0);
+          feedback = "登录账号已切换，请重新选择账号、文件夹和固定链接后保存。";
+          return;
+        }
+      }
       await loadFolders();
     });
   }
