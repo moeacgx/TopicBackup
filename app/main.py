@@ -11,6 +11,7 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import get_settings
 from app.db import Database
+from app.routers import folder_sync
 from app.routers import auth, bindings, channels, dashboard, panel_auth, queue, settings, source_groups, topics, update
 from app.services.app_restart_service import AppRestartService
 from app.services.bot_admin_registry import BotAdminRegistry
@@ -19,6 +20,8 @@ from app.services.panel_auth_service import PanelAuthService
 from app.services.channel_service import ChannelService
 from app.services.clone_settings_service import CloneSettingsService
 from app.services.clone_service import CloneService
+from app.services.folder_sync_service import FolderSyncService
+from app.services.folder_sync_worker import FolderSyncWorker
 from app.services.listener_service import ListenerService
 from app.services.monitor_service import MonitorService
 from app.services.notification_settings_service import NotificationSettingsService
@@ -104,6 +107,8 @@ async def lifespan(app: FastAPI):
 
     app.state.settings = settings_obj
     app.state.db = db
+    app.state.folder_sync = FolderSyncService(db)
+    app.state.folder_worker = FolderSyncWorker(app.state.folder_sync, telegram)
     app.state.telegram = telegram
     app.state.notification_settings = notification_settings_service
     app.state.topic_service = topic_service
@@ -191,6 +196,7 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(max(30, int(settings_obj.update_check_interval_seconds)))
 
     tasks = [
+        asyncio.create_task(app.state.folder_worker.run(), name="folder_sync_loop"),
         asyncio.create_task(monitor_loop(), name="monitor_loop"),
         asyncio.create_task(bot_updates_loop(), name="bot_updates_loop"),
         asyncio.create_task(standby_loop(), name="standby_loop"),
@@ -215,6 +221,7 @@ _app_root = _resolve_app_root()
 app.mount("/static", StaticFiles(directory=str(_app_root / "app" / "static")), name="static")
 
 app.include_router(dashboard.router)
+app.include_router(folder_sync.router)
 app.include_router(panel_auth.router)
 app.include_router(auth.router)
 app.include_router(source_groups.router)

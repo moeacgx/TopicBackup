@@ -463,6 +463,7 @@ async function loadAll() {
     ["standby", "/api/channels/standby"],
     ["queue", "/api/queue/recovery"],
     ["banned", "/api/channels/banned"],
+    ["folderConnection", "/api/folder-sync/service"],
     ["authStatus", "/api/auth/status"],
     ["adminData", "/api/settings/bot-admins"],
     ["notify", "/api/settings/telegram-notify"],
@@ -2306,6 +2307,12 @@ function renderSettingsPage() {
       subtitle: `<span class="muted" data-update-summary>当前版本 v${esc(version)}</span>`,
       body: `<div id="updatePanel">${renderUpdatePanelHtml()}</div>`,
     },
+    {
+      iconKey: "folder",
+      title: "文件夹同步服务",
+      subtitle: `<span class="muted">${state.folderConnection?.configured ? "已配置" : "未配置"}</span>`,
+      body: folderServiceFields(state.folderConnection),
+    },
   ];
   return (
     pageHeader("") +
@@ -2613,6 +2620,7 @@ function openGroupOptions(groupId) {
   const body = `
     <button type="button" class="option" data-action="sync-group" data-group-id="${esc(group.id)}">${icon("refresh")}同步话题${icon("right", "fold")}</button>
     <button type="button" class="option" data-action="toggle-group-enabled" data-group-id="${esc(group.id)}">${icon(enabled ? "pause" : "play")}${enabled ? "暂停任务组" : "启动任务组"}${icon("right", "fold")}</button>
+    <button type="button" class="option" data-action="folder-group" data-group-id="${esc(group.id)}">${icon("folder")}文件夹同步${icon("right", "fold")}</button>
     <div class="optrow under">
       <span class="grow">媒体 MD5 策略</span>
       <select data-change="group-md5" aria-label="媒体策略">
@@ -5092,6 +5100,13 @@ async function logout() {
 
 async function handleAction(action, el) {
   switch (action) {
+    case "folder-test":
+    case "folder-save":
+      await configureFolderService(action, el);
+      return;
+    case "folder-group":
+      await openFolderGroup(Number(el.dataset.groupId));
+      return;
     case "modal-close":
       if (modalResolver) {
         resolveModal(false);
@@ -5350,6 +5365,10 @@ function handleInputEvent(event) {
     return;
   }
   const type = el.dataset.input;
+  if (type === "folder-root") {
+    el.closest("#folder-service").querySelector('[type="password"]').value = "";
+    return;
+  }
   if (type === "search") {
     state.query = el.value;
     const container = document.getElementById("groups");
