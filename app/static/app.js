@@ -454,7 +454,39 @@ function applyPerfFromApi(data, force = false) {
   state.perf.draft = draft;
 }
 
+let authRequest = null;
+
+async function refreshTelegramStatus(afterLogin = false) {
+  if (authRequest && !afterLogin) return;
+  authRequest?.abort();
+  const request = new AbortController();
+  authRequest = request;
+  const timer = setTimeout(() => request.abort(), 35000);
+  try {
+    const status = await api("/api/auth/status", { signal: request.signal });
+    if (request !== authRequest) return;
+    state.authStatus = status;
+  } catch (error) {
+    if (request !== authRequest) return;
+    state.authStatus = { statusError: request.signal.aborted ? "Telegram 状态查询超时" : errorMessage(error) };
+  } finally {
+    clearTimeout(timer);
+    if (request === authRequest) authRequest = null;
+  }
+  // 仅更新账号区域，避免迟到的响应清空正在填写的设置。
+  updateFooterDom();
+  const summary = document.querySelector("[data-auth-summary]");
+  if (summary) summary.textContent = authSummaryText();
+  const body = document.getElementById("telegramAccount");
+  if (body) body.innerHTML = renderAuthSettingsBody();
+  const folderAccount = document.getElementById("folderAccount");
+  if (folderAccount) folderAccount.innerHTML = folderAccountHtml();
+}
+
 async function loadAll() {
+  // Telegram 重连和 GitHub 版本查询可能等待数十秒，面板数据先独立显示。
+  void refreshTelegramStatus();
+  void refreshUpdateStatus({ background: true });
   const savedNotify = state.notify.saved;
   const specs = [
     ["sourceGroups", "/api/source-groups"],
@@ -464,10 +496,8 @@ async function loadAll() {
     ["queue", "/api/queue/recovery"],
     ["banned", "/api/channels/banned"],
     ["folderConnection", "/api/folder-sync/service"],
-    ["authStatus", "/api/auth/status"],
     ["adminData", "/api/settings/bot-admins"],
     ["notify", "/api/settings/telegram-notify"],
-    ["updateStatus", "/api/update/status"],
   ];
   const results = await Promise.allSettled(specs.map(([, url]) => api(url)));
   let firstError = null;
@@ -514,13 +544,6 @@ async function loadAll() {
     if (!validStandbyIds.has(id)) {
       state.standbySelected.delete(id);
     }
-  }
-  if (
-    state.updateStatus &&
-    !state.updateBusy &&
-    state.updateStatus.progress
-  ) {
-    state.updateProgress = state.updateStatus.progress;
   }
   return firstError;
 }
@@ -591,6 +614,10 @@ function isTelegramConnected() {
 }
 
 function footerTelegramText() {
+  if (!state.authStatus) return "Telegram 连接检查中";
+  if (state.authStatus.statusError || state.authStatus.user_error || state.authStatus.bot_error) {
+    return "Telegram 连接异常";
+  }
   return isTelegramConnected() ? "Telegram 已连接" : "Telegram 待登录";
 }
 
@@ -1557,6 +1584,7 @@ function authSummaryText() {
   if (!auth) {
     return "正在读取登录状态...";
   }
+  if (auth.statusError || auth.user_error || auth.bot_error) return "Telegram 连接异常";
   if (auth.user_authorized && auth.bot_authorized) {
     return "用户账号、Bot 均已连接";
   }
@@ -1573,6 +1601,13 @@ function renderAuthSettingsBody() {
   const auth = state.authStatus;
   if (!auth) {
     return `<p class="empty">正在读取登录状态...</p>`;
+  }
+  if (auth.statusError) {
+    return `<p class="error">${esc(auth.statusError)}</p>
+      <div class="between">
+        <button type="button" class="link" data-action="refresh-telegram">重新读取状态</button>
+        <button type="button" class="link" data-action="open-login">选择登录方式</button>
+      </div>`;
   }
   const userOk = !!auth.user_authorized;
   const botOk = !!auth.bot_authorized;
@@ -2286,8 +2321,8 @@ function renderSettingsPage() {
     {
       iconKey: "user",
       title: "Telegram 账号",
-      subtitle: `<span class="muted">${esc(authSummaryText())}</span>`,
-      body: renderAuthSettingsBody(),
+      subtitle: `<span class="muted" data-auth-summary>${esc(authSummaryText())}</span>`,
+      body: `<div id="telegramAccount">${renderAuthSettingsBody()}</div>`,
     },
     {
       iconKey: "users",
@@ -3269,13 +3304,30 @@ function waitForRestartAndReload(expectedVersion, maxWaitMs = 90000) {
   })();
 }
 
-async function refreshUpdateStatus() {
-  const status = await api("/api/update/status");
-  state.updateStatus = status;
-  if (status && status.progress && !state.updateBusy) {
-    state.updateProgress = status.progress;
+let loadingUpdateStatus = false;
+
+async function refreshUpdateStatus({ background = false } = {}) {
+  if (background && (loadingUpdateStatus || state.updateBusy)) return;
+  if (background) loadingUpdateStatus = true;
+  const previous = state.updateStatus;
+  try {
+    const status = await api("/api/update/status");
+    // 手动检查或更新的结果优先。
+    if (background && (state.updateStatus !== previous || state.updateBusy ||
+        document.querySelector('[data-action="update-check"][data-busy="1"]'))) return;
+    state.updateStatus = status;
+    if (status?.progress && !state.updateBusy) state.updateProgress = status.progress;
+    if (background) refreshUpdatePanelDom();
+    return status;
+  } catch (error) {
+    if (!background) throw error;
+    if (!state.updateStatus) {
+      state.updateStatus = { ok: false, error: errorMessage(error) };
+      refreshUpdatePanelDom();
+    }
+  } finally {
+    if (background) loadingUpdateStatus = false;
   }
-  return status;
 }
 
 /* ---------- 事件处理 ---------- */
@@ -4603,12 +4655,7 @@ async function finishLogin() {
   }
   closeModal();
   toast("Telegram 登录成功", "success");
-  try {
-    state.authStatus = await api("/api/auth/status");
-    render();
-  } catch (error) {
-    showError(error, "已登录，刷新账号状态失败");
-  }
+  await refreshTelegramStatus(true);
 }
 
 async function submitLogin(button) {
@@ -5126,6 +5173,9 @@ async function handleAction(action, el) {
       return;
     case "nav":
       await navTo(Number(el.dataset.page || 0));
+      return;
+    case "refresh-telegram":
+      await refreshTelegramStatus();
       return;
     case "footer-telegram":
       await navTo(3, 1);

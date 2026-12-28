@@ -56,7 +56,6 @@ async def lifespan(app: FastAPI):
         settings_obj,
         notification_settings=notification_settings_service,
     )
-    await telegram.start()
 
     topic_service = TopicService(db, telegram, settings_obj.topic_avatar_dir)
     channel_service = ChannelService(db, telegram)
@@ -196,6 +195,8 @@ async def lifespan(app: FastAPI):
             await asyncio.sleep(max(30, int(settings_obj.update_check_interval_seconds)))
 
     tasks = [
+        # 先注册监听，再在后台连接 Telegram，避免重启时面板等待网络超时。
+        asyncio.create_task(telegram.start(), name="telegram_start"),
         asyncio.create_task(app.state.folder_worker.run(), name="folder_sync_loop"),
         asyncio.create_task(monitor_loop(), name="monitor_loop"),
         asyncio.create_task(bot_updates_loop(), name="bot_updates_loop"),

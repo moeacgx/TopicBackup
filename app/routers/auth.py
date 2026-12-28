@@ -2,6 +2,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel, Field
 
 from app.deps import get_state, require_panel_auth
+from app.services.telegram_manager import user_session_error
 
 router = APIRouter(prefix="/api/auth", tags=["auth"], dependencies=[Depends(require_panel_auth)])
 
@@ -50,7 +51,7 @@ async def send_phone_code(payload: PhoneCodeRequest, request: Request):
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="连接 Telegram 超时，请先检查是否收到验证码，再重试") from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=user_session_error(exc)) from exc
 
 
 @router.post("/phone/login")
@@ -61,7 +62,7 @@ async def phone_login(payload: PhoneLoginRequest, request: Request):
             payload.phone, payload.code, payload.password, flow_id=payload.flow_id
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=user_session_error(exc)) from exc
 
 
 @router.post("/password/login")
@@ -72,7 +73,7 @@ async def password_login(payload: PasswordOnlyLoginRequest, request: Request):
             payload.password, payload.session_id, flow_id=payload.flow_id
         )
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=user_session_error(exc)) from exc
 
 
 @router.post("/qr/create")
@@ -83,7 +84,7 @@ async def create_qr(request: Request):
     except TimeoutError as exc:
         raise HTTPException(status_code=504, detail="连接 Telegram 超时，请重新生成二维码") from exc
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        raise HTTPException(status_code=400, detail=user_session_error(exc)) from exc
 
 
 @router.get("/qr/poll/{session_id}")

@@ -10,6 +10,7 @@ from telethon import errors, functions, types, utils
 from app.folder_sync_store import applicable_changes, valid_ids
 from app.services.bounded_client import fail_on_flood_wait
 from app.services.folder_api import FolderError
+from app.services.telegram_manager import USER_KEY_UNKNOWN
 
 
 INVALID_LINK = "原分享链接已失效或不属于这个文件夹，请核对原链接"
@@ -210,6 +211,8 @@ class BuiltinFolders:
             seconds = getattr(exc, "seconds", 0)
             message = f"Telegram 限流，请等待 {seconds} 秒" if seconds else "Telegram 限流，请稍后重试"
             raise FolderError(message, True, retry_after=seconds) from None
+        except errors.AuthKeyNotFound:
+            raise FolderError(USER_KEY_UNKNOWN, True) from None
         except errors.UnauthorizedError:
             raise LoginRequired() from None
         except errors.RPCError as exc:
