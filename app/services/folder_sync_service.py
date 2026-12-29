@@ -5,7 +5,7 @@ import json
 import time
 import uuid
 
-from app.folder_sync_store import INSERT_JOB, sync_payload, valid_ids
+from app.folder_sync_store import INSERT_JOB, sync_payload, valid_channel_titles, valid_ids
 from app.services.builtin_folders import BuiltinFolders
 from app.services.folder_api import FolderAPI, FolderError, normalize_root
 
@@ -92,21 +92,23 @@ class FolderSyncService:
         jobs = await self.db._fetch_all(
             """SELECT id, kind, status, attempts, due, detail, updated_at, result, revision, service_id,
                       folder_id, payload FROM folder_jobs WHERE source_group_id=?
-               AND ((service_id=? AND revision=? AND status NOT IN ('done','obsolete'))
+               AND ((service_id=? AND revision=? AND status NOT IN ('done','obsolete','skipped'))
                     OR id IN (SELECT id FROM folder_jobs WHERE source_group_id=? ORDER BY id DESC LIMIT 10))
                ORDER BY id DESC""",
             (group_id, service["service_id"], revision, group_id),
         )
         for job in jobs:
             payload = json.loads(job.pop("payload"))
-            if job["kind"] in ("bind", "completed", "invalid"):
+            if job["kind"] in ("bind", "completed", "invalid", "collect", "archive"):
                 job["add"] = payload["add"]
                 job["remove"] = payload["remove"]
                 job["sync_link"] = bool(payload.get("invite_slug"))
             job["account"] = payload["account"]
             job["user_id"] = payload["user_id"]
             job["result"] = json.loads(job["result"]) if job["result"] else {}
-            if job["status"] != "done" and (job["service_id"] != service["service_id"] or job["revision"] != revision):
+            if job["status"] not in ("done", "skipped") and (
+                job["service_id"] != service["service_id"] or job["revision"] != revision
+            ):
                 job["status"] = "obsolete"
         return {**service, "config": None if stale else config, "revision": revision,
                 "stale": stale, "cloning": cloning, "jobs": jobs}
@@ -122,15 +124,23 @@ class FolderSyncService:
         service_id = values["service_id"]
         account, user_id, folder_id = values["account"], values["user_id"], values["folder_id"]
         saved = await self.checked_config(group_id, revision)
+        invalid_folder_id = values["invalid_folder_id"] if values["remove_invalid"] else 0
+        values["invalid_folder_id"] = invalid_folder_id
+        if invalid_folder_id == folder_id:
+            raise FolderError("失效频道文件夹必须与同步文件夹不同")
         # 服务不可用时仍允许停止原有同步。
         target_keys = ("service_id", "account", "user_id", "folder_id", "invite_slug")
         same_target = saved and all(values[k] == saved[k] for k in target_keys)
         same_sync = saved and all(saved[k] == v for k, v in values.items() if k != "notify_failure")
         if not same_sync and (values["enabled"] or not same_target):
             client = await self.client(service_id)
+            if values["archive_after_add"] and client is not self.builtin:
+                raise FolderError("远程模式暂不支持自动归档")
             folders = await client.folders(account)
             if folders["user_id"] != user_id or not any(f["id"] == folder_id for f in folders["folders"]):
                 raise FolderError("账号身份或文件夹已变化，请重新选择")
+            if invalid_folder_id and not any(f["id"] == invalid_folder_id and not f["shared"] for f in folders["folders"]):
+                raise FolderError("请选择当前账号下未分享的失效频道文件夹")
             if values["sync_link"] or values["invite_slug"]:
                 links = await client.links(account, user_id, folder_id)
                 if not any(link["slug"] == values["invite_slug"] for link in links):
@@ -147,16 +157,18 @@ class FolderSyncService:
                 return await self.group(group_id)
             await self.db._execute(
                 """INSERT INTO folder_config(source_group_id, revision, service_id, account, user_id,
-                       folder_id, invite_slug, enabled, remove_invalid, add_completed, sync_link, notify_failure)
-                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                       folder_id, invite_slug, enabled, remove_invalid, add_completed, sync_link, notify_failure,
+                       archive_after_add, invalid_folder_id)
+                   VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT(source_group_id) DO UPDATE SET revision=excluded.revision,
                        service_id=excluded.service_id, account=excluded.account, user_id=excluded.user_id,
                        folder_id=excluded.folder_id, invite_slug=excluded.invite_slug, enabled=excluded.enabled,
                        remove_invalid=excluded.remove_invalid, add_completed=excluded.add_completed,
-                       sync_link=excluded.sync_link, notify_failure=excluded.notify_failure""",
+                       sync_link=excluded.sync_link, notify_failure=excluded.notify_failure,
+                       archive_after_add=excluded.archive_after_add, invalid_folder_id=excluded.invalid_folder_id""",
                 (group_id, uuid.uuid4().hex, service_id, account, user_id, folder_id, values["invite_slug"],
                  values["enabled"], values["remove_invalid"], values["add_completed"],
-                 values["sync_link"], values["notify_failure"]),
+                 values["sync_link"], values["notify_failure"], values["archive_after_add"], invalid_folder_id),
             )
             return await self.group(group_id)
 
@@ -165,6 +177,7 @@ class FolderSyncService:
         config = await self.checked_config(group_id, selection.revision)
         kind, folder_id = selection.kind, selection.folder_id
         payload = {"account": selection.account, "user_id": selection.user_id}
+        titles = {}
         if kind == "link":
             chats = await client.chats(selection.account, selection.user_id, folder_id)
             ids = [chat["id"] for chat in chats if chat["shareable"]]
@@ -172,7 +185,8 @@ class FolderSyncService:
             payload.update(title=selection.title, chats=ids)
             result = {"added": ids, "skipped_ids": skipped}
         else:
-            ids = await valid_ids(self.db, group_id)
+            titles = await valid_channel_titles(self.db, group_id)
+            ids = list(titles)
             if not ids:
                 raise FolderError("任务组暂无已就绪的有效频道")
             if kind == "folder":
@@ -188,13 +202,23 @@ class FolderSyncService:
                     raise FolderError("请先保存并开启当前任务组同步")
                 payload = sync_payload(config, ids, [])
                 result = await client.preview_sync(folder_id, payload)
-                skipped = set(result.get("skipped_ids", []))
-                payload["add"] = [channel for channel in ids if channel not in skipped]
+                if client is self.builtin:
+                    # 固化用户看到的差量。只确认加入文件夹的私有频道，后续权限变化也不能扩大分享范围。
+                    changes = set(result["added"]) | set(result["link_added"])
+                    payload["add"] = [channel for channel in ids if channel in changes]
+                    if config["sync_link"]:
+                        payload["folder_add"] = result["added"]
+                        payload["link_add"] = result["link_added"]
+                else:
+                    skipped = set(result.get("skipped_ids", []))
+                    payload["add"] = [channel for channel in ids if channel not in skipped]
         request_id = uuid.uuid4().hex
         payload["request_id"] = request_id
         self.previews[group_id] = (time.monotonic(), selection, folder_id, payload, ids)
-        return {"request_id": request_id, "ids": ids, "can_write": bool(payload.get("chats") or payload.get("add")),
-                **{key: result.get(key, []) for key in ("added", "link_added", "skipped_ids", "deferred_ids")}}
+        return {"request_id": request_id, "ids": ids, "titles": titles,
+                "can_write": bool(payload.get("chats") or payload.get("add")),
+                **{key: result.get(key, []) for key in ("added", "link_added", "link_skipped_ids", "skipped_ids",
+                                                       "deferred_ids", "archive_ids")}}
 
     async def confirm(self, group_id, request_id):
         async with self.lock:

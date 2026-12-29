@@ -113,18 +113,19 @@ async function configureFolderService(action, button) {
 
 const folderSwitches = {
   enabled: "自动同步",
-  remove_invalid: "失效后移除",
+  remove_invalid: "频道失效后自动移除",
   add_completed: "新绑定或克隆完成后添加",
+  archive_after_add: "加入文件夹后自动归档",
   sync_link: "同步到固定分享链接",
   notify_failure: "失败时发送 Telegram 通知",
 };
 const folderActions = {
   folder: "新建文件夹", link: "新建分享链接", initialize: "初始化现有频道",
-  completed: "克隆完成", invalid: "失效移除", bind: "新增绑定",
+  completed: "克隆完成", invalid: "失效移除", bind: "新增绑定", collect: "转存失效频道", archive: "自动归档",
 };
 const folderStatuses = {
   pending: "等待同步", retry: "等待重试", done: "已完成", failed: "同步失败",
-  partial: "部分跳过", deferred: "延迟移除", obsolete: "已失效",
+  partial: "部分跳过", deferred: "延迟移除", obsolete: "已失效", skipped: "已跳过自动同步",
 };
 
 function folderJobList({ jobs, cloning }) {
@@ -148,14 +149,21 @@ function folderJobList({ jobs, cloning }) {
     const folderId = result.folder_id || job.folder_id;
     const target = result.url || (folderId ? `文件夹 #${folderId}` : "");
     const changes = [];
-    if (job.add?.length) changes.push(`添加 ${job.add.join("，")}`);
+    if (job.add?.length) changes.push(`${job.kind === "archive" ? "归档" : "添加"} ${job.add.join("，")}`);
     if (job.remove?.length) changes.push(`移除 ${job.remove.join("，")}`);
+    const applied = ["done", "partial", "deferred"].includes(job.status) ? [
+      [job.kind === "collect" ? "已加入失效频道文件夹" : "已加入文件夹", result.added],
+      ["已归档", result.archived], ["已加入固定链接", result.link_added],
+      ["已从文件夹移除", result.removed], ["已从固定链接移除", result.link_removed],
+    ].filter(([, ids]) => Array.isArray(ids) && ids.length).map(([label, ids]) => `${label} · ${ids.join("，")}`) : [];
+    const showTarget = changes.length && (job.status !== "done" || !applied.length);
     return `<div class="optrow under">
       <div class="grow">
         <strong>${esc(folderActions[job.kind])} · ${esc(folderStatuses[job.status])}</strong>
         <div class="muted">#${job.id} · ${esc(job.account)} · ${esc(formatDateTime(job.updated_at.replace(" ", "T") + "Z"))}${esc(next)}</div>
         ${target ? `<div>${esc(target)}${job.sync_link ? " · 固定分享链接" : ""}</div>` : ""}
-        ${changes.length ? `<div class="muted">同步目标 · ${esc(changes.join(" · "))}</div>` : ""}
+        ${showTarget ? `<div class="muted">同步目标 · ${esc(changes.join(" · "))}</div>` : ""}
+        ${applied.map(line => `<div>${esc(line)}</div>`).join("")}
         ${job.detail ? `<div class="${retry ? "error" : "muted"}">${esc(job.detail)}</div>` : ""}
       </div>
       ${retry ? `<button type="button" class="outline sm" data-folder="retry" data-id="${job.id}">重试</button>` : ""}
@@ -198,6 +206,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
   const draft = {
     account: "", user_id: 0, folder_id: 0, invite_slug: "", enabled: false,
     remove_invalid: true, add_completed: true, sync_link: false, notify_failure: true,
+    invalid_folder_id: 0, archive_after_add: false,
   };
   if (data.config) {
     for (const key of Object.keys(draft)) {
@@ -260,10 +269,25 @@ async function openFolderGroup(groupId, expectedServiceId) {
     const link = links?.find(row => row.slug === draft.invite_slug);
     const folderHint = !draft.account ? "请先选择账号" : folders?.length === 0 ? "暂无文件夹，可在下方新建" : "请选择文件夹";
     const linkHint = !draft.folder_id ? "请先选择文件夹" : links?.length === 0 ? "暂无分享链接，可在下方新建" : "请选择固定分享链接";
-    const switches = Object.entries(folderSwitches).map(([key, label]) =>
-      `<div class="between optrow under"><span>${label}</span>
-        <button type="button" role="switch" class="switch${draft[key] ? " active" : ""}" aria-label="${label}" aria-checked="${draft[key]}" data-folder="switch" data-key="${key}"></button></div>`
-    ).join("");
+    const invalidFolders = (folders || []).filter(row => row.id !== draft.folder_id && !row.shared)
+      .map(row => [row.id, `${row.title} (#${row.id})`]);
+    const switches = Object.entries(folderSwitches).map(([key, label]) => {
+      if (key === "archive_after_add" && !builtin) return "";
+      let extra = "";
+      if (key === "remove_invalid" && draft.remove_invalid) {
+        const source = draft.sync_link ? "原文件夹和固定链接" : "原文件夹";
+        const hint = draft.invalid_folder_id
+          ? `从${source}移除后，自动转存到所选文件夹。`
+          : `自动从${source}移除。可选择另一个未分享的文件夹集中存放失效频道。`;
+        extra = folderSelect("失效频道文件夹（可选）", "invalid_folder_id", draft.invalid_folder_id, invalidFolders, "仅移除，不转存")
+          + `<small class="muted">${hint}</small>`;
+      }
+      if (key === "archive_after_add" && draft.archive_after_add) {
+        extra = '<small class="muted">仅归档本次新加入的会话，包含确认初始化时新增的频道。可在 Telegram「已归档聊天」中查看。</small>';
+      }
+      return `<div class="between optrow under"><span>${label}</span>
+        <button type="button" role="switch" class="switch${draft[key] ? " active" : ""}" aria-label="${label}" aria-checked="${draft[key]}" data-folder="switch" data-key="${key}"></button></div>${extra}`;
+    }).join("");
     return `<p class="muted">${builtin ? "内置 · 当前登录账号" : "远程 · 多账号"}</p>
       ${stop}
       ${data.stale ? '<p class="error">同步模式或服务地址已变化，请重新选择同步目标。</p>' : ""}
@@ -289,13 +313,19 @@ async function openFolderGroup(groupId, expectedServiceId) {
     const folder = folders?.find(item => item.id === draft.folder_id);
     const targetName = kind === "folder" ? title : `${folder?.title || "文件夹"} #${draft.folder_id}`;
     const link = kind === "initialize" && draft.sync_link ? draft.invite_slug : "";
+    const channelList = ids => ids.map(id => {
+      const topic = preview.titles?.[id];
+      return esc(topic ? `${topic} · ${id}` : String(id));
+    }).join("<br>") || "无";
     return `<p>${esc(draft.account)}（${esc(draft.user_id)}） · ${esc(targetName)}</p>
       ${kind === "link" ? `<p>将分享以下可分享的会话，包含手动添加的内容。${esc(title)}</p>` : ""}
       ${link ? `<p>固定链接 · ${esc(link)}</p>` : ""}
-      <div class="note">${kind === "link" ? "可分享" : "任务组有效频道"} · ${preview.ids.length} 个<br>${esc(preview.ids.join("，"))}</div>
+      <details class="note"><summary>${kind === "link" ? "可分享" : "任务组有效频道"} · ${preview.ids.length} 个</summary>${channelList(preview.ids)}</details>
       ${[["added", kind === "link" ? "加入链接" : "加入文件夹"], ["link_added", "加入固定链接"], ["skipped_ids", "跳过"]].map(([key, label]) =>
-        `<p>${label} · ${esc(preview[key].join("，") || "无")}</p>`).join("")}
-      ${!preview.can_write ? '<p class="error">没有可写入的频道</p>' : ""}`;
+        `<p>${label} · ${preview[key].length} 个${preview[key].length ? `<br>${channelList(preview[key])}` : ""}</p>`).join("")}
+      ${preview.link_skipped_ids?.length ? `<p class="note">以下频道可加入文件夹，暂时无法加入固定链接。请核对主账号的邀请用户权限，补齐后重新预览。<br>${channelList(preview.link_skipped_ids)}</p>` : ""}
+      ${preview.archive_ids?.length ? `<p class="note">将自动归档「加入文件夹」中的 ${preview.archive_ids.length} 个新增频道。</p>` : ""}
+      ${!preview.can_write ? '<p class="muted">当前没有需要写入的频道</p>' : ""}`;
   }
 
   function bindButtons(root) {
@@ -352,7 +382,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
   }
 
   function selectFolder(id) {
-    Object.assign(draft, { folder_id: id, invite_slug: "", sync_link: false });
+    Object.assign(draft, { folder_id: id, invite_slug: "", sync_link: false, invalid_folder_id: 0, archive_after_add: false });
     links = null;
   }
 
@@ -366,6 +396,8 @@ async function openFolderGroup(groupId, expectedServiceId) {
     } else if (select.name === "folder_id") {
       selectFolder(Number(select.value));
       await loadLinks();
+    } else if (select.name === "invalid_folder_id") {
+      draft.invalid_folder_id = Number(select.value);
     } else {
       draft.invite_slug = select.value;
       draft.sync_link = Boolean(select.value);
@@ -419,6 +451,7 @@ async function openFolderGroup(groupId, expectedServiceId) {
     if (action === "switch") {
       const key = button.dataset.key;
       draft[key] = !draft[key];
+      if (key === "remove_invalid" && !draft.remove_invalid) draft.invalid_folder_id = 0;
     } else if (action === "stop") {
       data = await api(path, { method: "PUT", body: JSON.stringify({ ...data.config, enabled: false }) });
       draft.enabled = false;

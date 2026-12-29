@@ -104,6 +104,12 @@ class FolderAPI:
         return await self.request(f"/folders/{folder_id}/preview", payload)
 
     async def write(self, job, payload):
+        if job["kind"] == "collect":
+            info = await self.folders(payload["account"])
+            if info["user_id"] != payload["user_id"] or not any(
+                f["id"] == job["folder_id"] and f["shared"] is False for f in info["folders"]
+            ):
+                raise FolderError("失效频道文件夹已失效、已分享或账号已变更，请重新核对")
         folder_path = f"/folders/{job['folder_id']}"
         path = {"folder": "/folders", "link": folder_path + "/links"}.get(job["kind"], folder_path + "/sync")
         return await self.request(path, payload)

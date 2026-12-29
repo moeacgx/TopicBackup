@@ -307,7 +307,7 @@ class RecoveryWorker:
                     f"跳过 {clone_stats['skipped']} 条，{progress_summary}"
                 )
                 last_cloned_message_id = int(clone_stats.get("last_cloned_message_id") or start_message_id)
-                await self.db.mark_recovery_done(
+                folder_status = await self.db.mark_recovery_done(
                     queue_id=queue_id,
                     new_channel_chat_id=new_channel_id,
                     summary=summary,
@@ -330,6 +330,7 @@ class RecoveryWorker:
                         new_channel_id=new_channel_id,
                         new_channel_username=new_channel_username,
                         clone_stats=clone_stats,
+                        folder_status=folder_status,
                         resumed_from=resumed_from,
                         last_message_id=last_cloned_message_id,
                         range_text=range_text,

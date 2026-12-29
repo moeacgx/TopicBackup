@@ -40,6 +40,8 @@ class GroupConfig(Target):
     invite_slug: str = ""
     enabled: bool
     remove_invalid: bool
+    invalid_folder_id: int = Field(default=0, ge=0)
+    archive_after_add: bool = False
     add_completed: bool
     sync_link: bool
     notify_failure: bool
