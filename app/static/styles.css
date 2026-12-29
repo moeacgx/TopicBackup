@@ -2626,3 +2626,167 @@ dialog.channel4 .history4 {
     gap: 6px 11px;
   }
 }
+
+/* 频道管理沿用面板的列表、状态、按钮和弹窗。 */
+.auto-tabs {
+  display: flex;
+  gap: 8px;
+  margin-bottom: 24px;
+  padding-bottom: 9px;
+  border-bottom: 1px solid var(--line);
+}
+
+.auto-tabs button {
+  padding: 9px 14px;
+  border-radius: 9px;
+  color: var(--muted);
+}
+
+.auto-tabs button[aria-current],
+.auto-tabs button:hover {
+  background: var(--mint);
+  color: var(--sea);
+  font-weight: 600;
+}
+
+.auto-heading {
+  padding: 16px 22px;
+  gap: 12px;
+  border-bottom: 1px solid var(--line);
+}
+
+.auto-heading h2 {
+  font-size: 15px;
+}
+
+.auto-bound {
+  margin-top: 22px;
+}
+
+.auto-strip {
+  background: var(--soft);
+  border-top: 1px solid var(--line);
+  color: var(--muted);
+  padding: 12px 22px;
+  font-size: 13px;
+}
+
+.auto-page .row strong,
+.auto-page .row small,
+.auto-summary,
+.auto-page .notice {
+  overflow-wrap: anywhere;
+}
+
+.auto-row .actions {
+  gap: 15px;
+  font-size: 13px;
+}
+
+.auto-row strong svg {
+  vertical-align: middle;
+  color: var(--muted);
+  width: 16px;
+  height: 16px;
+}
+
+.auto-row small.auto-reason {
+  color: var(--warn);
+}
+
+.auto-quota {
+  width: 150px;
+  margin-right: 16px;
+  font-variant-numeric: tabular-nums;
+}
+
+.auto-quota progress {
+  display: block;
+  width: 100%;
+  margin-top: 6px;
+  accent-color: var(--sea);
+  height: 7px;
+}
+
+.auto-controls {
+  flex-wrap: wrap;
+  font-size: 13px;
+}
+
+.auto-controls select {
+  max-width: 190px;
+  padding: 7px 10px;
+}
+
+.auto-scan:has(:checked) {
+  background: #fff7f6;
+}
+
+.auto-scan:has(input:enabled) {
+  cursor: pointer;
+}
+
+.auto-summary {
+  background: var(--soft);
+  padding: 14px;
+  font-size: 13px;
+  border-radius: 10px;
+  margin-bottom: 12px;
+}
+
+.auto-security {
+  margin-top: 20px;
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.auto-security .line {
+  margin: 12px 0;
+  gap: 18px;
+}
+
+@media (max-width: 680px) {
+  .auto-tabs {
+    gap: 4px;
+    margin-bottom: 18px;
+  }
+
+  .auto-tabs button {
+    flex: 1;
+    padding: 8px 2px;
+    font-size: 13px;
+  }
+
+  .auto-tabs svg {
+    display: none;
+  }
+
+  .auto-heading,
+  .auto-strip {
+    padding: 13px 14px;
+  }
+
+  .auto-row {
+    flex-wrap: wrap;
+  }
+
+  .auto-row .avatar {
+    display: none;
+  }
+
+  .auto-quota {
+    width: 112px;
+    margin-right: 0;
+  }
+
+  .auto-row .actions:not(:empty) {
+    width: 100%;
+    justify-content: flex-end;
+    flex-wrap: wrap;
+  }
+
+  .auto-controls select {
+    max-width: 100%;
+    flex: 1 1 112px;
+  }
+}

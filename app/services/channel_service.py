@@ -18,6 +18,7 @@ from telethon.utils import get_peer_id
 
 from app.db import Database
 from app.services.bounded_client import fail_on_flood_wait
+from app.services.channel_owners import ChannelOwners, public_channel, terms_restricted
 from app.services.channel_usernames import (
     UsernameRuleError,
     describe_username_error,
@@ -26,6 +27,7 @@ from app.services.channel_usernames import (
     topic_username_rule,
 )
 from app.services.notification_messages import channel_probe_message
+from app.services.telegram_accounts import AccountIssue
 from app.services.telegram_links import extract_public_username
 from app.services.telegram_manager import TelegramManager
 
@@ -58,14 +60,25 @@ def is_channel_unavailable_error(error: Exception | str | None) -> bool:
 
 
 class ChannelService:
-    def __init__(self, db: Database, telegram: TelegramManager):
+    def __init__(self, db: Database, telegram: TelegramManager, *, owners: ChannelOwners | None = None):
         self.db = db
         self.telegram = telegram
+        self.owners = owners
         self._pending_channel_usernames: dict[int, dict[str, Any]] = {}
         self._standby_checks: dict[int, tuple[float, str]] = {}
         # 不同话题可能同时选中同一备用频道，资料同步和取用需要与自动换绑互斥。
         self.standby_locks: defaultdict[int, asyncio.Lock] = defaultdict(asyncio.Lock)
-        self._dialogs_checked_at = 0.0
+        self._dialogs_checked_at = {}
+
+    def publisher(self, chat_id: int) -> TelegramManager:
+        return self.owners.accounts.publisher(chat_id) if self.owners else self.telegram
+
+    def mark_handover_ready(self, chat_id: int) -> None:
+        self._standby_checks[chat_id] = (time.monotonic(), "")
+
+    def forget_channel(self, chat_id: int) -> None:
+        self._standby_checks.pop(chat_id, None)
+        self._pending_channel_usernames.pop(chat_id, None)
 
     async def user_channel(self, client, chat_id: int) -> Channel:
         """私有频道没有公开用户名，只能用当前用户自己的会话取得访问凭据。"""
@@ -73,31 +86,35 @@ class ChannelService:
             channel = await client.get_entity(chat_id)
         except ValueError:
             # 首次登录可能没有实体缓存。完整遍历后短时间内避免为每个缺失频道重复拉取。
-            if self._dialogs_checked_at and time.monotonic() - self._dialogs_checked_at < 60:
+            checked = self._dialogs_checked_at.get(client)
+            if checked and time.monotonic() - checked < 60:
                 raise
             async for dialog in client.iter_dialogs():
                 if dialog.id == chat_id:
                     channel = dialog.entity
                     break
             else:
-                self._dialogs_checked_at = time.monotonic()
+                self._dialogs_checked_at[client] = time.monotonic()
                 raise
         if not isinstance(channel, Channel) or not channel.broadcast or get_peer_id(channel) != chat_id:
             raise ValueError("当前用户无法访问目标频道")
         return channel
 
     async def user_post_issue(self, chat_id: int) -> str:
-        """主账号能读取公开频道，也可能尚未加入或没有发帖权限。"""
+        """发布号能读取公开频道，也可能尚未加入或没有发帖权限。"""
+        actor = "发布号" if self.owners and chat_id in self.owners.accounts.channels else "主账号"
         try:
             with fail_on_flood_wait():
-                async with asyncio.timeout(20), self.telegram.user_session() as client:
+                async with asyncio.timeout(20), self.publisher(chat_id).user_session() as client:
                     channel = await self.user_channel(client, chat_id)
+        except AccountIssue as exc:
+            return str(exc)
         except (ValueError, tg_errors.UserNotParticipantError, tg_errors.ChannelPrivateError):
-            return "主账号未加入或无法访问该频道，请先加入并授予发布消息权限"
+            return f"{actor}未加入或无法访问该频道，请先加入并授予发布消息权限"
         if channel.left:
-            return "主账号尚未加入该频道，请先加入并授予发布消息权限"
+            return f"{actor}尚未加入该频道，请先加入并授予发布消息权限"
         if not channel.creator and not (channel.admin_rights and channel.admin_rights.post_messages):
-            return "主账号已加入，请授予发布消息权限"
+            return f"{actor}已加入，请授予发布消息权限"
         return ""
 
     async def _standby_issue(self, chat_id: int) -> str:
@@ -115,7 +132,7 @@ class ChannelService:
                             return "请授予 Bot 发布消息权限"
                         if not rights.change_info:
                             return "请授予 Bot 修改频道信息权限"
-            actor = "主账号"
+            actor = "发布号" if self.owners and chat_id in self.owners.accounts.channels else "主账号"
             issue = await self.user_post_issue(chat_id)
             if issue:
                 return issue
@@ -191,14 +208,15 @@ class ChannelService:
             }
 
         standby_channels = await self.db.list_standby_channels(include_pending=True)
-        if standby_channels and not await self.telegram.is_user_authorized():
+        managed_pool = self.owners and any(row['chat_id'] in self.owners.accounts.channels for row in standby_channels)
+        if standby_channels and not managed_pool and not await self.telegram.is_user_authorized():
             self._standby_checks.clear()
             return {
                 "scanned_channels": 0,
                 "standby_count": 0,
                 "warning": "请先登录 Telegram 用户账号，再检查备用频道权限",
             }
-        self._dialogs_checked_at = 0.0
+        self._dialogs_checked_at.clear()
         for row in standby_channels:
             chat_id = int(row["chat_id"])
             issue = await self._standby_issue(chat_id)
@@ -252,6 +270,7 @@ class ChannelService:
                     raise ValueError("仅支持频道，且必须是 Bot 可访问的频道")
 
                 chat_id = int(get_peer_id(entity))
+                self.publisher(chat_id)
                 title = (getattr(entity, "title", None) or str(chat_id)).strip()
                 username = extract_public_username(entity)
                 if not entity.creator and not entity.admin_rights:
@@ -588,8 +607,41 @@ class ChannelService:
                 "storage_error": "",
             }
 
+        options = dict(
+            base_seconds=base_seconds, first_candidate=first_candidate, should_stop=should_stop,
+        )
+        managed = self.owners.accounts.channels.get(channel_chat_id) if self.owners else None
+        if not managed:
+            return await self._update_username(
+                channel_chat_id, normalized_rule, previous_username, self.telegram.user_client, channel_entity, **options
+            )
+        receiver_id = managed['receiver_id']
+        try:
+            if managed['step'] != 'done':
+                raise AccountIssue("频道交接尚未完成")
+            async with self.owners.username_target(channel_chat_id, receiver_id) as (client, channel, ids):
+                result = await self._update_username(
+                    channel_chat_id, normalized_rule, extract_public_username(channel), client, channel, **options
+                )
+                if result['ok'] and not public_channel(channel) and channel_chat_id not in ids:
+                    try:
+                        await self.owners.store.record_publication(receiver_id, len(ids) + 1)
+                    except Exception:
+                        logger.warning("用户名已更新，接收号名额待刷新：%s", receiver_id)
+                return result
+        except AccountIssue as exc:
+            return {
+                "attempted": True, "ok": False, "changed": False, "skipped": False,
+                "username": previous_username or None, "previous_username": previous_username or None,
+                "attempts": 0, "reason_code": exc.code, "message": str(exc),
+                "local_saved": True, "storage_error": "",
+            }
+
+    async def _update_username(
+        self, channel_chat_id, normalized_rule, previous_username, user_client, channel_entity,
+        *, base_seconds, first_candidate, should_stop,
+    ) -> dict[str, Any]:
         base = int(base_seconds) if base_seconds is not None else int(time.time())
-        user_client = self.telegram.user_client
         channel_arg: Any = channel_entity
         if channel_arg is None:
             get_entity = getattr(user_client, "get_entity", None)
@@ -1109,12 +1161,9 @@ class ChannelService:
         # Bot 发帖受限时，只认 Telegram 明确给出的全平台违规限制。
         try:
             with fail_on_flood_wait():
-                async with asyncio.timeout(10), self.telegram.user_session() as client:
+                async with asyncio.timeout(10), self.publisher(chat_id).user_session() as client:
                     channel = await client.get_entity(chat_id)
-                    return any(
-                        reason.platform == "all" and reason.reason == "terms"
-                        for reason in getattr(channel, "restriction_reason", None) or []
-                    )
+                    return terms_restricted(channel)
         except Exception as exc:
             logger.debug("未能核对频道限制: channel=%s error=%s", chat_id, type(exc).__name__)
             return False
@@ -1148,6 +1197,11 @@ class ChannelService:
     async def list_standby(self, *, include_pending: bool = False) -> list[dict[str, Any]]:
         rows = await self.db.list_standby_channels(include_pending=include_pending)
         for row in rows:
+            managed = self.owners.accounts.channels.get(row["chat_id"]) if self.owners else None
+            if managed:
+                row["job_id"] = managed["id"]
+                row["receiver_id"] = managed["receiver_id"]
+                row["publisher_id"] = managed["publisher_id"]
             check = self._standby_checks.get(int(row["chat_id"]))
             row["standby_issue"] = check[1] if check else None
             row["is_standby"] = int(row["is_standby"] == 1 and row["standby_issue"] == "")

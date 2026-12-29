@@ -15,8 +15,9 @@ logger = logging.getLogger(__name__)
 class BotChannelSyncService:
     """通过 Bot API 更新实时同步 Bot 管理频道，并分发 Bot 管理交互更新。"""
 
-    def __init__(self, db: Database, settings: Settings):
+    def __init__(self, db: Database, settings: Settings, *, accounts=None):
         self.db = db
+        self.accounts = accounts
         self.settings = settings
         self._offset_key = "bot_updates_offset"
 
@@ -92,6 +93,13 @@ class BotChannelSyncService:
         active_bindings = await self.db.get_binding_by_channel(chat_id)
         is_admin = status in {"administrator", "creator"}
         is_left = status in {"left", "kicked"}
+
+        # 新建频道由交接任务统一入池，迟到的提权事件也不能把已移出的频道加回来。
+        if is_admin and self.accounts and (
+            chat_id in self.accounts.channels or chat_id in self.db.dissolving
+            or await self.accounts.store.dissolved(chat_id)
+        ):
+            return False
 
         if (is_left or not is_admin) and not active_bindings:
             await self.db.delete_channel(chat_id)

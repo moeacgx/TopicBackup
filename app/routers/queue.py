@@ -1,5 +1,6 @@
 import logging
 import time
+from contextlib import AsyncExitStack
 from typing import Any
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -184,7 +185,7 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
     channel_title = ""
     topic: dict[str, Any] | None = None
     source_group: dict[str, Any] | None = None
-    async with topic_lock_guard(state.db, payload.source_group_id, payload.topic_id):
+    async with topic_lock_guard(state.db, payload.source_group_id, payload.topic_id), AsyncExitStack() as target:
         topic = await state.db.get_topic(payload.source_group_id, payload.topic_id)
         if not topic:
             raise HTTPException(status_code=404, detail="话题不存在")
@@ -201,8 +202,12 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
                 status_code=409,
                 detail=f"该话题已有恢复任务（#{existing_task['id']}），请先在恢复队列继续或删除原任务",
             )
+        accounts = getattr(state, "accounts", None)
         try:
-            entity = await state.telegram.resolve_chat(channel_ref, prefer_user=True)
+            if accounts:
+                entity = await accounts.resolve_target(channel_ref)
+            else:
+                entity = await state.telegram.resolve_chat(channel_ref, prefer_user=True)
         except Exception as user_exc:
             try:
                 entity = await state.telegram.resolve_chat(channel_ref, prefer_user=False)
@@ -216,13 +221,17 @@ async def start_manual_recovery(payload: ManualRecoveryRequest, request: Request
             raise HTTPException(status_code=400, detail="仅支持频道恢复任务")
 
         channel_chat_id = int(get_peer_id(entity))
+        if accounts:
+            await target.enter_async_context(state.channel_service.standby_locks[channel_chat_id])
+            if await accounts.store.dissolved(channel_chat_id):
+                raise HTTPException(status_code=409, detail="频道已解散")
         channel_title = (getattr(entity, "title", None) or str(channel_chat_id)).strip()
         channel_username = extract_public_username(entity)
 
         try:
             issue = await state.channel_service.user_post_issue(channel_chat_id)
         except Exception as exc:
-            raise HTTPException(status_code=503, detail="暂时无法核对主账号权限，请稍后重试") from exc
+            raise HTTPException(status_code=503, detail="暂时无法核对发布号权限，请稍后重试") from exc
         if issue:
             raise HTTPException(status_code=400, detail=issue)
         ok, error_text = await state.channel_service.check_channel_access(channel_chat_id)

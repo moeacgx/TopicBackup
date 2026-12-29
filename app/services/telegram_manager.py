@@ -7,7 +7,7 @@ import sqlite3
 import tempfile
 import time
 import uuid
-from collections.abc import AsyncIterator, Callable
+from collections.abc import AsyncIterator, Awaitable, Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta
@@ -60,12 +60,16 @@ class TelegramManager:
         settings: Settings,
         *,
         notification_settings: NotificationSettingsService | None = None,
+        session_name: str = "user",
+        shared_bot: TelegramClient | None = None,
     ):
         self.settings = settings
         self._notification_settings = notification_settings
         self._session_dir = Path(settings.sessions_dir)
         self._session_dir.mkdir(parents=True, exist_ok=True)
-        self._user_session_name = str(self._session_dir / "user")
+        self._user_session_name = str(self._session_dir / session_name)
+        self._owns_bot = shared_bot is None
+        self.on_login: Callable[[TelegramClient, int], Awaitable[None]] | None = None
         self._bot_session_name = str(self._session_dir / "bot")
 
         self.user_client = TelegramClient(
@@ -73,7 +77,7 @@ class TelegramManager:
             settings.api_id,
             settings.api_hash,
         )
-        self.bot_client = TelegramClient(
+        self.bot_client = shared_bot or TelegramClient(
             self._bot_session_name,
             settings.api_id,
             settings.api_hash,
@@ -112,7 +116,9 @@ class TelegramManager:
     async def stop(self) -> None:
         await self._clear_pending_qr()
         await self._discard_login_candidate()
-        await asyncio.gather(self.user_client.disconnect(), self.bot_client.disconnect())
+        await self.user_client.disconnect()
+        if self._owns_bot:
+            await self.bot_client.disconnect()
         self._started = False
         self._bot_started = False
 
@@ -163,10 +169,11 @@ class TelegramManager:
             return False
 
     @asynccontextmanager
-    async def user_session(self) -> AsyncIterator[TelegramClient]:
+    async def user_session(self, *, connect: bool = True) -> AsyncIterator[TelegramClient]:
         """同一组用户操作期间避免退出登录或替换客户端。"""
         async with self._user_session_lock:
-            await self.ensure_user_connected()
+            if connect:
+                await self.ensure_user_connected()
             yield self.user_client
 
     async def is_bot_authorized(self) -> bool:
@@ -581,6 +588,16 @@ class TelegramManager:
         """临时会话完成授权后才替换正式文件，扫码等待和二次验证期间仍保留旧会话。"""
         if self._login_flow_id != flow_id or client is not (self._login_candidate or self.user_client):
             raise RuntimeError("登录流程已更换，请重新开始")
+        if self.on_login and getattr(user, "id", None) and not user.bot:
+            try:
+                await self.on_login(client, int(user.id))
+            except ValueError:
+                # 仅撤回这次登录，防止把另一个人的会话放进已有任务所用的账号位。
+                await client.log_out()
+                if client is self.user_client:
+                    async with self._user_session_lock:
+                        await self._recreate_user_client_locked()
+                raise
         if client is self.user_client:
             return
         if not getattr(user, "id", None) or user.bot:

@@ -1,6 +1,6 @@
 import logging
 from contextlib import nullcontext
-from typing import Any
+from typing import Any, Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
 from pydantic import BaseModel
@@ -28,6 +28,7 @@ class BindRequest(BaseModel):
     channel_chat_id: int | None = None
     channel_ref: str | None = None
     from_standby: bool = False
+    standby_visibility: Literal["private", "public"] | None = None
     auto_username_enabled: bool | None = None
     auto_username_pattern: str | None = None
     auto_username_retries: Any = None
@@ -50,8 +51,12 @@ class BindingActiveRequest(BaseModel):
 
 
 async def _resolve_bind_channel(state, channel_ref: str) -> tuple[int, str, str]:
+    accounts = getattr(state, "accounts", None)
     try:
-        entity = await state.telegram.resolve_chat(channel_ref, prefer_user=True)
+        if accounts:
+            entity = await accounts.resolve_target(channel_ref)
+        else:
+            entity = await state.telegram.resolve_chat(channel_ref, prefer_user=True)
     except Exception as user_exc:
         try:
             entity = await state.telegram.resolve_chat(channel_ref, prefer_user=False)
@@ -65,6 +70,10 @@ async def _resolve_bind_channel(state, channel_ref: str) -> tuple[int, str, str]
         raise HTTPException(status_code=400, detail="仅支持绑定频道")
 
     channel_chat_id = int(get_peer_id(entity))
+    if accounts:
+        managed = accounts.channels.get(channel_chat_id)
+        if managed and managed['step'] != 'done':
+            raise HTTPException(status_code=409, detail="频道尚未完成交接")
     channel_title = str(getattr(entity, "title", None) or channel_chat_id).strip()
     channel_username = extract_public_username(entity)
     return channel_chat_id, channel_title, channel_username
@@ -210,6 +219,13 @@ async def bind_topic(payload: BindRequest, request: Request):
                 retries=payload.auto_username_retries,
                 current=topic,
             )
+            # 本次取用单独选择是否公开，话题未来的自动换绑仍用已保存的设置。
+            binding_rule = rule
+            if payload.from_standby and payload.standby_visibility:
+                binding_rule = normalize_username_rule(
+                    enabled=payload.standby_visibility == "public",
+                    pattern=rule["pattern"], retries=rule["retries"],
+                )
         except UsernameRuleError as exc:
             raise HTTPException(status_code=400, detail=str(exc)) from exc
 
@@ -228,8 +244,12 @@ async def bind_topic(payload: BindRequest, request: Request):
 
         service = state.channel_service
         topic_title = str(topic.get("title") or payload.topic_id)
-        standby_guard = service.standby_locks[channel_chat_id] if payload.from_standby else nullcontext()
+        locks = getattr(service, "standby_locks", None)
+        standby_guard = locks[channel_chat_id] if locks is not None else nullcontext()
         async with standby_guard:
+            accounts = getattr(state, "accounts", None)
+            if accounts and await accounts.store.dissolved(channel_chat_id):
+                raise HTTPException(status_code=409, detail="频道已解散")
             if payload.from_standby:
                 ok, error_text = await service.check_selected_standby(channel_chat_id)
             else:
@@ -247,6 +267,8 @@ async def bind_topic(payload: BindRequest, request: Request):
             current_username = channel_username or str(
                 (existing_channel or {}).get("username") or ""
             ).strip().lstrip("@")
+            if payload.from_standby and payload.standby_visibility == "private" and current_username:
+                raise HTTPException(status_code=409, detail="该频道已公开，请刷新备用池后重新选择私密频道")
             await service.apply_topic_profile(
                 channel_chat_id=channel_chat_id,
                 topic_title=topic_title,
@@ -305,7 +327,7 @@ async def bind_topic(payload: BindRequest, request: Request):
                 topic_id=payload.topic_id,
             )
 
-        if same_target or not rule["enabled"]:
+        if same_target or not binding_rule["enabled"]:
             username_result = {
                 "attempted": False,
                 "ok": True,
@@ -335,7 +357,7 @@ async def bind_topic(payload: BindRequest, request: Request):
                 try:
                     username_result = await setter(
                         channel_chat_id,
-                        rule,
+                        binding_rule,
                         current_username=current_username,
                     )
                 except Exception as exc:
@@ -409,7 +431,10 @@ async def rename_bound_channel(payload: RenameChannelRequest, request: Request):
         source_group = await state.db.get_source_group_by_id(payload.source_group_id)
         # 单次改名不经过绑定流程，避免同步标题、头像或保存尚未提交的自动规则。
         try:
-            async with state.telegram.user_session() as client:
+            accounts = getattr(state, "accounts", None)
+            managed = accounts.channels.get(channel_id) if accounts else None
+            manager = accounts.manager(managed['receiver_id']) if managed else state.telegram
+            async with manager.user_session() as client:
                 channel = await state.channel_service.user_channel(client, channel_id)
                 previous = extract_public_username(channel)
                 result = await state.channel_service.set_channel_username(

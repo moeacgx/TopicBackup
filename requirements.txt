@@ -2,6 +2,7 @@
 uvicorn[standard]==0.30.6
 telethon==1.41.2
 cryptg==0.5.2
+cryptography>=46.0.5,<50
 fasttelethonhelper==1.0.7
 aiosqlite==0.20.0
 jinja2==3.1.4

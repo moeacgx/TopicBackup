@@ -11,12 +11,15 @@ from fastapi.templating import Jinja2Templates
 
 from app.config import get_settings
 from app.db import Database
-from app.routers import folder_sync
+from app.routers import automation, folder_sync
 from app.routers import auth, bindings, channels, dashboard, panel_auth, queue, settings, source_groups, topics, update
 from app.services.app_restart_service import AppRestartService
 from app.services.bot_admin_registry import BotAdminRegistry
 from app.services.bot_admin_service import BotAdminService
 from app.services.panel_auth_service import PanelAuthService
+from app.services.channel_automation import ChannelAutomation
+from app.services.channel_cleanup import ChannelCleanup
+from app.services.channel_owners import ChannelOwners
 from app.services.channel_service import ChannelService
 from app.services.clone_settings_service import CloneSettingsService
 from app.services.clone_service import CloneService
@@ -27,6 +30,7 @@ from app.services.monitor_service import MonitorService
 from app.services.notification_settings_service import NotificationSettingsService
 from app.services.bot_channel_sync_service import BotChannelSyncService
 from app.services.recovery_worker import RecoveryWorker
+from app.services.telegram_accounts import TelegramAccounts
 from app.services.telegram_manager import TelegramManager
 from app.services.topic_service import TopicService
 from app.services.update_service import UpdateService
@@ -57,15 +61,20 @@ async def lifespan(app: FastAPI):
         notification_settings=notification_settings_service,
     )
 
+    accounts = TelegramAccounts(db, telegram)
+    await accounts.load()
+    owners = ChannelOwners(accounts)
     topic_service = TopicService(db, telegram, settings_obj.topic_avatar_dir)
-    channel_service = ChannelService(db, telegram)
-    bot_channel_sync_service = BotChannelSyncService(db, settings_obj)
+    channel_service = ChannelService(db, telegram, owners=owners)
+    channel_automation = ChannelAutomation(accounts, owners, channel_service)
+    bot_channel_sync_service = BotChannelSyncService(db, settings_obj, accounts=accounts)
     clone_settings_service = CloneSettingsService(db)
     clone_service = CloneService(
         telegram,
         db,
         clone_settings_service,
         download_temp_dir=settings_obj.clone_download_temp_dir,
+        accounts=accounts,
     )
     await clone_service.refresh_runtime_limits()
     listener_service = ListenerService(db, telegram, clone_service)
@@ -109,6 +118,9 @@ async def lifespan(app: FastAPI):
     app.state.folder_sync = FolderSyncService(db, telegram)
     app.state.folder_worker = FolderSyncWorker(app.state.folder_sync, telegram)
     app.state.telegram = telegram
+    app.state.accounts = accounts
+    app.state.automation = channel_automation
+    app.state.channel_cleanup = ChannelCleanup(accounts, owners, channel_service)
     app.state.notification_settings = notification_settings_service
     app.state.topic_service = topic_service
     app.state.channel_service = channel_service
@@ -133,6 +145,7 @@ async def lifespan(app: FastAPI):
             try:
                 await clone_service.cleanup_stale_temp_dirs_if_due()
                 await telegram.cleanup()
+                await accounts.cleanup()
                 if await telegram.is_bot_authorized():
                     result = await monitor_service.scan_once()
                     logger.info(
@@ -197,6 +210,8 @@ async def lifespan(app: FastAPI):
     tasks = [
         # 先注册监听，再在后台连接 Telegram，避免重启时面板等待网络超时。
         asyncio.create_task(telegram.start(), name="telegram_start"),
+        asyncio.create_task(accounts.connect_saved(), name="accounts_connect"),
+        asyncio.create_task(channel_automation.run(), name="channel_automation"),
         asyncio.create_task(app.state.folder_worker.run(), name="folder_sync_loop"),
         asyncio.create_task(monitor_loop(), name="monitor_loop"),
         asyncio.create_task(bot_updates_loop(), name="bot_updates_loop"),
@@ -213,6 +228,7 @@ async def lifespan(app: FastAPI):
         await asyncio.gather(*tasks, return_exceptions=True)
         await bot_admin_service.stop()
         await listener_service.stop()
+        await accounts.stop()
         await telegram.stop()
 
 
@@ -225,6 +241,7 @@ app.include_router(dashboard.router)
 app.include_router(folder_sync.router)
 app.include_router(panel_auth.router)
 app.include_router(auth.router)
+app.include_router(automation.router)
 app.include_router(source_groups.router)
 app.include_router(topics.router)
 app.include_router(bindings.router)

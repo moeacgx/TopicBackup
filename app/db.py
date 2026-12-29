@@ -7,7 +7,7 @@ from typing import Any
 
 import aiosqlite
 
-from app import folder_sync_store
+from app import automation_store, folder_sync_store
 
 
 class RecoveryConflictError(RuntimeError):
@@ -18,6 +18,7 @@ class Database:
     def __init__(self, db_path: str):
         self.db_path = Path(db_path)
         self._write_lock = asyncio.Lock()
+        self.dissolving: set[int] = set()
         self._topic_locks: dict[tuple[int, int], asyncio.Lock] = {}
 
     def topic_lock(self, source_group_id: int, topic_id: int) -> asyncio.Lock:
@@ -137,6 +138,7 @@ class Database:
             )
             await self._ensure_column(conn, "recovery_queue", "folder_revision", "TEXT")
             await conn.executescript(folder_sync_store.SCHEMA)
+            await conn.executescript(automation_store.SCHEMA)
             await self._ensure_column(conn, "folder_config", "archive_after_add", "INTEGER NOT NULL DEFAULT 0")
             await self._ensure_column(conn, "folder_config", "invalid_folder_id", "INTEGER NOT NULL DEFAULT 0")
             await self._ensure_column(conn, "folder_jobs", "creation_state", "TEXT")
@@ -649,6 +651,16 @@ class Database:
             (source_group_id,),
         )
 
+    async def _check_channel_target(self, conn, chat_id: int) -> None:
+        if chat_id in self.dissolving:
+            raise RecoveryConflictError("频道正在解散")
+        blocked = await (await conn.execute(
+            """SELECT 1 FROM channel_jobs WHERE chat_id=? AND step!='done'
+               UNION ALL SELECT 1 FROM dissolved_channels WHERE chat_id=?""", (chat_id, chat_id)
+        )).fetchone()
+        if blocked:
+            raise RecoveryConflictError("频道尚未完成交接或已解散")
+
     async def upsert_binding(
         self,
         source_group_id: int,
@@ -669,6 +681,7 @@ class Database:
                 conn.row_factory = aiosqlite.Row
                 await conn.execute("BEGIN IMMEDIATE")
                 try:
+                    await self._check_channel_target(conn, channel_chat_id)
                     cur = await conn.execute(
                         """
                         SELECT * FROM topic_bindings
@@ -855,12 +868,14 @@ class Database:
             s.title AS source_title,
             c.title AS channel_title,
             c.username AS channel_username,
+            j.id AS job_id, j.publisher_id, j.receiver_id,
             pc.title AS previous_channel_title,
             pc.username AS previous_channel_username
         FROM topic_bindings b
         LEFT JOIN topics t ON t.source_group_id=b.source_group_id AND t.topic_id=b.topic_id
         LEFT JOIN source_groups s ON s.id=b.source_group_id
         LEFT JOIN channels c ON c.chat_id=b.channel_chat_id
+        LEFT JOIN channel_jobs j ON j.chat_id=b.channel_chat_id AND j.step='done'
         LEFT JOIN channels pc ON pc.chat_id=b.previous_channel_chat_id
         """
         if source_group_id is None:
@@ -967,8 +982,7 @@ class Database:
             if username_checked
             else "username=COALESCE(excluded.username, channels.username)"
         )
-        await self._execute(
-            f"""
+        sql = f"""
             INSERT INTO channels(
                 chat_id, title, username, is_standby, in_use, consumed_at,
                 admin_check_at, last_seen_at, created_at, updated_at
@@ -985,20 +999,17 @@ class Database:
             WHERE excluded.is_standby=0 OR NOT EXISTS (
                 SELECT 1 FROM topic_bindings WHERE channel_chat_id=excluded.chat_id AND active=1
             )
-            """,
-            (
-                chat_id,
-                title,
-                (username or "").strip().lstrip("@") or None,
-                2 if pending_standby else int(is_standby),
-                1 if in_use else 0,
-                consumed_at,
-                admin_check_at,
-                now,
-                now,
-                now,
-            ),
+            """
+        params = (
+            chat_id, title, (username or "").strip().lstrip("@") or None,
+            2 if pending_standby else int(is_standby), int(in_use), consumed_at,
+            admin_check_at, now, now, now,
         )
+        # 权限探测和 Bot 事件可能晚于解散返回，写入时再次核对频道状态。
+        async with self._write_lock, aiosqlite.connect(self.db_path) as conn:
+            await self._check_channel_target(conn, chat_id)
+            await conn.execute(sql, params)
+            await conn.commit()
         return await self.get_channel(chat_id)
 
     async def get_channel(self, chat_id: int) -> dict[str, Any] | None:
@@ -1013,6 +1024,8 @@ class Database:
             """
             SELECT * FROM channels WHERE (is_standby=1 OR (? AND is_standby=2)) AND in_use=0
               AND NOT EXISTS (SELECT 1 FROM topic_bindings WHERE channel_chat_id=channels.chat_id AND active=1)
+              AND NOT EXISTS (SELECT 1 FROM channel_jobs WHERE chat_id=channels.chat_id AND step!='done')
+              AND NOT EXISTS (SELECT 1 FROM dissolved_channels WHERE chat_id=channels.chat_id)
             ORDER BY id ASC
             """,
             (include_pending,),
@@ -1897,6 +1910,10 @@ class Database:
                         )
                     if status == "done":
                         raise RuntimeError(f"任务 #{queue_id} 已完成，不能继续执行")
+
+                    if row["old_channel_chat_id"] in self.dissolving:
+                        raise RecoveryConflictError("原频道正在解散，请稍后再试")
+                    await self._check_channel_target(conn, row["new_channel_chat_id"] or row["old_channel_chat_id"])
 
                     source_group_id = int(row["source_group_id"])
                     topic_id = int(row["topic_id"])
