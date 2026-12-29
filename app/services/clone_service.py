@@ -21,13 +21,17 @@ except ImportError:
 
 from telethon.errors import ChatAdminRequiredError, ChatWriteForbiddenError, FloodWaitError, RPCError
 from telethon.tl.custom.message import Message
-from telethon.tl.types import DocumentAttributeVideo, InputMediaUploadedDocument, InputMediaUploadedPhoto
+from telethon.tl.types import (
+    DocumentAttributeVideo, InputMediaUploadedDocument, InputMediaUploadedPhoto,
+    MessageMediaContact, MessageMediaGeo, MessageMediaPoll, MessageMediaVenue, MessageMediaWebPage,
+)
 
 from app.db import Database
 from app.services.channel_service import is_channel_permission_error
 from app.services.clone_runtime_settings import CloneRuntimeSettings, CloneSettingsService
 from app.services.fast_telethon_transfer import fast_upload_file
 from app.services.media_md5_mutator import mutate_media_file_md5
+from app.services.telegram_accounts import TelegramAccounts
 from app.services.telegram_manager import TelegramManager
 
 logger = logging.getLogger(__name__)
@@ -43,6 +47,14 @@ TEMP_CLEANUP_INTERVAL_SECONDS = 60 * 60
 MAX_CONCURRENT_MUTATIONS = 1
 MAX_CONCURRENT_DOWNLOAD_TRANSFERS = 2
 MAX_TRACKED_ALBUM_GROUPS = 256
+
+# 这类消息由 Telethon 从字段重建，下载会丢失结构或把联系人变成附件。
+NON_FILE_MEDIA = (MessageMediaContact, MessageMediaGeo, MessageMediaPoll, MessageMediaVenue, MessageMediaWebPage)
+
+
+def _has_downloadable_media(message: Message) -> bool:
+    media = getattr(message, "media", None)
+    return bool(media) and not isinstance(media, NON_FILE_MEDIA)
 
 
 def _history_failure_reason(error: Exception | None) -> str:
@@ -169,8 +181,10 @@ class CloneService:
         db: Database,
         settings_service: CloneSettingsService | None = None,
         download_temp_dir: str | None = None,
+        accounts: TelegramAccounts | None = None,
     ):
         self.telegram = telegram
+        self.accounts = accounts
         self.db = db
         self.settings_service = settings_service or CloneSettingsService(db)
         self.download_temp_dir = str(download_temp_dir or "").strip() or None
@@ -338,6 +352,14 @@ class CloneService:
             await self.apply_runtime_settings(runtime)
         return runtime
 
+    def _publisher(self, target_channel: int) -> TelegramManager:
+        return self.accounts.publisher(target_channel) if self.accounts else self.telegram
+
+    async def _sending_client(self, target_channel: int):
+        if self.accounts and target_channel in self.accounts.channels:
+            return await self.accounts.publishing_client(target_channel)
+        return self.telegram.user_client
+
     async def _forward_ids_no_reference(
         self,
         source_chat_id: int,
@@ -345,12 +367,14 @@ class CloneService:
         message_ids: list[int],
         on_error: Callable[[Exception], None] | None = None,
     ) -> bool:
-        if not message_ids:
+        # 只有源群会话能直接转发。其他发布号按原文和本地下载的媒体重新发布。
+        if not message_ids or self._publisher(target_channel) is not self.telegram:
             return False
 
         for _ in range(2):
             try:
-                await self.telegram.user_client.forward_messages(
+                client = await self._sending_client(target_channel)
+                await client.forward_messages(
                     entity=target_channel,
                     messages=message_ids,
                     from_peer=source_chat_id,
@@ -399,7 +423,8 @@ class CloneService:
 
         for attempt in range(2):
             try:
-                await self.telegram.user_client.send_message(
+                client = await self._sending_client(target_channel)
+                await client.send_message(
                     entity=target_channel,
                     message=text,
                     formatting_entities=entities,
@@ -434,7 +459,10 @@ class CloneService:
             return False
 
         if getattr(message, "media", None):
-            if runtime_settings.md5_mutation_enabled:
+            if isinstance(message.media, MessageMediaWebPage):
+                return await self._send_text_message(message, target_channel, on_error=on_error)
+            cross_account = self._publisher(target_channel) is not self.telegram
+            if (runtime_settings.md5_mutation_enabled or cross_account) and _has_downloadable_media(message):
                 return await self._copy_media_messages_by_download(
                     messages=[message],
                     target_channel=target_channel,
@@ -464,7 +492,8 @@ class CloneService:
         for attempt in range(2):
             try:
                 try:
-                    await self.telegram.user_client.send_file(
+                    client = await self._sending_client(target_channel)
+                    await client.send_file(
                         entity=target_channel,
                         file=getattr(message, "media", None),
                         caption=caption,
@@ -476,6 +505,8 @@ class CloneService:
                     # 限流或明确缺少发帖权限时，下载重传也无法解决问题。
                     raise
                 except Exception as direct_send_exc:
+                    if not _has_downloadable_media(message):
+                        raise
                     logger.warning(
                         "直传媒体对象失败，改为下载重传: msg_id=%s target=%s reason=%s",
                         message_id,
@@ -635,7 +666,7 @@ class CloneService:
         if not messages:
             return 0
 
-        if runtime_settings.md5_mutation_enabled:
+        if runtime_settings.md5_mutation_enabled or self._publisher(target_channel) is not self.telegram:
             ok = await self._copy_media_messages_by_download(
                 messages=messages,
                 target_channel=target_channel,
@@ -740,7 +771,9 @@ class CloneService:
                         total_count=len(group_messages),
                         skipped_count=len(group_messages) - len(cloneable_messages),
                         runtime_settings=runtime_settings,
-                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and any(getattr(m, "media", None) for m in cloneable_messages),
+                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and any(
+                            _has_downloadable_media(item) for item in cloneable_messages
+                        ),
                     )
                 else:
                     cloneable_messages = [message] if self.is_cloneable(message) else []
@@ -750,7 +783,7 @@ class CloneService:
                         total_count=1,
                         skipped_count=0 if cloneable_messages else 1,
                         runtime_settings=runtime_settings,
-                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and bool(getattr(message, "media", None)),
+                        needs_prefetch_download=runtime_settings.md5_mutation_enabled and _has_downloadable_media(message),
                     )
         finally:
             aclose_messages = getattr(messages_iter, "aclose", None)
@@ -768,7 +801,7 @@ class CloneService:
         unit.temp_dir_obj = temp_dir_obj
         try:
             for index, message in enumerate(unit.messages):
-                if not getattr(message, "media", None):
+                if not _has_downloadable_media(message):
                     continue
                 prepared_item = await self._download_media_item(
                     message=message,
@@ -928,22 +961,23 @@ class CloneService:
         message_ids = [int(getattr(item.message, "id", 0) or 0) for item in prepared_items]
         for attempt in range(2):
             try:
+                client = await self._sending_client(target_channel)
                 media_inputs = []
                 for item in prepared_items:
                     media_inputs.append(
-                        await self._build_input_media(item, upload_connections)
+                        await self._build_input_media(item, upload_connections, client=client)
                     )
 
                 if len(media_inputs) == 1:
                     item = prepared_items[0]
-                    await self.telegram.user_client.send_file(
+                    await client.send_file(
                         entity=target_channel,
                         file=media_inputs[0],
                         caption=item.caption,
                         formatting_entities=item.caption_entities,
                     )
                 else:
-                    await self.telegram.user_client.send_file(
+                    await client.send_file(
                         entity=target_channel,
                         file=media_inputs,
                         caption=[item.caption or "" for item in prepared_items],
@@ -977,9 +1011,11 @@ class CloneService:
         self,
         item: PreparedMediaItem,
         upload_connections: int | None = None,
+        *,
+        client,
     ):
         uploaded_file = await fast_upload_file(
-            self.telegram.user_client,
+            client,
             item.file_path,
             connections=upload_connections,
         )
@@ -988,7 +1024,7 @@ class CloneService:
 
         thumb_uploaded = None
         if item.thumb_path:
-            thumb_uploaded = await self.telegram.user_client.upload_file(item.thumb_path)
+            thumb_uploaded = await client.upload_file(item.thumb_path)
 
         attributes = self._normalize_document_attributes(item.attributes, item.supports_streaming)
         mime_type = item.mime_type or mimetypes.guess_type(item.file_path)[0] or "application/octet-stream"
@@ -1019,16 +1055,13 @@ class CloneService:
             if not unit.messages:
                 return 0
 
-            if unit.runtime_settings.md5_mutation_enabled:
-                if unit.prepared_media_items:
-                    ok = await self._send_prepared_media_items(
-                        prepared_items=unit.prepared_media_items,
-                        target_channel=target_channel,
-                        upload_connections=unit.runtime_settings.upload_connections,
-                        on_error=on_error,
-                    )
-                else:
-                    ok = await self._send_text_message(unit.messages[0], target_channel, on_error=on_error)
+            if unit.prepared_media_items:
+                ok = await self._send_prepared_media_items(
+                    prepared_items=unit.prepared_media_items,
+                    target_channel=target_channel,
+                    upload_connections=unit.runtime_settings.upload_connections,
+                    on_error=on_error,
+                )
             elif len(unit.messages) > 1:
                 ok_count = await self._clone_media_group_no_reference(
                     messages=unit.messages,

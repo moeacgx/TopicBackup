@@ -10,6 +10,7 @@ hiddenimports = []
 for package_name in (
     "aiosqlite",
     "cryptg",
+    "cryptography",
     "fastapi",
     "fasttelethonhelper",
     "jinja2",

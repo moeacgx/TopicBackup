@@ -1,4 +1,4 @@
-const PAGES = ["备份任务", "备用频道", "恢复队列", "系统设置"];
+const PAGES = ["备份任务", "频道管理", "恢复队列", "系统设置"];
 const PAGE_ICONS = ["folder", "pool", "refresh", "setting"];
 const GROUP_ICONS = ["folder", "code", "image", "book"];
 const GROUP_COLORS = ["", "violet", "sand", "sky"];
@@ -74,6 +74,7 @@ const state = {
   topics: [],
   bindings: [],
   standby: [],
+  automation: null,
   queue: [],
   banned: [],
   authStatus: null,
@@ -255,6 +256,7 @@ function isEditingField() {
 
 function setModal({ title, body = "", footer = "", login = null }) {
   if (state.login !== login) clearLogin();
+  if (login?.accountName) title += ` · ${login.accountName}`;
   const modal = document.getElementById("modal");
   if (!modal) {
     return;
@@ -291,6 +293,7 @@ function closeModal() {
   if (!modal || !modal.open) {
     return;
   }
+  if (document.getElementById("factorSecret")) modal.replaceChildren();
   modal.close();
 }
 
@@ -488,11 +491,13 @@ async function loadAll() {
   void refreshTelegramStatus();
   void refreshUpdateStatus({ background: true });
   const savedNotify = state.notify.saved;
+  const previousAutomation = state.automation;
   const specs = [
     ["sourceGroups", "/api/source-groups"],
     ["topics", "/api/topics"],
     ["bindings", "/api/bindings"],
     ["standby", "/api/channels/standby?include_pending=true"],
+    ["automation", "/api/automation"],
     ["queue", "/api/queue/recovery"],
     ["banned", "/api/channels/banned"],
     ["folderConnection", "/api/folder-sync/service"],
@@ -503,6 +508,7 @@ async function loadAll() {
   let firstError = null;
   results.forEach((result, index) => {
     const key = specs[index][0];
+    if (key === "automation" && state.automation !== previousAutomation) return;
     if (key === "notify") {
       // 保存开始前发出的查询可能更晚返回，避免把旧目标写回界面。
       if (state.notify.saving || state.notify.sending || state.notify.saved !== savedNotify) return;
@@ -1156,7 +1162,7 @@ function render() {
   if (state.page === 0) {
     body = renderTasksPage();
   } else if (state.page === 1) {
-    body = renderStandbyPage();
+    body = channelAutomation.page();
   } else if (state.page === 2) {
     body = renderRecoveryPage();
   } else {
@@ -1199,11 +1205,11 @@ function bindPageToggleEvents() {
   });
 }
 
-function pageHeader(note, actionHtml = "") {
+function pageHeader(note, actionHtml = "", title = PAGES[state.page]) {
   return `
     <div class="between head">
       <div>
-        <h1>${esc(PAGES[state.page])}</h1>
+        <h1>${esc(title)}</h1>
         <p>${esc(note)}</p>
       </div>
       ${actionHtml}
@@ -1401,15 +1407,19 @@ function renderStandbyPage() {
       const issue = item.standby_issue;
       const status = item.is_standby ? "权限通过" : issue ? "待核对" : "待检查";
       return `
-        <div class="row">
+        <div class="row auto-row">
           <span class="avatar sky">${icon("plane")}</span>
           <div class="grow">
             <strong>${esc(title)}</strong>
             <small>${item.is_standby ? `取用顺序 ${index + 1}` : `频道 ID ${esc(item.chat_id)}`}${esc(username)}</small>
+            ${item.receiver_id ? `<small>${esc(channelAutomation.channelLabel(item))} · ${esc(item.chat_id)}</small>` : ""}
             ${issue ? `<small>${esc(issue)}</small>` : ""}
           </div>
           <span class="${item.is_standby ? "status" : "tag"}">${status}</span>
-          <button type="button" class="icon" data-action="standby-remove" data-chat-id="${esc(item.chat_id)}" aria-label="移除 ${esc(title)}">${icon("trash")}</button>
+          <div class="actions">
+            ${channelAutomation.standbyActions(item)}
+            <button type="button" class="icon" data-action="standby-remove" data-chat-id="${esc(item.chat_id)}" aria-label="移除 ${esc(title)}">${icon("trash")}</button>
+          </div>
         </div>
       `;
     })
@@ -1417,15 +1427,17 @@ function renderStandbyPage() {
   return (
     pageHeader(
       `可用备用频道 ${ready.length} 个，按顺序取用`,
-      `<button type="button" class="primary" data-action="standby-add">${icon("plus")}添加频道</button>`
+      `<button type="button" class="primary" data-action="standby-add">${icon("plus")}添加频道</button>`,
+      "备用频道"
     ) +
-    `<div class="box">${rows(ready) || `<div class="empty">暂无可用频道，请确认主账号和 Bot 均已加入并具备发布消息权限。</div>`}</div>
+    channelAutomation.pendingHandovers() +
+    `<div class="box">${rows(ready) || `<div class="empty">暂无可用频道，请确认发布号和 Bot 均已加入并具备发布消息权限。</div>`}</div>
     ${pending.length ? `<div class="box"><strong>等待权限核对 · ${pending.length}</strong>
       <small>补齐权限后会自动复查，也可以点击「检查可用性」。</small>${rows(pending)}</div>` : ""}
     <div class="between">
       <button type="button" class="link" data-action="standby-check">${icon("refresh")}检查可用性</button>
       <button type="button" class="muted" data-action="standby-organize">批量整理</button>
-    </div>`
+    </div>` + channelAutomation.boundChannels()
   );
 }
 
@@ -1473,7 +1485,7 @@ function renderRecoveryPage() {
           <span class="grow"><strong>封禁记录</strong><span class="muted">${banned.length ? `${banned.length - permissions} 个失效频道` : "暂无失效频道"}${permissions ? ` · ${permissions} 条权限待核对` : ""}</span></span>
           ${icon("right", "fold")}
         </summary>
-        <div class="body">${bannedRows}${bannedClear}</div>
+        <div class="body"><button type="button" class="link" data-action="automation" data-command="tab" data-value="cleanup">检查接收号名下的失效频道</button>${bannedRows}${bannedClear}</div>
       </details>
       <details>
         <summary>
@@ -1632,7 +1644,10 @@ function renderAuthSettingsBody() {
     </div>
     <p class="muted" style="margin:0 0 10px">${esc(accountText(auth.bot))}</p>
     ${auth.bot_error ? `<p class="error" style="margin:0 0 10px">${esc(auth.bot_error)}</p>` : ""}
-    <button type="button" class="link" data-action="open-login">${userOk ? "重新登录 / 切换账号" : "选择登录方式"}</button>
+    <div class="between">
+      <button type="button" class="link" data-action="open-login">${userOk ? "重新登录" : "选择登录方式"}</button>
+      <button type="button" class="link" data-action="automation" data-command="tab" data-value="accounts">管理多个账号</button>
+    </div>
   `;
 }
 
@@ -2528,12 +2543,16 @@ function clearLogin() {
   // 创建请求返回后才有流程编号，关闭时让迟到的响应负责释放自己的流程。
   if (login.flowId) login.request?.abort();
   state.login = null;
-  if (!login.completed) cancelLoginFlow(login.flowId);
+  if (!login.completed) cancelLoginFlow(login.flowId, login.accountId);
 }
 
-function cancelLoginFlow(flowId) {
+function loginPath(path, accountId) {
+  return `/api/auth/${path}${accountId > 1 ? `?account_id=${accountId}` : ""}`;
+}
+
+function cancelLoginFlow(flowId, accountId) {
   if (!flowId) return;
-  fetch("/api/auth/login/cancel", {
+  fetch(loginPath("login/cancel", accountId), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     credentials: "same-origin",
@@ -2542,9 +2561,9 @@ function cancelLoginFlow(flowId) {
   }).catch(() => {});
 }
 
-function openLoginDialog(step = "choose") {
+function openLoginDialog(step = "choose", accountId = state.login?.accountId || 1, accountName = state.login?.accountName || "") {
   clearLogin();
-  state.login = { step, phone: "", qrSessionId: null, qrImage: "" };
+  state.login = { step, accountId, accountName, phone: "", qrSessionId: null, qrImage: "" };
   renderLoginDialog();
 }
 
@@ -2762,6 +2781,14 @@ function updateUsernameRuleUi(scope, { reroll = false, skipPreview = false } = {
     ruleState.previewNonce = Number(ruleState.previewNonce || 0) + 1;
   }
   const enabled = !!ruleState.ruleEnabled;
+  const publishNow = ruleState.standbyVisibility === "public";
+  const visibility = document.getElementById(`${scope}-visibility`);
+  if (visibility) {
+    visibility.hidden = !ruleState.standbyVisibility;
+    const select = visibility.querySelector("select");
+    select.value = ruleState.standbyVisibility || "private";
+    select.disabled = Boolean(ruleState.saving || ruleState.quotaFull);
+  }
   const canRename = scope === "topic" && channelInputMatchesBinding(
     getBinding(ruleState.groupId, ruleState.topicId), ruleState.channelValue
   );
@@ -2772,16 +2799,16 @@ function updateUsernameRuleUi(scope, { reroll = false, skipPreview = false } = {
   const fields = document.getElementById(`${scope}-rule-fields`);
   const stateLabel = document.getElementById(`${scope}-rule-state`);
   if (fields) {
-    fields.hidden = !enabled && !canRename;
+    fields.hidden = !enabled && !canRename && !publishNow;
   }
   if (stateLabel) {
-    stateLabel.textContent = enabled ? "自动设置已开启" : "自动设置已关闭";
+    stateLabel.textContent = enabled ? "自动设置已开启" : publishNow ? "仅本次公开" : "自动设置已关闭";
   }
   const previewEl = document.getElementById(`${scope}-candidate`);
   if (!previewEl) {
     return;
   }
-  if (!enabled && !canRename) {
+  if (!enabled && !canRename && !publishNow) {
     previewEl.textContent = "";
     previewEl.className = "";
     return;
@@ -2909,6 +2936,12 @@ function renderChannelTarget(scope, value, form) {
       <input id="${scope}-channel" data-input="${scope}-channel" value="${esc(value)}" placeholder="频道 ID、@用户名或 t.me 链接" autocomplete="off"${disabled} />
       <small class="standby-hint">${esc(form.standbyLabel || "")}</small>
       <small class="standby-hint" role="status"></small>
+      <label id="${scope}-visibility" class="optrow" hidden>
+        <span class="grow">本次取用</span>
+        <select data-change="standby-visibility" data-scope="${scope}">
+          <option value="private">保持私密</option><option value="public">按话题规则公开</option>
+        </select>
+      </label>
     </div>`;
 }
 
@@ -2937,9 +2970,11 @@ async function toggleStandbyPicker(button) {
     select.replaceChildren(placeholder);
     for (const item of channels) {
       const username = item.username ? ` · @${item.username}` : "";
-      const title = `${item.title || "未命名频道"}${username}`;
+      const assignment = item.receiver_id ? ` · ${channelAutomation.channelLabel(item)}` : "";
+      const title = `${item.title || "未命名频道"}${username}${assignment}`;
       const option = new Option(`${title} · ${item.chat_id}`, item.chat_id);
       option.dataset.title = title;
+      if (item.receiver_id && !item.username) option.dataset.receiver = item.receiver_id;
       select.add(option);
     }
     select.hidden = false;
@@ -2953,13 +2988,15 @@ async function toggleStandbyPicker(button) {
   }
 }
 
-function updateChannelTarget(input, standbyLabel = "") {
+function updateChannelTarget(input, standbyLabel = "", receiverId = null) {
   const wizard = input.dataset.input === "wizard-channel";
   const form = wizard ? state.wizard : state.topicModal;
   if (!form) return;
   if (wizard) form.channelRef = input.value;
   else form.channelValue = input.value;
   form.standbyLabel = standbyLabel;
+  form.standbyVisibility = receiverId ? "private" : null;
+  form.quotaFull = receiverId && channelAutomation.isFull(Number(receiverId));
   const field = input.closest(".field");
   field.querySelector("small").textContent = standbyLabel;
   field.querySelector('[role="status"]').textContent = "";
@@ -3622,7 +3659,7 @@ async function saveTopic(button) {
     return;
   }
   const rule = currentUsernameRule("topic");
-  if (rule.enabled) {
+  if (rule.enabled || tm.standbyVisibility === "public") {
     try {
       validateUsernameRule(rule, Math.floor(Date.now() / 1000));
     } catch (error) {
@@ -3713,6 +3750,7 @@ async function saveTopic(button) {
         topic_id: tm.topicId,
         channel_ref: channelRef,
         from_standby: !!tm.standbyLabel,
+        standby_visibility: tm.standbyVisibility,
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
@@ -4134,7 +4172,7 @@ async function wizardAdvance(button) {
   }
   ensureUsernameRuleState(wizard);
   const rule = currentUsernameRule("wizard");
-  if (rule.enabled) {
+  if (rule.enabled || wizard.standbyVisibility === "public") {
     try {
       validateUsernameRule(rule, Math.floor(Date.now() / 1000));
     } catch (error) {
@@ -4231,6 +4269,7 @@ async function wizardAdvance(button) {
         topic_id: submission.selectedTopicId,
         channel_ref: submission.channelRef,
         from_standby: !!wizard.standbyLabel,
+        standby_visibility: wizard.standbyVisibility,
         auto_username_enabled: rule.enabled,
         auto_username_pattern: rule.pattern,
         auto_username_retries: rule.retries,
@@ -4349,7 +4388,7 @@ async function submitStandbyAdd(button) {
 async function removeStandby(chatId) {
   const confirmed = await askConfirm({
     title: "移除备用频道？",
-    message: `将频道 ${chatId} 移出备用池。`,
+    message: `将频道 ${chatId} 移出备用池，Telegram 中的频道会保留。`,
     details: [],
     confirmText: "确认移除",
     cancelText: "取消",
@@ -4415,7 +4454,7 @@ async function bulkRemoveStandby() {
   }
   const confirmed = await askConfirm({
     title: "移除所选频道？",
-    message: `将从备用池移除 ${ids.length} 个频道。`,
+    message: `将从备用池移除 ${ids.length} 个频道，Telegram 中的频道会保留。`,
     details: [],
     confirmText: "确认移除",
     cancelText: "取消",
@@ -4448,7 +4487,7 @@ async function clearStandby() {
   const confirmed = await askConfirm({
     title: "清空备用频道池",
     message: "确认清空整个备用频道池吗？",
-    details: ["正在绑定使用的频道不会被删除。"],
+    details: ["仅清理备用池，保留 Telegram 频道及现有绑定。"],
     confirmText: "确认清空",
     cancelText: "取消",
     tone: "danger",
@@ -4683,10 +4722,10 @@ async function loginRequest(login, path, payload, timeoutMs = 25000) {
       options.method = "POST";
       options.body = JSON.stringify(payload);
     }
-    const result = await api(`/api/auth/${path}`, options);
+    const result = await api(loginPath(path, login.accountId), options);
     if (result.flow_id) {
       if (state.login === login) login.flowId = result.flow_id;
-      else cancelLoginFlow(result.flow_id);
+      else cancelLoginFlow(result.flow_id, login.accountId);
     }
     return result;
   } catch (error) {
@@ -4727,12 +4766,14 @@ async function sendLoginCode(button) {
 }
 
 async function finishLogin() {
+  const accountId = state.login?.accountId || 1;
   if (state.login) {
     state.login.completed = true;
   }
   closeModal();
   toast("Telegram 登录成功", "success");
-  await refreshTelegramStatus(true);
+  if (accountId === 1) void refreshTelegramStatus(true);
+  await channelAutomation.afterLogin(accountId);
 }
 
 async function submitLogin(button) {
@@ -4789,8 +4830,9 @@ async function submitLogin(button) {
 }
 
 async function createQrLogin() {
+  const { accountId, accountName } = state.login;
   clearLogin();
-  const login = { step: "qr", generating: true, qrStatus: "正在连接 Telegram，生成二维码最多需要 20 秒。" };
+  const login = { step: "qr", accountId, accountName, generating: true, qrStatus: "正在连接 Telegram，生成二维码最多需要 20 秒。" };
   state.login = login;
   renderLoginDialog();
   try {
@@ -5224,6 +5266,9 @@ async function logout() {
 
 async function handleAction(action, el) {
   switch (action) {
+    case "automation":
+      await channelAutomation.handle(el);
+      return;
     case "folder-mode":
       selectFolderMode(el);
       return;
@@ -5604,13 +5649,28 @@ async function handleChangeEvent(event) {
     return;
   }
   const type = el.dataset.change;
+  if (type === "automation") {
+    channelAutomation.change(el);
+    return;
+  }
   if (type === "standby-target") {
     const field = el.closest(".field");
     const input = field.querySelector("input");
     input.value = el.value;
-    updateChannelTarget(input, el.selectedOptions[0].dataset.title);
+    const option = el.selectedOptions[0];
+    updateChannelTarget(input, option.dataset.title, option.dataset.receiver);
     await toggleStandbyPicker(field.querySelector("button"));
     input.focus();
+    return;
+  }
+  if (type === "standby-visibility") {
+    const scope = el.dataset.scope;
+    const form = usernameRuleScopeState(scope);
+    form.standbyVisibility = el.value;
+    if (el.value === "public") {
+      document.getElementById(`${scope}-rule-fold`).open = true;
+    }
+    updateUsernameRuleUi(scope);
     return;
   }
   if (type === "topic-avatar-filter") {
@@ -5693,6 +5753,7 @@ async function handleChangeEvent(event) {
       if (state.wizard.standbyLabel) {
         state.wizard.channelRef = "";
         state.wizard.standbyLabel = "";
+        state.wizard.standbyVisibility = null;
       }
       state.wizard.selectedTopicId = Number(el.value);
       const topic = state.wizard.topics.find(

@@ -25,6 +25,8 @@ def extract_public_username(entity: object) -> str:
     usernames = getattr(entity, "usernames", None)
     if isinstance(usernames, (list, tuple)):
         for item in usernames:
+            if hasattr(item, "active") and not item.active:
+                continue
             username = getattr(item, "username", None) or (item if isinstance(item, str) else "")
             normalized = normalize_username(username)
             if normalized:
