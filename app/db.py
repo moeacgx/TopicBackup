@@ -137,6 +137,8 @@ class Database:
             )
             await self._ensure_column(conn, "recovery_queue", "folder_revision", "TEXT")
             await conn.executescript(folder_sync_store.SCHEMA)
+            await self._ensure_column(conn, "folder_config", "archive_after_add", "INTEGER NOT NULL DEFAULT 0")
+            await self._ensure_column(conn, "folder_config", "invalid_folder_id", "INTEGER NOT NULL DEFAULT 0")
             await self._ensure_column(conn, "folder_jobs", "creation_state", "TEXT")
             migrate_bindings = await self._ensure_column(conn, "topic_bindings", "folder_pending_old_id", "INTEGER")
             await self._ensure_column(conn, "channels", "admin_check_at", "TEXT")
@@ -2246,7 +2248,7 @@ class Database:
         new_channel_chat_id: int,
         summary: str = "",
         last_cloned_message_id: int | None = None,
-    ) -> None:
+    ) -> str:
         async with self._write_lock, aiosqlite.connect(self.db_path) as conn:
             conn.row_factory = aiosqlite.Row
             # 最后一次停止检查和提交之间仍可能收到停止请求，只有当前运行目标能发布完成事件。
@@ -2261,25 +2263,29 @@ class Database:
             # 完成记录会被立即清理，必须在提交时留下独立任务。新绑定或再次失效优先。
             async with conn.execute(
                 """SELECT b.id, b.source_group_id, b.active, b.folder_pending_old_id,
-                          q.old_channel_chat_id, q.folder_revision
+                          q.old_channel_chat_id, q.folder_revision, q.topic_id, t.title
                    FROM recovery_queue q JOIN topic_bindings b USING(source_group_id, topic_id)
+                   LEFT JOIN topics t USING(source_group_id, topic_id)
                    WHERE q.id=? AND b.channel_chat_id=q.new_channel_chat_id AND b.failed_at IS NULL""",
                 (queue_id,),
             ) as cursor:
                 binding = await cursor.fetchone()
+            folder_status = "频道绑定已变更、停用或再次失效，已跳过文件夹同步。"
             if binding:
                 await conn.execute(
                     "UPDATE topic_bindings SET folder_pending_old_id=NULL WHERE id=?", (binding["id"],),
                 )
-                # 升级前入队或入队时未启用同步的任务没有经过确认的目标。
-                if binding["active"] and binding["folder_revision"]:
-                    await folder_sync_store.enqueue_change(
+                if binding["active"]:
+                    # 空版本表示入队时没有已确认的目标，不能套用后来保存的配置。
+                    folder_status = await folder_sync_store.enqueue_change(
                         conn, binding["source_group_id"], "completed",
                         old_id=binding["folder_pending_old_id"] or binding["old_channel_chat_id"],
-                        expected_revision=binding["folder_revision"],
+                        expected_revision=binding["folder_revision"] or "",
+                        topic_title=binding["title"] or f"话题 {binding['topic_id']}",
                         new_id=new_channel_chat_id, event_key=f"completed:{queue_id}",
                     )
             await conn.commit()
+            return folder_status
 
     async def mark_recovery_stopped(
         self,

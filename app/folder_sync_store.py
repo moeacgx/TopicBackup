@@ -74,8 +74,7 @@ END;
 """
 
 # 换绑恢复由绑定标记保护。同频道回补沿用原绑定，也要等当前回补结束才能新增到文件夹。
-VALID_CHANNELS = """
-SELECT DISTINCT b.channel_chat_id FROM topic_bindings b
+VALID_BINDINGS = """
 WHERE b.source_group_id=? AND b.active=1 AND b.failed_at IS NULL AND b.folder_pending_old_id IS NULL
   AND NOT EXISTS (
       SELECT 1 FROM recovery_queue q
@@ -83,18 +82,36 @@ WHERE b.source_group_id=? AND b.active=1 AND b.failed_at IS NULL AND b.folder_pe
         AND q.new_channel_chat_id=b.channel_chat_id
         AND q.status IN ('pending','running','stopping','waiting_standby')
   )
-ORDER BY b.channel_chat_id
 """
 
 
 async def valid_ids(db, group_id):
-    rows = await db._fetch_all(VALID_CHANNELS, (group_id,))
+    rows = await db._fetch_all(
+        f"SELECT DISTINCT b.channel_chat_id FROM topic_bindings b {VALID_BINDINGS} ORDER BY b.channel_chat_id",
+        (group_id,),
+    )
     return [row["channel_chat_id"] for row in rows]
+
+
+async def valid_channel_titles(db, group_id):
+    rows = await db._fetch_all(
+        f"""SELECT b.channel_chat_id, group_concat(t.title, '、') AS title FROM topic_bindings b
+            LEFT JOIN topics t USING(source_group_id, topic_id) {VALID_BINDINGS}
+            GROUP BY b.channel_chat_id ORDER BY b.channel_chat_id""", (group_id,),
+    )
+    return {row["channel_chat_id"]: row["title"] for row in rows}
 
 
 async def applicable_changes(db, job, payload):
     """出队和内置写入前按当前绑定核对同一份增量。"""
     add, remove = payload["add"], payload["remove"]
+    if job["kind"] == "collect":
+        # 重新绑定为有效频道后，跳过尚未执行的失效归集。
+        active = await db._fetch_one(
+            """SELECT 1 FROM topic_bindings WHERE channel_chat_id=? AND active=1 AND failed_at IS NULL LIMIT 1""",
+            (add[0],),
+        )
+        return ([] if active else add), []
     if add:
         valid = set(await valid_ids(db, job["source_group_id"]))
         add = [channel for channel in add if channel in valid]
@@ -118,6 +135,8 @@ def sync_payload(config, add, remove):
     }
     if config["sync_link"]:
         payload["invite_slug"] = config["invite_slug"]
+    if add and config["archive_after_add"]:
+        payload["archive_after_add"] = True
     return payload
 
 
@@ -128,27 +147,49 @@ VALUES (?, ?, ?, ?, ?, ?, ?) ON CONFLICT(event_key) DO NOTHING
 
 
 async def enqueue_change(conn, group_id, kind, *, old_id=None, new_id=None, event_key=None,
-                         expected_revision=None):
-    """调用方已在同一事务中核对绑定。同步异常不能把恢复任务退回克隆队列。"""
+                         expected_revision=None, topic_title=None) -> str:
+    """返回本次入队结果供恢复通知展示。文件夹写入由独立队列完成。"""
     try:
         async with conn.execute(
-            """SELECT c.* FROM folder_config c JOIN folder_service s USING(service_id)
-               WHERE c.source_group_id=? AND c.enabled=1""", (group_id,),
+            """SELECT c.*, s.service_id AS current_service FROM folder_config c CROSS JOIN folder_service s
+               WHERE c.source_group_id=? AND s.id=1""", (group_id,),
         ) as cursor:
             config = await cursor.fetchone()
-        if not config:
-            return
+        if not config or not config["enabled"]:
+            return "任务组未开启文件夹自动同步。"
+        if config["service_id"] != config["current_service"]:
+            return "同步服务已切换，请重新选择文件夹并预览初始化。"
         if expected_revision is not None and expected_revision != config["revision"]:
-            return
+            reason = "恢复入队时未启用当前配置" if not expected_revision else "恢复期间同步配置已变更"
+            detail = f"{reason}，请在文件夹同步中预览初始化。"
+            if kind == "completed" and config["add_completed"]:
+                # 恢复记录会被清理。仅保留跳过原因，不生成可重试的写入请求。
+                payload = {"account": config["account"], "user_id": config["user_id"], "add": [], "remove": []}
+                await conn.execute(
+                    """INSERT INTO folder_jobs(source_group_id, service_id, revision, event_key, kind,
+                                               folder_id, payload, status, detail)
+                       VALUES (?, ?, ?, ?, ?, ?, ?, 'skipped', ?) ON CONFLICT(event_key) DO NOTHING""",
+                    (group_id, config["service_id"], config["revision"], event_key, kind, config["folder_id"],
+                     json.dumps(payload), f"{topic_title} · 频道 {new_id}。{detail}"),
+                )
+            return detail
         add = [new_id] if new_id and config["add_completed"] else []
         remove = [old_id] if old_id and old_id != new_id and config["remove_invalid"] else []
         if not add and not remove:
-            return
+            return "文件夹未开启克隆完成后添加。" if new_id else "文件夹未开启失效移除。"
         payload = sync_payload(config, add, remove)
         payload["request_id"] = uuid.uuid4().hex
-        await conn.execute(INSERT_JOB, (
+        async with conn.execute(INSERT_JOB, (
             group_id, config["service_id"], config["revision"], event_key, kind,
             config["folder_id"], json.dumps(payload),
-        ))
+        )) as inserted:
+            if not inserted.rowcount:
+                return "文件夹同步事件已记录，请查看同步记录。"
+            job_id = inserted.lastrowid
+        if not add:
+            return f"仅提交旧频道移除任务 #{job_id}，未开启自动添加。"
+        target = f"文件夹 #{config['folder_id']}" + (" 和固定链接" if config["sync_link"] else "")
+        return f"{target}已提交同步任务 #{job_id}，结果请查看同步记录。"
     except aiosqlite.Error:
         logger.exception("文件夹同步任务写入失败，任务组 %s，事件 %s", group_id, kind)
+        return "文件夹同步入队失败，请核对同步记录并预览初始化。"

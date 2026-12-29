@@ -56,17 +56,35 @@ async def _candidates(client, chat_ids, *, sharing, folder_only=None):
     peers = {}
     if not wanted:
         return peers
+
+    def collect(chat_id, entity, peer):
+        if (isinstance(entity, (types.Channel, types.Chat)) and not entity.left
+                and not getattr(entity, "deactivated", False) and not getattr(entity, "migrated_to", None)):
+            if not sharing or _can_share(entity):
+                peers[chat_id] = peer
+            elif folder_only is not None:
+                folder_only[chat_id] = peer
+
+    # 刚恢复的频道已有当前用户的访问凭据，会话列表可能尚未刷新。
+    if folder_only is not None and len(wanted) == 1:
+        chat_id = next(iter(wanted))
+        try:
+            entity = await client.get_entity(chat_id)
+        except (errors.ChannelPrivateError, errors.ChannelInvalidError):
+            return peers
+        except ValueError as exc:
+            # 用户会话缺少实体缓存时，仍可通过会话列表找到该频道。
+            if str(exc).startswith("Request was unsuccessful"):
+                raise
+        else:
+            if isinstance(entity, (types.Channel, types.Chat)) and utils.get_peer_id(entity) == chat_id:
+                collect(chat_id, entity, utils.get_input_peer(entity))
+                return peers
     async for dialog in client.iter_dialogs():
         if dialog.id not in wanted:
             continue
         wanted.remove(dialog.id)
-        entity = dialog.entity
-        if (isinstance(entity, (types.Channel, types.Chat)) and not entity.left
-                and not getattr(entity, "deactivated", False) and not getattr(entity, "migrated_to", None)):
-            if not sharing or _can_share(entity):
-                peers[dialog.id] = dialog.input_entity
-            elif folder_only is not None:
-                folder_only[dialog.id] = dialog.input_entity
+        collect(dialog.id, dialog.entity, dialog.input_entity)
         if not wanted:
             break
     return peers
@@ -119,6 +137,37 @@ async def _save(client, folder):
         raise FolderError("Telegram 尚未确认文件夹更新", True)
 
 
+async def _collect_invalid(client, folder_id, payload, before_write):
+    channel_id = payload["add"][0]
+    folder = await _folder(client, folder_id)
+    if isinstance(folder, types.DialogFilterChatlist):
+        raise FolderError("失效频道文件夹已分享，请重新选择未分享的文件夹")
+    result = {"added": [], "removed": [], "skipped_ids": [], "deferred_ids": []}
+    if channel_id in await _members(client, folder):
+        return result
+    if channel_id in [await client.get_peer_id(peer) for peer in folder.exclude_peers]:
+        raise FolderError("失效频道文件夹已手动排除此频道，请先核对排除规则")
+    # 此时已从原文件夹移除，使用当前账号会话中缓存的频道凭据。
+    try:
+        peer = await client.get_input_entity(channel_id)
+    except ValueError as exc:
+        if str(exc).startswith("Request was unsuccessful"):
+            raise
+        raise FolderError(f"账号已无法访问失效频道 {channel_id}，详情见封禁记录") from None
+    if await _folder(client, folder_id) != folder:
+        raise FolderError("失效频道文件夹已变化，将重新核对", True)
+    await before_write()
+    folder.include_peers.append(peer)
+    try:
+        await _save(client, folder)
+    except (errors.ChannelPrivateError, errors.ChannelInvalidError) as exc:
+        raise FolderError(f"Telegram 拒绝转存失效频道 {channel_id}，详情见封禁记录") from exc
+    if channel_id not in await _members(client, await _folder(client, folder_id)):
+        raise FolderError("Telegram 尚未确认转存到失效频道文件夹", True)
+    result["added"] = [channel_id]
+    return result
+
+
 async def _sync(client, folder_id, payload, *, before_write, automatic_add=False):
     preview = before_write is None
     folder = await _folder(client, folder_id)
@@ -128,20 +177,26 @@ async def _sync(client, folder_id, payload, *, before_write, automatic_add=False
     shared = invite["chat_ids"] if invite else []
     excluded = {await client.get_peer_id(peer) for peer in getattr(folder, "exclude_peers", [])}
     add = payload["add"]
-    needed = [key for key in add if key not in members or (invite and key not in shared)]
-    # 自动添加时，能发帖的私有频道可能还缺少邀请权限。人工初始化严格沿用预览范围。
+    # 初始化只允许把预览中明确确认的频道加入固定链接。
+    share = set(payload.get("link_add", add)) if invite else set()
+    needed = [key for key in add if key not in members or (key in share and key not in shared)]
     folder_only = {}
     candidates = await _candidates(
-        client, needed, sharing=bool(invite), folder_only=folder_only if automatic_add else None,
+        client, needed, sharing=bool(invite), folder_only=folder_only,
     )
     candidates.update(folder_only)
     skipped = [key for key in needed if key not in candidates or key in excluded]
     if skipped and not preview:
         raise FolderError(f"请核对频道成员状态、排除规则和分享权限：{skipped}")
+    link_skipped = [key for key in folder_only if key in share and key not in shared and key not in skipped]
+    if link_skipped and not (preview or automatic_add):
+        raise FolderError("频道分享权限已变化，请重新预览初始化")
     added = [key for key in add if key not in members and key not in skipped]
-    link_added = [key for key in add if invite and key not in shared and key not in skipped and key not in folder_only]
+    if "folder_add" in payload and not set(added).issubset(payload["folder_add"]):
+        raise FolderError("预览后文件夹内容已变化，请重新预览初始化")
+    link_added = [key for key in add if key in share and key not in shared and key not in skipped and key not in folder_only]
     # 原链接尚不能接纳替换频道时，保留旧项，补齐权限重试时一起替换。
-    dropping = set() if folder_only else set(payload["remove"])
+    dropping = set() if link_skipped else set(payload["remove"])
     deferred = []
     # 固定链接可能仅分享文件夹的一部分，两个范围都要各自保留最后一项。
     if shared and not link_added and dropping.issuperset(shared):
@@ -157,9 +212,11 @@ async def _sync(client, folder_id, payload, *, before_write, automatic_add=False
     result = {
         "added": added, "removed": removed, "deferred_ids": deferred, "skipped_ids": skipped,
         "link_added": link_added, "link_removed": link_removed,
-        "link_skipped_ids": list(folder_only),
+        "link_skipped_ids": link_skipped,
         "invite_url_unchanged": True if invite else None,
     }
+    if preview and payload.get("archive_after_add"):
+        result["archive_ids"] = added
     if preview or not (added or removed or link_added or link_removed):
         return result
 
@@ -175,7 +232,7 @@ async def _sync(client, folder_id, payload, *, before_write, automatic_add=False
     editing = bool(link_added or link_removed)
     if editing:
         if added:
-            await before_write()
+            await before_write(added)
             await _save(client, folder)
         _verify_link(await _invite(client, folder, slug), invite, shared)
         await before_write()
@@ -189,7 +246,7 @@ async def _sync(client, folder_id, payload, *, before_write, automatic_add=False
         for field in ("pinned_peers", "include_peers"):
             kept = [peer for peer in getattr(folder, field) if await client.get_peer_id(peer) not in dropping]
             setattr(folder, field, kept)
-        await before_write()
+        await before_write([] if editing else added)
         await _save(client, folder)
     latest = await _folder(client, folder_id)
     actual = await _members(client, latest)
@@ -292,11 +349,26 @@ class BuiltinFolders:
     async def write(self, job, payload):
         async with self._session(payload["account"], payload["user_id"]) as (client, _):
             if job["kind"] not in ("folder", "link"):
-                async def check_bindings():
+                async def check_bindings(adding=()):
                     changes = await applicable_changes(self.db, job, payload)
                     if changes != (payload["add"], payload["remove"]):
                         raise FolderError("频道绑定已变化，将重新计算增量", True)
+                    if adding and payload.get("archive_after_add"):
+                        # 先记录本次新增范围。若写入后断线，重试仍能补归档，且不触碰原有会话。
+                        payload["archive_ids"] = sorted(set(payload.get("archive_ids", [])) | set(adding))
+                        await self.db._execute(
+                            "UPDATE folder_jobs SET payload=? WHERE id=?", (json.dumps(payload), job["id"]),
+                        )
 
+                if job["kind"] == "collect":
+                    return await _collect_invalid(client, job["folder_id"], payload, check_bindings)
+                if job["kind"] == "archive":
+                    members = await _members(client, await _folder(client, job["folder_id"]))
+                    archive_ids = [key for key in payload["add"] if key in members]
+                    if archive_ids:
+                        await check_bindings()
+                        await client.edit_folder([members[key] for key in archive_ids], folder=1)
+                    return {"archived": archive_ids}
                 return await _sync(
                     client, job["folder_id"], payload, before_write=check_bindings,
                     automatic_add=job["kind"] in ("bind", "completed"),

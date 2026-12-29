@@ -433,6 +433,7 @@ def recovery_completed_notice(
     clone_stats: dict,
     resumed_from: object,
     last_message_id: object,
+    folder_status: str = "",
     range_text: object = "",
     checkpoint_continued: bool = True,
     username_result: dict | None = None,
@@ -472,7 +473,7 @@ def recovery_completed_notice(
     ]
     return render_notification(
         _with_subject("✅ 频道恢复完成", topic_title),
-        summary=f"已恢复 {cloned} 条，跳过 {skipped} 条。",
+        summary=f"已恢复 {cloned} 条，跳过 {skipped} 条。{folder_status or ''}",
         links=links,
         details=details,
     )
